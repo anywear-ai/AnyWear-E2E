@@ -140,8 +140,16 @@ test('the pool replaced the synthetic address minting entirely', () => {
 });
 
 test('the attempt reserves its lease before provisioning and the bootstrap marker is gone', async () => {
-  const fixture = await readFile(new URL('../tests/support/fixtures.ts', import.meta.url), 'utf8');
-  assert.ok(fixture.indexOf('await reserveTestAccount(') < fixture.indexOf('await provisionConfirmedTestAccount('),
+  // #369: the order is driven through the helper the fixture calls, not measured off two file
+  // offsets. Two recorders stand in for the legs, and the order they were called in is the
+  // assertion, so a helper that swapped them fails here whatever its text looks like.
+  const recorded = [];
+  const leased = { email: stable(0), password: 'fixture-password', leaseGeneration: 'fixture-generation' };
+  await account.leaseAndProvisionWorker(leased, {
+    reserveTestAccount: async () => { recorded.push('reserve'); },
+    provisionConfirmedTestAccount: async () => { recorded.push('provision'); },
+  });
+  assert.deepEqual(recorded, ['reserve', 'provision'],
     'the lease must be taken before any Cognito identity is created');
   const source = await readFile(new URL('../tests/support/account.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /custom:e2e_bootstrap/, 'the retired bootstrap marker must not be written');
@@ -158,14 +166,17 @@ test('the confirmed account row is provisioned out of band before the lease is m
   const source = await readFile(new URL('../tests/support/account.ts', import.meta.url), 'utf8');
   assert.match(source, /\/identity-operations\/provision/, 'the row is created by the audited entry point');
   assert.match(source, /machineAuthHeaders\('identity:provision',/, 'the call carries its own machine capability');
-  const confirm = source.indexOf('new AdminConfirmSignUpCommand(');
-  // The entry point is also named in prose above the sequence, so ordering is
-  // measured from the confirmation onward: the first occurrence after it is the
-  // request itself.
-  const provision = source.indexOf('/identity-operations/provision', confirm);
-  const inUse = source.indexOf('await markAccountInUse(account.email)');
-  assert.ok(confirm >= 0 && provision > confirm, 'provisioning must follow the confirmation that precedes it');
-  assert.ok(inUse > provision, 'the lease is marked in use only after the row exists');
+  // #369: the order is behaviour. The three legs are injected and recorded, so the assertion reads
+  // the order the function actually calls them in rather than three offsets into its text.
+  const recorded = [];
+  const confirmed = { email: stable(0), password: 'fixture-password', leaseGeneration: 'fixture-generation' };
+  await account.provisionConfirmedTestAccount(confirmed, {
+    confirm: async (candidate) => { recorded.push('confirm'); candidate.subject = 'fixture-subject'; },
+    provision: async () => { recorded.push('provision'); },
+    markInUse: async () => { recorded.push('markInUse'); },
+  });
+  assert.deepEqual(recorded, ['confirm', 'provision', 'markInUse'],
+    'the row must exist before the lease is marked in use');
 });
 
 test('workerSlotOffset is the single offset validation', () => {

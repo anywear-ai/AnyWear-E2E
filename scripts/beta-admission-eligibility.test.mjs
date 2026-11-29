@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { jobOf, readWorkflow } from '../tests/support/workflow-structure.mjs';
 import { validateBetaAdmissionPolicy, verifyBetaAdmissionEligibility } from './beta-admission-eligibility.mjs';
 
 const sourceSha = 'a'.repeat(40);
@@ -259,34 +260,34 @@ test('unavailable or malformed CLI JSON produces a bounded diagnostic without ra
 });
 
 test('workflow runs mandatory eligibility after principal verification and before account setup or suite', async () => {
-  const workflow = await readFile(new URL('../.github/workflows/beta-e2e.yml', import.meta.url), 'utf8');
-  const steps = workflow.split(/\r?\n {6}- name: /).slice(1);
+  const source = await readFile(new URL('../.github/workflows/beta-e2e.yml', import.meta.url), 'utf8');
+  const workflow = readWorkflow('beta-e2e.yml');
   // #163: one qualify entry carries the deployed operations. `full` is the release gate and
   // `smoke` is the deployed diagnostic; both lease pool accounts, so both prove the
   // allowlist first. `reconcile` creates no account and has no eligibility step.
   for (const operation of ['full', 'smoke']) {
-    const job = operation === 'full'
-      ? workflow.slice(workflow.indexOf('\n  full:\n'), workflow.indexOf('\n  smoke:\n'))
-      : workflow.slice(workflow.indexOf('\n  smoke:\n'), workflow.indexOf('\n  record:\n'));
-    const jobSteps = job.split(/\r?\n {6}- name: /).slice(1);
-    const eligibility = jobSteps.findIndex((step) => step.startsWith('Require Beta admission eligibility\n')
-      || step.startsWith('Require Beta admission eligibility\r\n'));
-    assert.ok(eligibility > jobSteps.findIndex((step) => step.startsWith('Verify dedicated E2E principal')), `${operation} verifies its principal first`);
-    assert.ok(eligibility < jobSteps.findIndex((step) => step.startsWith(operation === 'full'
+    // #369: the position is an index into the parsed job's own step names. The job comes from the
+    // parsed document, so its step list is exactly that job's — the slice this replaces read to
+    // the file's last character whenever its end marker named a job the entry does not declare.
+    const job = jobOf(workflow, operation);
+    const names = job.steps.map((step) => step.name);
+    const eligibility = names.indexOf('Require Beta admission eligibility');
+    assert.ok(eligibility > names.indexOf('Verify dedicated E2E principal'), `${operation} verifies its principal first`);
+    assert.ok(eligibility < names.indexOf(operation === 'full'
       ? 'Run the release-gating business regression suite'
-      : 'Run deployed Beta smoke tests')), `${operation} proves eligibility before the suite`);
-    assert.match(jobSteps[eligibility], /run: node scripts\/beta-admission-eligibility\.mjs\s*$/);
-    assert.doesNotMatch(jobSteps[eligibility], /\bif:|continue-on-error:/);
-    assert.match(job, /E2E_WORKERS: 2\r?\n/);
+      : 'Run deployed Beta smoke tests'), `${operation} proves eligibility before the suite`);
+    const step = job.steps[eligibility];
+    assert.equal(step.run, 'node scripts/beta-admission-eligibility.mjs');
+    assert.equal(step.if, undefined, `${operation} must run the eligibility step unconditionally`);
+    assert.equal(step['continue-on-error'], undefined, `${operation} must fail on an ineligible allowlist`);
+    assert.equal(job.env.E2E_WORKERS, '2');
   }
-  assert.ok(steps.length > 0);
-  // The worker fixture reserves (and so leases a pool address) only after Playwright starts
-  // in that later step, and never before the pre-flight has run.
-  const fixture = await readFile(new URL('../tests/support/fixtures.ts', import.meta.url), 'utf8');
-  assert.ok(fixture.indexOf('await reserveTestAccount(') < fixture.indexOf('await provisionConfirmedTestAccount('));
+  // The worker fixture reserves (and so leases a pool address) only after Playwright starts in
+  // that later step, and never before the pre-flight has run. #369: that order is now driven
+  // against the helper the fixture calls, in `scripts/account-provisioning.test.mjs`.
   // The retired measurement operation left no job, input, script or suite behind.
   for (const retired of [/\bmeasure\b/, /sizing_stage/, /test:instrumentation/, /BETA_SIZING_STAGE/]) {
-    assert.ok(!retired.test(workflow), `the workflow must not reference ${retired}`);
+    assert.ok(!retired.test(source), `the workflow must not reference ${retired}`);
   }
 });
 
