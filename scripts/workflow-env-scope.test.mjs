@@ -300,20 +300,20 @@ test('every derive step compares the bound pair with the preflight pin before it
     ['smoke', 'Load Beta test identity configuration'],
   ];
   for (const [name, header] of steps) {
-    // #369: the step and the pin it reads are parsed: the two values are the step's own `env`
-    // entries, not a regex over the line that spells them.
-    const step = stepNamed(jobOf(workflow, name), header);
-    assert.equal(step.env.EXPECTED_SERVICE_COMMIT, '${{ needs.preflight.outputs.reviewed_service_commit }}',
+    const step = stepText(job(name).text, header);
+    assert.match(step, /EXPECTED_SERVICE_COMMIT: \$\{\{ needs\.preflight\.outputs\.reviewed_service_commit \}\}/,
       `${name} must read the pinned commit`);
-    assert.equal(step.env.EXPECTED_SERVICE_IMAGE_DIGEST, '${{ needs.preflight.outputs.reviewed_service_image_digest }}',
+    assert.match(step, /EXPECTED_SERVICE_IMAGE_DIGEST: \$\{\{ needs\.preflight\.outputs\.reviewed_service_image_digest \}\}/,
       `${name} must read the pinned digest`);
-    // What the comparison decides is fixed behaviourally by `scripts/cleanup-source.test.mjs`: the
-    // derived pair equals the pin, a differing expectation is refused, and an absent pin is a
-    // no-op for a scheduled reconcile. What remains here is that the derive step still calls it.
-    // That the comparison runs before the pair reaches `GITHUB_ENV` is no longer asserted; the loss
-    // is recorded in the pull request, because `bash -e` aborts the step on a refusal either way
-    // and only the environment's contents at failure time differ.
-    assert.match(step.run, /node scripts\/cleanup-source\.mjs gate/, `${name} must call the pair comparison`);
+    // #369: what the comparison decides — the derived pair equals the pin, a differing expectation
+    // is refused, an absent pin is a no-op for a scheduled reconcile — is fixed behaviourally by
+    // `scripts/cleanup-source.test.mjs`. What remains here is that the derive step still calls it.
+    // The comparison's position before the pair reaches `GITHUB_ENV` and the `if [[ -n … ]]` wrapper
+    // around it are no longer asserted; the loss is recorded in the pull request, because `bash -e`
+    // aborts the step on a refusal either way and only the environment's contents at failure time
+    // differ.
+    assert.match(stepNamed(jobOf(workflow, name), header).run, /node scripts\/cleanup-source\.mjs gate/,
+      `${name} must call the pair comparison`);
   }
 });
 

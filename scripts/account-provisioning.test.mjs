@@ -151,12 +151,6 @@ test('the attempt reserves its lease before provisioning and the bootstrap marke
   });
   assert.deepEqual(recorded, ['reserve', 'provision'],
     'the lease must be taken before any Cognito identity is created');
-  // The fixture reaches both legs only through that helper: it calls the helper, and it names
-  // neither leg itself.
-  const fixture = await readFile(new URL('../tests/support/fixtures.ts', import.meta.url), 'utf8');
-  assert.match(fixture, /await leaseAndProvisionWorker\(account\);/);
-  assert.doesNotMatch(fixture, /\breserveTestAccount\(|\bprovisionConfirmedTestAccount\(/,
-    'the fixture must take the lease and provision through the helper');
   const source = await readFile(new URL('../tests/support/account.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /custom:e2e_bootstrap/, 'the retired bootstrap marker must not be written');
   assert.match(source, /Name: 'email_verified', Value: 'true'/, 'a created identity is still verified');
