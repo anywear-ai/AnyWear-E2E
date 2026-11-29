@@ -12,12 +12,12 @@ import { repositoryRoot } from './test-selection.mjs';
 // from workflow constants, and every environment-only value must stay in a job that
 // declares `environment: beta`.
 //
-// The repository has no YAML parser in devDependencies, so this check reuses the
-// indentation-aware slicing established by `scripts/entry-census.test.mjs`: the workflow
-// files are machine-kept, and each job's text is sliced by its two-space job header. #369 adds one
-// structured reader (`tests/support/workflow-structure.mjs`) for the assertions that ask what the
-// entry declares — a trigger, a job's permissions, a step and its fields — while the slices below
-// stay for the assertions that name a token a workflow must not carry.
+// The repository has no YAML parser in devDependencies, so this check reads the workflows
+// through the dependency-free reader in `tests/support/workflow-structure.mjs` (#369): the
+// workflow's `env`, `triggers`, `concurrency` and jobs, each job with its own `env`,
+// `permissions`, `environment`, `needs`, `if`, `outputs` and ordered steps, and each step with
+// the fields it declares. A claim about what the entry declares is a value, a name or an
+// absence read from that parse; a whole-file absence scan stays the excluded form it always was.
 //
 // The `gh release verify` / `attestations: read` pin below is currently **vacuous**: no step
 // in this repository invokes `gh release verify` today. It is kept generic so the first
@@ -28,6 +28,7 @@ const workflowDirectory = join(repositoryRoot, '.github', 'workflows');
 // escape the environment-scope guard by its suffix.
 const files = readdirSync(workflowDirectory).filter((name) => /\.ya?ml$/.test(name)).sort();
 const read = (name) => readFileSync(join(workflowDirectory, name), 'utf8');
+const parsed = (name) => readWorkflow(name);
 
 // The names that exist only on the protected environment (or would only be correct there).
 // Keep this list explicit: it is the reviewable statement of what a no-environment job may
@@ -46,119 +47,55 @@ const ENVIRONMENT_SCOPED = Object.freeze([
   'CLEANUP_MACHINE_AUTH_SECRET',
 ]);
 
-// A top-level or job-level block: the header line plus every following indented line.
-// Blank lines and comments are skipped, and the block ends at the first line indented at or
-// above the header.
-function blockAt(source, header) {
-  const lines = source.split(/\r?\n/);
-  const start = lines.indexOf(header);
-  if (start < 0) return [];
-  const indent = header.length - header.trimStart().length;
-  const block = [];
-  for (const line of lines.slice(start + 1)) {
-    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
-    const lineIndent = line.length - line.trimStart().length;
-    if (lineIndent <= indent) break;
-    block.push(line);
-  }
-  return block;
+// Every string a parsed value carries, freed of the shape that holds it. A reference claim reads
+// this list, so a job that resolves an environment-scoped name in any field of the parse fails
+// without the test knowing which field carries it.
+function stringsIn(value) {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(stringsIn);
+  if (value && typeof value === 'object') return Object.values(value).flatMap(stringsIn);
+  return [];
 }
 
-// The workflow-level `env:` mapping. Only column-zero `env:` matches, so job env blocks
-// cannot be mistaken for it.
-function workflowEnv(source) {
-  const env = {};
-  for (const line of blockAt(source, 'env:')) {
-    const match = /^ {2}([A-Za-z_][A-Za-z0-9_]*):\s*(.+)$/.exec(line);
-    if (match) env[match[1]] = match[2].trim();
-  }
-  return env;
+// The `needs:` of one parsed job as a list — one dependency is a scalar, several are a flow
+// sequence, and a job with no `needs:` depends on nothing.
+function needsOf(job) {
+  if (job.needs === undefined) return [];
+  return Array.isArray(job.needs) ? job.needs : [job.needs];
 }
 
-function jobEnv(text) {
-  const env = {};
-  for (const line of blockAt(text, '    env:')) {
-    const match = /^ {6}([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/.exec(line);
-    if (match) env[match[1]] = match[2].trim();
-  }
-  return env;
+// #370: the operation names a live-identity publication admits, read as a value set from the
+// parsed `run`: every `"$OPERATION" == <name>` comparison the publication branch states.
+function publishedOperations(run) {
+  return [...run.matchAll(/"\$OPERATION" == ([a-z][a-z-]*)/g)].map((match) => match[1]);
 }
 
-function jobPermissions(text) {
-  const permissions = {};
-  for (const line of blockAt(text, '    permissions:')) {
-    const match = /^ {6}([a-z-]+):\s*(\S+)$/.exec(line);
-    if (match) permissions[match[1]] = match[2];
-  }
-  return permissions;
-}
-
-// Slice a workflow into its jobs. A job starts at a two-space header that ends with the
-// colon and nothing else; the slice runs to the next job header.
-function workflowJobs(source) {
-  const lines = source.split(/\r?\n/);
-  const jobsStart = lines.indexOf('jobs:');
-  assert.ok(jobsStart >= 0, 'workflow declares no jobs: mapping');
-  const starts = [];
-  for (let index = jobsStart + 1; index < lines.length; index += 1) {
-    const header = /^ {2}([a-z][a-z0-9-]*):$/.exec(lines[index]);
-    if (header) {
-      starts.push({ index, name: header[1] });
-      continue;
-    }
-    // A column-zero key ends the `jobs:` mapping.
-    if (/^[A-Za-z_]/.test(lines[index])) break;
-  }
-  assert.ok(starts.length > 0, 'workflow declares no job');
-  return starts.map((start, position) => {
-    const end = position + 1 < starts.length ? starts[position + 1].index : lines.length;
-    const text = lines.slice(start.index, end).join('\n');
-    return {
-      name: start.name,
-      text,
-      env: jobEnv(text),
-      hasEnvironment: /^ {4}environment:\s*\S+/m.test(text),
-      ifLine: text.match(/^ {4}if:\s*(.+)$/m)?.[1]?.trim() ?? '',
-      needsLine: text.match(/^ {4}needs:\s*(.+)$/m)?.[1]?.trim() ?? '',
-      permissions: jobPermissions(text),
-    };
-  });
-}
-
-const qualify = read('beta-e2e.yml');
-const qualifyJobs = workflowJobs(qualify);
-// #369: the same entry as parsed structure, for the assertions that ask what it declares.
-const workflow = readWorkflow('beta-e2e.yml');
-const job = (name) => {
-  const found = qualifyJobs.find((candidate) => candidate.name === name);
-  assert.ok(found, `beta-e2e.yml must declare the ${name} job`);
-  return found;
-};
+const workflow = parsed('beta-e2e.yml');
 const environmentReference = (name) => new RegExp(`\\$\\{\\{\\s*(?:vars|secrets)\\.${name}\\s*\\}\\}`);
 
 test('the deployment account and region are literal workflow constants', () => {
-  const env = workflowEnv(qualify);
-  assert.equal(env.AWS_ACCOUNT_ID, "'650880818323'", 'workflow AWS_ACCOUNT_ID must be the literal account');
-  assert.equal(env.AWS_REGION, "'ap-east-1'", 'workflow AWS_REGION must be the literal region');
+  const env = workflow.env;
+  assert.equal(env.AWS_ACCOUNT_ID, '650880818323', 'workflow AWS_ACCOUNT_ID must be the literal account');
+  assert.equal(env.AWS_REGION, 'ap-east-1', 'workflow AWS_REGION must be the literal region');
 
   // #180: the two public Beta endpoints are workflow constants for the same reason as the
   // account and region. The environment-free preflight must read the live tuple, and it
   // cannot resolve the environment-scoped copies. Exactly one declaration keeps the
   // preflight comparison, the suite and the record on the same endpoints.
   for (const name of ['E2E_CLIENT_URL', 'E2E_SERVICE_URL']) {
-    assert.match(env[name], /^'https:\/\/[a-z0-9-]+\.cloudfront\.net'$/, `workflow ${name} must be the literal public endpoint`);
+    assert.match(env[name], /^https:\/\/[a-z0-9-]+\.cloudfront\.net$/, `workflow ${name} must be the literal public endpoint`);
   }
-  for (const candidate of qualifyJobs) {
+  for (const candidate of workflow.jobs) {
     for (const name of ['E2E_CLIENT_URL', 'E2E_SERVICE_URL']) {
-      assert.ok(!Object.hasOwn(candidate.env, name), `${candidate.name} must inherit the workflow ${name} constant rather than override it`);
+      assert.ok(!Object.hasOwn(candidate.env, name), `${candidate.id} must inherit the workflow ${name} constant rather than override it`);
     }
   }
 
   // These values are constants for every job, so no job may shadow them.
   for (const file of files) {
-    for (const candidate of workflowJobs(read(file))) {
-      assert.ok(!Object.hasOwn(candidate.env, 'AWS_ACCOUNT_ID'), `${file}:${candidate.name} must not shadow AWS_ACCOUNT_ID`);
-      assert.ok(!Object.hasOwn(candidate.env, 'AWS_REGION'), `${file}:${candidate.name} must not shadow AWS_REGION`);
+    for (const candidate of parsed(file).jobs) {
+      assert.ok(!Object.hasOwn(candidate.env, 'AWS_ACCOUNT_ID'), `${file}:${candidate.id} must not shadow AWS_ACCOUNT_ID`);
+      assert.ok(!Object.hasOwn(candidate.env, 'AWS_REGION'), `${file}:${candidate.id} must not shadow AWS_REGION`);
     }
   }
 
@@ -171,29 +108,30 @@ test('the deployment account and region are literal workflow constants', () => {
 });
 
 test('no job without an environment references an environment-scoped name', () => {
-  const allJobs = files.flatMap((file) => workflowJobs(read(file)).map((candidate) => ({ file, ...candidate })));
+  const allJobs = files.flatMap((file) => parsed(file).jobs.map((job) => ({ file, job })));
   // Discovery sanity: the repository has both environment and environment-free jobs, so the
   // assertions below judge a real split rather than an empty set.
-  assert.ok(allJobs.some((candidate) => candidate.hasEnvironment), 'no environment job was discovered');
-  assert.ok(allJobs.some((candidate) => !candidate.hasEnvironment), 'no environment-free job was discovered');
+  assert.ok(allJobs.some(({ job }) => job.environment !== undefined), 'no environment job was discovered');
+  assert.ok(allJobs.some(({ job }) => job.environment === undefined), 'no environment-free job was discovered');
 
-  for (const candidate of allJobs) {
-    if (candidate.hasEnvironment) continue;
+  for (const { file, job } of allJobs) {
+    if (job.environment !== undefined) continue;
     for (const name of ENVIRONMENT_SCOPED) {
-      assert.doesNotMatch(candidate.text, environmentReference(name),
-        `${candidate.file}:${candidate.name} declares no environment: and must not reference ${name}`);
+      const reference = environmentReference(name);
+      assert.equal(stringsIn(job).some((value) => reference.test(value)), false,
+        `${file}:${job.id} declares no environment: and must not reference ${name}`);
     }
   }
 });
 
 test('preflight is environment-free and its effective env resolves at repository scope', () => {
-  const preflight = job('preflight');
-  assert.equal(preflight.hasEnvironment, false, 'preflight must not declare an environment');
+  const preflight = jobOf(workflow, 'preflight');
+  assert.equal(preflight.environment, undefined, 'preflight must not declare an environment');
   assert.equal(preflight.permissions['id-token'], undefined, 'preflight must not request an OIDC token');
 
   // Effective env = the workflow constants merged with the job env. Anything that names an
   // environment-only value would read as empty here, before the credential jobs.
-  const effective = { ...workflowEnv(qualify), ...preflight.env };
+  const effective = { ...workflow.env, ...preflight.env };
   for (const [key, value] of Object.entries(effective)) {
     for (const name of ENVIRONMENT_SCOPED) {
       assert.doesNotMatch(value, new RegExp(`\\b${name}\\b`),
@@ -229,9 +167,15 @@ test('the cleanup capability version is read from the deployment, never from a r
       `scripts/${name} must not reach the repository-variable API`);
   }
   // Only the resolver's own job step writes the name, and it writes the value it just read.
-  for (const name of files) {
-    for (const match of read(name).matchAll(/BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=("?)([^\s"]*)\1/g)) {
-      assert.equal(match[2], '$version_arn', `${name} must set the capability version only from the resolved value`);
+  // #370: the assignment is a named token inside the parsed `run` scalar, so a re-indent or a
+  // renamed step cannot change the answer.
+  for (const file of files) {
+    for (const job of parsed(file).jobs) {
+      for (const step of job.steps) {
+        for (const match of (step.run ?? '').matchAll(/BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=("?)([^\s"]*)\1/g)) {
+          assert.equal(match[2], '$version_arn', `${file}:${job.id}/${step.name} must set the capability version only from the resolved value`);
+        }
+      }
     }
   }
 });
@@ -260,37 +204,39 @@ test('the retired E2E_CLEANUP_SERVICE_SHA variable is removed', () => {
   assert.doesNotMatch(cleanupOp, /E2E_CLEANUP_SERVICE_SHA/, `tests/support/service-cleanup-operation.ts must not contain the retired variable`);
 });
 
-// A step's text runs from `- name: <header>` to the next six-space step header.
-function stepText(jobText, header) {
-  const start = jobText.indexOf(`- name: ${header}`);
-  assert.ok(start >= 0, `${header} must be a step`);
-  const rest = jobText.slice(start + 1);
-  const next = rest.search(/\n {6}- name: /);
-  return `- name: ${header}` + (next < 0 ? rest : rest.slice(0, next));
-}
-
 test('preflight publishes the reviewed cleanup pair for full and smoke only, and reconcile proves it alone', () => {
-  const preflight = job('preflight').text;
-  assert.match(preflight, /^ {6}reviewed_service_commit: \$\{\{ steps\.live-identity\.outputs\.reviewed_service_commit \}\}$/m);
-  assert.match(preflight, /^ {6}reviewed_service_image_digest: \$\{\{ steps\.live-identity\.outputs\.reviewed_service_image_digest \}\}$/m);
+  const preflight = jobOf(workflow, 'preflight');
+  assert.equal(preflight.outputs.reviewed_service_commit, '${{ steps.live-identity.outputs.reviewed_service_commit }}');
+  assert.equal(preflight.outputs.reviewed_service_image_digest, '${{ steps.live-identity.outputs.reviewed_service_image_digest }}');
   // #339/#369: the pair and the publish live in the live-identity step. The step is found by its
   // name in the parsed entry, so a re-indent or a neighbouring step cannot move the answer, and the
-  // three facts are existence checks on the shell that step declares. That the publish sits inside
-  // the step's `full || smoke` branch is no longer asserted: the loss is recorded in the pull
-  // request and it is **silent** — a pin wrongly published for a reconcile would compare against a
-  // pair derived from the same live deployment and pass — so the reconcile proof below and review
-  // are what carry it.
-  const publish = stepNamed(jobOf(workflow, 'preflight'),
+  // three facts are existence checks on the shell that step declares.
+  const publish = stepNamed(preflight,
     'Verify the live deployed tuple, supported-Client floor and immutable Service release');
   assert.match(publish.run, /reviewed_service_commit=\$\(jq/);
   assert.match(publish.run, /reviewed_service_image_digest=\$\(jq/);
   assert.match(publish.run, />> "\$GITHUB_OUTPUT"/);
+  // #370 item 7: the operation names the live-identity publication admits are exactly `full` and
+  // `smoke`. The names are a value set read from the parsed run — the `"$OPERATION" == <name>`
+  // comparisons the `$GITHUB_OUTPUT` block sits behind — so widening the branch to `reconcile`, or
+  // dropping it, changes the set and fails. This is the silent half of the rule: a reconcile run
+  // carries no reviewed pin, so a widened branch would compare a pair derived from the same live
+  // deployment and pass, writing nothing and failing nothing.
+  assert.deepEqual(publishedOperations(publish.run), ['full', 'smoke'],
+    'the live-identity publication admits exactly the full and smoke operations');
+  // The other half: no step of the parsed `reconcile` job publishes the reviewed pair at all, so a
+  // publication moved into that job fails even though the operation set above stayed true.
+  for (const step of jobOf(workflow, 'reconcile').steps) {
+    assert.doesNotMatch(step.run ?? '', /reviewed_service_(?:commit|image_digest)/,
+      `reconcile step ${step.name} must publish no reviewed tuple`);
+  }
   // `reconcile` is outside the live-identity gate, so it gets its own credential-free proof
   // through the same reader; the step is a preflight step and needs the existing scoped token.
-  const proof = stepText(preflight, 'Verify the reviewed cleanup source against the immutable Service release');
-  assert.match(proof, /if: steps\.operation-scope\.outputs\.operation == 'reconcile'/);
-  assert.match(proof, /SERVICE_ARTIFACT_READ_TOKEN: \$\{\{ steps\.service-artifact-token\.outputs\.token \}\}/);
-  assert.match(proof, /node scripts\/cleanup-source\.mjs verify --operation "\$E2E_OPERATION" --service-url "\$E2E_SERVICE_URL"/);
+  const proof = stepNamed(preflight, 'Verify the reviewed cleanup source against the immutable Service release');
+  assert.equal(proof.if, "steps.operation-scope.outputs.operation == 'reconcile'");
+  assert.equal(proof.env.SERVICE_ARTIFACT_READ_TOKEN, '${{ steps.service-artifact-token.outputs.token }}');
+  assert.equal(proof.run,
+    'node scripts/cleanup-source.mjs verify --operation "$E2E_OPERATION" --service-url "$E2E_SERVICE_URL"');
 });
 
 test('every derive step compares the bound pair with the preflight pin before it writes the pair', () => {
@@ -300,66 +246,91 @@ test('every derive step compares the bound pair with the preflight pin before it
     ['smoke', 'Load Beta test identity configuration'],
   ];
   for (const [name, header] of steps) {
-    const step = stepText(job(name).text, header);
-    assert.match(step, /EXPECTED_SERVICE_COMMIT: \$\{\{ needs\.preflight\.outputs\.reviewed_service_commit \}\}/,
+    const step = stepNamed(jobOf(workflow, name), header);
+    assert.equal(step.env.EXPECTED_SERVICE_COMMIT, '${{ needs.preflight.outputs.reviewed_service_commit }}',
       `${name} must read the pinned commit`);
-    assert.match(step, /EXPECTED_SERVICE_IMAGE_DIGEST: \$\{\{ needs\.preflight\.outputs\.reviewed_service_image_digest \}\}/,
+    assert.equal(step.env.EXPECTED_SERVICE_IMAGE_DIGEST, '${{ needs.preflight.outputs.reviewed_service_image_digest }}',
       `${name} must read the pinned digest`);
     // #369: what the comparison decides — the derived pair equals the pin, a differing expectation
     // is refused, an absent pin is a no-op for a scheduled reconcile — is fixed behaviourally by
     // `scripts/cleanup-source.test.mjs`. What remains here is that the derive step still calls it.
-    // The comparison's position before the pair reaches `GITHUB_ENV` and the `if [[ -n … ]]` wrapper
-    // around it are no longer asserted; the loss is recorded in the pull request, because `bash -e`
-    // aborts the step on a refusal either way and only the environment's contents at failure time
-    // differ.
-    assert.match(stepNamed(jobOf(workflow, name), header).run, /node scripts\/cleanup-source\.mjs gate/,
+    assert.match(step.run, /node scripts\/cleanup-source\.mjs gate/,
       `${name} must call the pair comparison`);
   }
+
+  // #370 item 8: every parsed step whose `run` writes `E2E_CLEANUP_SERVICE_SOURCE_SHA` or
+  // `E2E_CLEANUP_SERVICE_IMAGE_DIGEST` to `$GITHUB_ENV` also names `cleanup-source.mjs gate`, and
+  // the writer set is exactly the three derive steps — so a new step that exports the pair
+  // unjudged fails.
+  //
+  // Retired: the order *inside* one `run:` block, which is a position inside a shell scalar.
+  // `bash -e` aborts the step when the gate refuses, so a reorder shows as a failed run either
+  // way, and `scripts/cleanup-source.test.mjs` fixes the comparison's semantics behaviourally
+  // (a matching pair passes, a differing expectation is refused, an absent pin is a documented
+  // no-op for a scheduled reconcile).
+  const pairNames = ['E2E_CLEANUP_SERVICE_SOURCE_SHA', 'E2E_CLEANUP_SERVICE_IMAGE_DIGEST'];
+  const pairWriters = [];
+  for (const job of workflow.jobs) {
+    for (const step of job.steps) {
+      const run = step.run ?? '';
+      if (!pairNames.some((name) => run.includes(`echo "${name}=`))) continue;
+      if (!run.includes('>> "$GITHUB_ENV"')) continue;
+      pairWriters.push(`${job.id}:${step.name}`);
+      assert.match(run, /cleanup-source\.mjs gate/,
+        `${job.id}:${step.name} must compare the pair before it reaches the job environment`);
+    }
+  }
+  assert.deepEqual(pairWriters, [
+    'reconcile:Load the Beta pool and the live cleanup identity',
+    'full:Load Beta test identity configuration',
+    'smoke:Load Beta test identity configuration',
+  ], 'the pair writers are exactly the three derive steps');
 });
 
 test('every job that invokes gh release verify declares attestations: read', () => {
   // Vacuous today: no step in this repository runs `gh release verify`. The pin is generic
   // so the first step that does must declare the attestation read scope.
   for (const file of files) {
-    for (const candidate of workflowJobs(read(file))) {
-      if (!candidate.text.includes('gh release verify')) continue;
+    for (const candidate of parsed(file).jobs) {
+      if (!stringsIn(candidate).some((value) => value.includes('gh release verify'))) continue;
       assert.equal(candidate.permissions.attestations, 'read',
-        `${file}:${candidate.name} runs gh release verify and must declare permissions.attestations: read`);
+        `${file}:${candidate.id} runs gh release verify and must declare permissions.attestations: read`);
     }
   }
 });
 
 test('every operation gate uses the preflight-validated operation output', () => {
-  const preflight = job('preflight');
+  const preflight = jobOf(workflow, 'preflight');
   // The preflight publishes the operation it validated, and the output is wired to it.
-  assert.match(preflight.text, /^ {4}outputs:\n(?: {6}#[^\n]*\n)* {6}operation: \$\{\{ steps\.operation-scope\.outputs\.operation \}\}$/m,
+  assert.equal(preflight.outputs.operation, '${{ steps.operation-scope.outputs.operation }}',
     'preflight must expose the validated operation as the operation output');
-  assert.match(preflight.text, /^ {6}- name: Validate the dispatch operation, trigger and input scope$/m);
-  assert.match(preflight.text, /^ {8}id: operation-scope$/m);
-  assert.ok(preflight.text.includes('echo "operation=$OPERATION" >> "$GITHUB_OUTPUT"'),
+  const validation = stepNamed(preflight, 'Validate the dispatch operation, trigger and input scope');
+  assert.equal(validation.id, 'operation-scope');
+  assert.ok(validation.run.includes('echo "operation=$OPERATION" >> "$GITHUB_OUTPUT"'),
     'the operation validation step must publish the validated operation');
 
   for (const operation of ['full', 'smoke']) {
-    const candidate = job(operation);
-    assert.match(candidate.needsLine, /preflight/, `${operation} must need preflight`);
-    assert.match(candidate.ifLine, new RegExp(`needs\\.preflight\\.outputs\\.operation == '${operation}'`),
+    const candidate = jobOf(workflow, operation);
+    assert.ok(needsOf(candidate).includes('preflight'), `${operation} must need preflight`);
+    assert.equal(candidate.if,
+      `github.ref == 'refs/heads/main' && needs.preflight.outputs.operation == '${operation}'`,
       `${operation} must gate on the validated preflight output`);
-    assert.doesNotMatch(candidate.ifLine, /inputs\.operation/,
+    assert.doesNotMatch(candidate.if, /inputs\.operation/,
       `${operation} must not gate its job on the raw dispatch input`);
   }
 
   // #217: the reconcile job serves its own operation and runs before every gate suite, so its
   // gate names all three operations and still reads only the validated output.
-  const reconcile = job('reconcile');
-  assert.match(reconcile.needsLine, /preflight/, 'reconcile must need preflight');
+  const reconcile = jobOf(workflow, 'reconcile');
+  assert.deepEqual(needsOf(reconcile), ['preflight'], 'reconcile must need preflight');
   for (const operation of ['reconcile', 'full', 'smoke']) {
-    assert.match(reconcile.ifLine, new RegExp(`needs\\.preflight\\.outputs\\.operation == '${operation}'`),
+    assert.ok(reconcile.if.includes(`needs.preflight.outputs.operation == '${operation}'`),
       `reconcile must gate on the validated ${operation} operation`);
   }
-  assert.doesNotMatch(reconcile.ifLine, /inputs\.operation/, 'reconcile must not gate its job on the raw dispatch input');
+  assert.doesNotMatch(reconcile.if, /inputs\.operation/, 'reconcile must not gate its job on the raw dispatch input');
 
   // #358: there is no `record` job. The gate's verdict is the run's own conclusion, so no job
   // may exist to validate or attach a ledger, and no job may gate on one.
-  assert.equal(qualifyJobs.some((candidate) => candidate.name === 'record'), false,
+  assert.equal(workflow.jobs.some((candidate) => candidate.id === 'record'), false,
     'the workflow must declare no record job: the qualification ledger is removed');
 });

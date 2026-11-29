@@ -68,21 +68,13 @@ const RETIRED_ENTRY = 'beta-qualification.yml';
 const RETIRED_TRIGGERS = Object.freeze(['deploy-qualify', 'release-qualify']);
 const RETIRED_HOLD_JOB = 'qualify-hold';
 
-function jobSection(workflow, name) {
-  const marker = `\n  ${name}:\n`;
-  const start = workflow.indexOf(marker);
-  if (start < 0) return '';
-  const rest = workflow.slice(start + marker.length);
-  const next = rest.search(/\n {2}[a-z][a-z0-9-]*:\n/);
-  return marker + (next < 0 ? rest : rest.slice(0, next));
-}
-
+// #369/#370: the two entries as parsed structure. The text above stays for the assertions that
+// name a token a workflow must not carry; everything that asks what the entry declares — its
+// triggers, its concurrency, its job order, a job's permissions, `needs`, `if`, `environment`,
+// `timeout-minutes` and `env`, the dispatch menu, a step and its fields, an artifact's `path`
+// list and `run-name` — reads the parse.
 const check = read('check.yml');
 const qualify = read('beta-e2e.yml');
-const job = (name) => jobSection(qualify, name);
-// #369: the two entries as parsed structure. The text above stays for the assertions that name a
-// token a workflow must not carry; everything that asks what the entry declares — its triggers,
-// its job order, a job's permissions, its ordered steps and a step's fields — reads the parse.
 const workflow = readWorkflow('beta-e2e.yml');
 const checkWorkflow = readWorkflow('check.yml');
 // #369: `full`'s order, as names: the before-observation, the release-gating suite and the
@@ -113,38 +105,46 @@ function admittedTriggers(expression) {
   return triggers;
 }
 
-function inputBlock(name) {
-  const start = qualify.indexOf(`\n      ${name}:\n`);
-  assert.ok(start >= 0, `${name} must be a workflow input`);
-  const rest = qualify.slice(start + 1);
-  const next = rest.search(/\n {6}[a-z_]+:\n/);
-  return next < 0 ? rest : rest.slice(0, next);
-}
-
-// #363: one `case` branch of the preflight's trigger validator, as its own text, so a
-// per-trigger `dispatched_by` rule is pinned to the trigger that states it.
-function triggerBranch(trigger) {
-  const branch = new RegExp(`^ {12}${trigger}\\)\\n([\\s\\S]*?)^ {14};;$`, 'm').exec(qualify)?.[1] ?? '';
-  assert.ok(branch.length > 0, `the preflight must validate the ${trigger} trigger`);
-  return branch;
-}
-
-// The `path: |` block of one uploaded artifact, as its entries in file order. A list is
-// ordered and complete: an entry added, dropped or reordered fails the pin.
-function uploadList(section, artifact) {
-  const marker = `name: ${artifact}\n`;
-  const start = section.indexOf(marker);
-  assert.ok(start >= 0, `${artifact} must be an uploaded artifact`);
-  const block = section.slice(start + marker.length);
-  const pathStart = block.indexOf('path: |\n');
-  assert.ok(pathStart >= 0, `${artifact} must declare its path list`);
-  const list = [];
-  for (const line of block.slice(pathStart + 'path: |\n'.length).split('\n')) {
-    const entry = line.match(/^ {12}(\S.*)$/);
-    if (!entry) break;
-    list.push(entry[1]);
+// #363/#370: one `case` branch of the preflight's trigger validator, located by its label in
+// the parsed `run` scalar. The locator answers "which shell did this trigger's rule declare?";
+// the assertions that use it name a token the located shell must carry, so no assertion depends
+// on where in the branch a line sits.
+function triggerBranch(run, trigger) {
+  const lines = run.split('\n');
+  const start = lines.findIndex((line) => line.trim() === `${trigger})`);
+  assert.ok(start >= 0, `the preflight must validate the ${trigger} trigger`);
+  const branch = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() === ';;') return branch.join('\n');
+    branch.push(line);
   }
-  return list;
+  assert.fail(`the preflight's ${trigger} branch must be terminated`);
+}
+
+// #370: the `needs:` of one parsed job as a list — one dependency is a scalar, several are a
+// flow sequence, and a job with no `needs:` depends on nothing.
+function needsOf(job) {
+  if (job.needs === undefined) return [];
+  return Array.isArray(job.needs) ? job.needs : [job.needs];
+}
+
+// #370: every string a parsed value carries, freed of the shape that holds it. Absence claims
+// read this list, so a token reintroduced in any field of a parsed job fails without the test
+// knowing which field carries it.
+function stringsIn(value) {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(stringsIn);
+  if (value && typeof value === 'object') return Object.values(value).flatMap(stringsIn);
+  return [];
+}
+
+// #370: the `path:` entries of one uploaded artifact, read from the step's parsed block scalar
+// as its entries in file order. A list is ordered and complete: an entry added, dropped or
+// reordered fails the assertion.
+function artifactPaths(job, artifact) {
+  const step = job.steps.find((candidate) => candidate.with.name === artifact);
+  assert.ok(step, `${job.id} must upload the ${artifact} artifact`);
+  return step.with.path.split('\n');
 }
 
 test('the deployable unit exposes exactly two entries: one automatic check and one manual gate', () => {
@@ -171,15 +171,19 @@ test('the deployable unit exposes exactly two entries: one automatic check and o
   assert.doesNotMatch(check, /\bpaths:/);
 
   // The manual entry is the only dispatch surface, and it declares the operation menu.
-  assert.equal([...qualify.matchAll(/^ {2}workflow_dispatch:$/gm)].length, 1);
-  const operation = inputBlock('operation');
-  assert.match(operation, /required: true/);
-  assert.match(operation, /type: choice/);
-  assert.match(operation, /options: \[full, smoke, reconcile\]/);
+  assert.deepEqual(Object.keys(workflow.triggers), ['workflow_dispatch'],
+    'the manual entry must declare workflow_dispatch and no other trigger');
+  const inputs = workflow.triggers.workflow_dispatch.inputs;
+  const operation = inputs.operation;
+  assert.equal(operation.required, 'true');
+  assert.equal(operation.type, 'choice');
+  assert.deepEqual(operation.options, ['full', 'smoke', 'reconcile'],
+    'the operation menu is the closed allow-list a dispatch reads');
   // #217: the manual `recover` operation is removed. The menu is the allow-list a dispatch
   // reads, so the removed operation must be absent from it and no `recover` job may exist.
-  assert.doesNotMatch(operation, /recover/, 'the operation menu must not offer the removed recover operation');
-  assert.equal(job('recover'), '' , 'the gate entry must not declare a recover job');
+  assert.equal(Object.hasOwn(inputs, 'recover'), false, 'the operation menu must not offer the removed recover operation');
+  assert.equal(workflow.jobs.some((candidate) => candidate.id === 'recover'), false,
+    'the gate entry must not declare a recover job');
   // The retired measurement operation carried the only sizing stage input; nothing in the
   // entry may declare it again.
   assert.doesNotMatch(qualify, /sizing_stage/, 'the retired measurement operation carries no dispatch input');
@@ -188,29 +192,29 @@ test('the deployable unit exposes exactly two entries: one automatic check and o
   // compares it; the trigger is a closed choice; #363 makes the dispatching run URL present
   // only on an automation dispatch and refused on a hand dispatch.
   for (const name of ['expected_service_commit', 'expected_client_commit']) {
-    const input = inputBlock(name);
-    assert.match(input, /required: false/);
-    assert.match(input, /type: string/);
+    const input = inputs[name];
+    assert.equal(input.required, 'false');
+    assert.equal(input.type, 'string');
   }
-  const trigger = inputBlock('trigger');
-  assert.match(trigger, /type: choice/);
-  assert.match(trigger, /default: manual/);
+  const trigger = inputs.trigger;
+  assert.equal(trigger.type, 'choice');
+  assert.equal(trigger.default, 'manual');
   // #217/#344: `scheduled` is the daily reconcile dispatch from `AnyWear-Infra`'s scheduled
   // entry; it may only ask for the reconcile operation.
   // #226: `deploy-gate` is the deploy chain's gate; it may only ask for full.
   // #358: the canonical set is the gate wording, and the two retired spellings are gone from
   // both the input menu and the preflight validator.
-  assert.match(trigger, /options: \[manual, deploy-smoke, deploy-gate, release-gate, scheduled\]/);
-  const dispatchedBy = inputBlock('dispatched_by');
+  assert.deepEqual(trigger.options, ['manual', 'deploy-smoke', 'deploy-gate', 'release-gate', 'scheduled']);
+  const dispatchedBy = inputs.dispatched_by;
   // #363: the field is the dispatching run's HTTPS URL and only that. It is optional and empty
   // by default, because a hand dispatch has no dispatching run to name; the run name states
   // `@<actor>` instead. The preflight accepts a non-empty value only from a dispatch an app
   // identity created.
-  assert.match(dispatchedBy, /required: false/);
-  assert.doesNotMatch(dispatchedBy, /required: true/, 'a hand dispatch must be able to omit dispatched_by');
-  assert.match(dispatchedBy, /type: string/);
-  assert.match(dispatchedBy, /default: ''/, 'a dispatch with no dispatching run supplies no value');
-  assert.match(dispatchedBy, /leave empty for a hand dispatch/, 'the description must state that a hand dispatch leaves it empty');
+  assert.equal(dispatchedBy.required, 'false', 'a hand dispatch must be able to omit dispatched_by');
+  assert.equal(dispatchedBy.type, 'string');
+  assert.equal(dispatchedBy.default, '', 'a dispatch with no dispatching run supplies no value');
+  assert.ok(dispatchedBy.description.includes('leave empty for a hand dispatch'),
+    'the description must state that a hand dispatch leaves it empty');
   // The gate entry reads no committed compatibility file and checks out no producer source:
   // the live tuple comes from the deployed endpoints. #358 removed the repository's own
   // full-resource platform observation with the ledger, so the entry names no snapshot script.
@@ -219,25 +223,31 @@ test('the deployable unit exposes exactly two entries: one automatic check and o
   assert.doesNotMatch(qualify, /trusted-deployment-inputs\.mjs/);
   assert.doesNotMatch(qualify, /\.infra-source/);
   assert.doesNotMatch(qualify, /infra-observation\.mjs/);
-  assert.match(qualify, /node scripts\/service-release\.mjs/);
-  assert.match(qualify, /minimum-supported-client\.json/);
+  assert.match(stepNamed(jobOf(workflow, 'preflight'),
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release').run,
+  /node scripts\/service-release\.mjs/);
+  assert.match(stepNamed(jobOf(workflow, 'full'), 'Read the minimum supported Client floor').run,
+    /minimum-supported-client\.json/);
 });
 
 // #226: the receiver changes by one trigger value, one run name and one queue key. The
 // single account-pool group keeps its non-cancelling property and now queues up to
 // GitHub's maximum, and the run name carries the dispatch key the dispatching hooks read back.
 test('the gate entry queues its account pool and names each run with the dispatch key', () => {
-  assert.match(qualify, /^concurrency:\n {2}group: beta-e2e-account-pool\n {2}cancel-in-progress: false\n {2}queue: max$/m,
-    'the single beta-e2e-account-pool group must stay non-cancelling and queue its runs');
+  assert.deepEqual(workflow.concurrency, {
+    group: 'beta-e2e-account-pool',
+    'cancel-in-progress': 'false',
+    queue: 'max',
+  }, 'the single beta-e2e-account-pool group must stay non-cancelling and queue its runs');
 
   // #358: the run name is the cross-repository read contract. `AnyWear-Infra`'s
   // `e2e-admission.mjs` filters the repository run list by the `Beta E2E gate: full` prefix, and
   // `AnyWear-Meta` ADR-0027 §4 pins the whole name, so the prefix, the ` · ` separators and the
   // four segments are pinned here. A dispatch with no expected commit renders `-`. #363: a hand
   // dispatch names no dispatching run, so the fourth segment falls back to `@<actor>`.
-  const runName = /^run-name: (.+)$/m.exec(qualify)?.[1] ?? '';
+  const runName = workflow.runName ?? '';
   assert.ok(runName.length > 0, 'the gate entry must declare a run-name');
-  assert.match(runName, /^"Beta E2E gate: /, 'the run name must carry the gate run-name prefix');
+  assert.match(runName, /^Beta E2E gate: /, 'the run name must carry the gate run-name prefix');
   for (const expression of [
     '${{ inputs.operation }}',
     '${{ inputs.trigger }}',
@@ -258,14 +268,16 @@ test('the gate entry queues its account pool and names each run with the dispatc
   // supplied expected Service commit, worker slot offset 0 and, since #363, the dispatching
   // Infra run URL. A smoke or slot-bearing dispatch is refused here, before the reconcile job
   // or the suite. #358 removed the retired deploy-qualify spelling.
-  const deployGate = triggerBranch('deploy-gate');
+  const validation = stepNamed(jobOf(workflow, 'preflight'),
+    'Validate the dispatch operation, trigger and input scope');
+  const deployGate = triggerBranch(validation.run, 'deploy-gate');
   assert.match(deployGate, /trigger \$TRIGGER requires operation full/);
   assert.match(deployGate, /trigger \$TRIGGER requires expected_service_commit/);
   assert.match(deployGate, /trigger \$TRIGGER requires worker_slot_offset 0/);
   assert.match(deployGate, /requires dispatched_by/, 'the deploy chain is an automation dispatch and names its run');
   // The human re-gate accepts the same bindings; its retired spelling is gone too. #363: a direct
   // operator re-gate is a hand dispatch, so it carries no `dispatched_by`.
-  const releaseGate = triggerBranch('release-gate');
+  const releaseGate = triggerBranch(validation.run, 'release-gate');
   assert.match(releaseGate, /trigger \$TRIGGER requires operation full/);
   assert.match(releaseGate, /trigger \$TRIGGER requires expected_service_commit/);
   assert.match(releaseGate, /dispatched_by/, 'the direct re-gate branch must state both accepted shapes');
@@ -277,77 +289,101 @@ test('the gate chain keeps one credential job per operation and no ledger job', 
   // so the parse is asserted against the entry's known shape before anything reads it: GitHub sees
   // exactly these four jobs, in this declaration order, and `preflight` declares twelve steps.
   assert.deepEqual(workflow.jobs.map((candidate) => candidate.id), ['preflight', 'reconcile', 'full', 'smoke']);
-  assert.equal(jobOf(workflow, 'preflight').steps.length, 12);
+  const preflight = jobOf(workflow, 'preflight');
+  assert.equal(preflight.steps.length, 12);
 
-  const preflight = job('preflight');
-  assert.ok(preflight.length > 0);
-  assert.deepEqual(jobOf(workflow, 'preflight').permissions, { contents: 'read' });
-  assert.doesNotMatch(preflight, /environment:|id-token|configure-aws-credentials/);
-  assert.match(preflight, /node scripts\/execution-guard\.mjs --source-only/);
+  assert.deepEqual(preflight.permissions, { contents: 'read' });
+  assert.equal(preflight.environment, undefined, 'preflight must declare no environment');
+  assert.equal(preflight.permissions['id-token'], undefined, 'preflight must request no OIDC token');
+  assert.equal(preflight.steps.some((step) => (step.uses ?? '').includes('configure-aws-credentials')), false,
+    'preflight must hold no AWS credential step');
+  assert.match(stepNamed(preflight, 'Require protected execution').run,
+    /node scripts\/execution-guard\.mjs --source-only/);
   // #180: the live tuple is verified in the credential-free preflight through the Service
   // App token, and the retired producer sources are gone.
-  assert.match(preflight, /node scripts\/service-release\.mjs/);
-  assert.match(preflight, /repositories: AnyWear-Service/);
-  assert.doesNotMatch(preflight, /check-compatibility|trusted-deployment-inputs|\.infra-source|GH_TOKEN: \$\{\{ steps\.evidence-token/);
+  assert.match(stepNamed(preflight,
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release').run,
+  /node scripts\/service-release\.mjs/);
+  assert.equal(stepNamed(preflight, 'Generate Service artifact read token').with.repositories, 'AnyWear-Service');
+  for (const token of ['check-compatibility', 'trusted-deployment-inputs', '.infra-source', 'steps.evidence-token']) {
+    assert.equal(stringsIn(preflight).some((value) => value.includes(token)), false,
+      `preflight must not name the retired ${token}`);
+  }
 
   for (const operation of ['full', 'smoke']) {
-    const section = job(operation);
-    assert.ok(section.length > 0, `the gate entry must declare ${operation}`);
-    assert.match(section, /needs: .*preflight/, `${operation} must need preflight`);
-    assert.match(section, new RegExp(`if: github\\.ref == 'refs/heads/main' && needs\\.preflight\\.outputs\\.operation == '${operation}'`));
-    assert.match(section, /environment: beta/);
-    assert.match(section, /id-token: write/);
-    assert.equal([...section.matchAll(/configure-aws-credentials/g)].length, 1, `${operation} has exactly one AWS credential step`);
+    const gate = jobOf(workflow, operation);
+    assert.ok(needsOf(gate).includes('preflight'), `${operation} must need preflight`);
+    assert.equal(gate.if,
+      `github.ref == 'refs/heads/main' && needs.preflight.outputs.operation == '${operation}'`);
+    assert.equal(gate.environment, 'beta');
+    assert.equal(gate.permissions['id-token'], 'write');
+    const credentialSteps = gate.steps.filter((step) => (step.uses ?? '').includes('configure-aws-credentials'));
+    assert.equal(credentialSteps.length, 1, `${operation} has exactly one AWS credential step`);
     // #217: a step that can create or delete an identity must assume the qualification role
     // under the run-scoped session the reconcile attributes the creation through.
-    assert.match(section, /role-session-name: e2e-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/, `${operation} must set the run-scoped credential session`);
+    assert.equal(credentialSteps[0].with['role-session-name'],
+      'e2e-${{ github.run_id }}-${{ github.run_attempt }}',
+      `${operation} must set the run-scoped credential session`);
   }
 
   // #217: the reconcile job is both its own operation and the job every gate suite waits for.
   // It gates on the validated preflight output, never on the raw dispatch input, and its bound
   // is the 15 minutes the reviewed retention states.
-  const reconcile = job('reconcile');
-  assert.ok(reconcile.length > 0, 'the gate entry must declare reconcile');
-  assert.match(reconcile, /needs: preflight/);
-  assert.match(reconcile, /if: github\.ref == 'refs\/heads\/main' && \(needs\.preflight\.outputs\.operation == 'reconcile' \|\| needs\.preflight\.outputs\.operation == 'full' \|\| needs\.preflight\.outputs\.operation == 'smoke'\)/);
-  const reconcileIf = reconcile.match(/^ {4}if: (.+)$/m)?.[1] ?? '';
-  assert.doesNotMatch(reconcileIf, /inputs\.operation/, 'reconcile must not gate its job on the raw dispatch input');
-  assert.match(reconcile, /environment: beta/);
-  assert.match(reconcile, /id-token: write/);
-  assert.match(reconcile, /actions: read/, 'reconcile reads the recent lifecycle artifacts');
+  const reconcile = jobOf(workflow, 'reconcile');
+  assert.deepEqual(needsOf(reconcile), ['preflight']);
+  assert.equal(reconcile.if,
+    "github.ref == 'refs/heads/main' && (needs.preflight.outputs.operation == 'reconcile' || needs.preflight.outputs.operation == 'full' || needs.preflight.outputs.operation == 'smoke')");
+  assert.doesNotMatch(reconcile.if, /inputs\.operation/, 'reconcile must not gate its job on the raw dispatch input');
+  assert.equal(reconcile.environment, 'beta');
+  assert.equal(reconcile.permissions['id-token'], 'write');
+  assert.equal(reconcile.permissions.actions, 'read', 'reconcile reads the recent lifecycle artifacts');
   // The ordinary bound is 15 minutes; the one 90-day migration dispatch is bounded to 30.
-  assert.match(reconcile, /timeout-minutes: \$\{\{ inputs\.operation == 'reconcile' && inputs\.reconcile_lookback_days == '90' && 30 \|\| 15 \}\}/);
-  assert.equal([...reconcile.matchAll(/configure-aws-credentials/g)].length, 1, 'reconcile has exactly one AWS credential step');
-  assert.match(reconcile, /role-session-name: e2e-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/, 'reconcile must set the run-scoped credential session');
+  assert.equal(reconcile['timeout-minutes'],
+    "${{ inputs.operation == 'reconcile' && inputs.reconcile_lookback_days == '90' && 30 || 15 }}");
+  const reconcileCredentials = reconcile.steps.filter((step) => (step.uses ?? '').includes('configure-aws-credentials'));
+  assert.equal(reconcileCredentials.length, 1, 'reconcile has exactly one AWS credential step');
+  assert.equal(reconcileCredentials[0].with['role-session-name'],
+    'e2e-${{ github.run_id }}-${{ github.run_attempt }}',
+    'reconcile must set the run-scoped credential session');
   // #217: the lookback is a closed dispatch input, 7 or 90, and only the reconcile operation
   // accepts the 90-day migration window. The job deadline follows the window it reads.
-  assert.match(qualify, /reconcile_lookback_days:\n(?: {8}.*\n)*? {8}options: \['7', '90'\]/);
-  assert.match(reconcile, /timeout-minutes: \$\{\{ inputs\.operation == 'reconcile' && inputs\.reconcile_lookback_days == '90' && 30 \|\| 15 \}\}/);
-  assert.match(reconcile, /E2E_ACCOUNT_RECONCILE_LOOKBACK_DAYS: \$\{\{ inputs\.reconcile_lookback_days \}\}/);
-  assert.match(reconcile, /E2E_ACCOUNT_RECONCILE_DEADLINE_SECONDS: \$\{\{ inputs\.reconcile_lookback_days == '90' && '1500' \|\| '720' \}\}/);
-  assert.match(preflight, /RECONCILE_LOOKBACK_DAYS: \$\{\{ inputs\.reconcile_lookback_days \}\}/);
-  assert.match(preflight, /7\|90\) ;;/);
-  assert.match(preflight, /reconcile_lookback_days is only accepted by operation reconcile/);
-  assert.match(reconcile, /node scripts\/reconcile-accounts\.mjs/);
+  const inputs = workflow.triggers.workflow_dispatch.inputs;
+  assert.equal(inputs.reconcile_lookback_days.type, 'choice');
+  assert.deepEqual(inputs.reconcile_lookback_days.options, ['7', '90'],
+    'the lookback is a closed dispatch input');
+  assert.equal(reconcile.env.E2E_ACCOUNT_RECONCILE_LOOKBACK_DAYS, '${{ inputs.reconcile_lookback_days }}');
+  assert.equal(reconcile.env.E2E_ACCOUNT_RECONCILE_DEADLINE_SECONDS,
+    "${{ inputs.reconcile_lookback_days == '90' && '1500' || '720' }}");
+  const validation = stepNamed(preflight,
+    'Validate the dispatch operation, trigger and input scope');
+  assert.equal(validation.env.RECONCILE_LOOKBACK_DAYS, '${{ inputs.reconcile_lookback_days }}');
+  assert.match(validation.run, /7\|90\) ;;/);
+  assert.match(validation.run, /reconcile_lookback_days is only accepted by operation reconcile/);
+  assert.match(stepNamed(reconcile, 'Reconcile recent E2E leftover identities').run,
+    /node scripts\/reconcile-accounts\.mjs/);
   // Every gate suite runs after the reconcile job, so a run starts from a reconciled
   // environment and cannot report a clean one it did not verify.
   for (const operation of ['full', 'smoke']) {
-    assert.match(job(operation), /needs: \[preflight, reconcile\]/, `${operation} must run after reconcile`);
+    assert.deepEqual(needsOf(jobOf(workflow, operation)), ['preflight', 'reconcile'],
+      `${operation} must run after reconcile`);
   }
 
   // #358: the credential-free `record` job is gone with the qualification ledger. The gate's
   // verdict is the run's own conclusion, so no job validates, attaches or reproduces a record.
-  assert.equal(job(REMOVED_LEDGER_JOB), '', 'the gate entry must declare no record job');
+  assert.equal(workflow.jobs.some((candidate) => candidate.id === REMOVED_LEDGER_JOB), false,
+    'the gate entry must declare no record job');
   assert.doesNotMatch(qualify, /verify-qualification-record\.mjs/);
-  for (const [name, section] of ['preflight', 'reconcile', 'full', 'smoke'].map((name) => [name, job(name)])) {
-    assert.doesNotMatch(section, /qualification:generate|qualification:verify/, `${name} must not produce or verify a ledger`);
+  for (const job of workflow.jobs) {
+    assert.equal(stringsIn(job).some((value) => /qualification:generate|qualification:verify/.test(value)), false,
+      `${job.id} must not produce or verify a ledger`);
   }
 
   // The release decision is the green `full` run: there is no human approval job and no
   // approval Environment. The dispatch event (actor and time) and the run object are the audit
   // trail.
-  assert.equal(job('approve'), '', 'the gate entry must not declare an approval job');
-  assert.match(qualify, /dispatched_by/);
+  assert.equal(workflow.jobs.some((candidate) => candidate.id === 'approve'), false,
+    'the gate entry must not declare an approval job');
+  assert.equal(Object.hasOwn(inputs, 'dispatched_by'), true);
   assert.doesNotMatch(qualify, /beta-release-approval/);
   assert.doesNotMatch(qualify, /AwaitingApproval|Approved|Rejected/);
   // The workflow's last job is `smoke`, whose last step uploads the failure screenshots every
@@ -363,19 +399,25 @@ test('the consumer-side drift gate and the qualification ledger are removed from
   // artifact. #358: the qualification ledger is deleted too, so no job validates or attaches a
   // record. The deleted paths, jobs and artifacts must not return; the pins below keep what the
   // deletions had to leave standing.
-  const full = job('full');
+  const full = jobOf(workflow, 'full');
 
   // `full` keeps only the scopes a remaining step uses.
-  assert.match(full, /permissions:\n {6}contents: read\n {6}id-token: write\n {4}env:/);
+  assert.deepEqual(full.permissions, { contents: 'read', 'id-token': 'write' });
+  assert.ok(Object.keys(full.env).length > 0, 'full must declare its job environment');
   // Exactly one Actions read scope remains: `reconcile`'s own lifecycle lookback lists other
   // runs' artifacts, and no other job does.
-  assert.equal([...qualify.matchAll(/^ {6}actions: read$/gm)].length, 1, 'only reconcile may hold actions: read');
-  assert.match(job('reconcile'), /permissions:\n {6}actions: read\n {6}contents: read\n {6}id-token: write\n/);
+  assert.deepEqual(workflow.jobs.filter((candidate) => Object.hasOwn(candidate.permissions, 'actions'))
+    .map((candidate) => candidate.id), ['reconcile'], 'only reconcile may hold actions: read');
+  assert.deepEqual(jobOf(workflow, 'reconcile').permissions,
+    { actions: 'read', contents: 'read', 'id-token': 'write' });
   // No gate job may authenticate to the Actions API: the removed drift steps held the only
   // `secrets.GITHUB_TOKEN` uses outside `reconcile`, whose lifecycle lookback needs it.
   for (const name of ['preflight', 'full', 'smoke']) {
-    assert.doesNotMatch(job(name), /secrets\.GITHUB_TOKEN/, `${name} must hold no Actions API credential`);
+    assert.equal(stringsIn(jobOf(workflow, name)).some((value) => value.includes('secrets.GITHUB_TOKEN')), false,
+      `${name} must hold no Actions API credential`);
   }
+  assert.ok(stringsIn(jobOf(workflow, 'reconcile')).includes('${{ secrets.GITHUB_TOKEN }}'),
+    'reconcile is the one job that reads the Actions API');
 
   // `full` runs its own before-observation, the release-gating suite and the after-observation,
   // in that order, and nothing compares another run's evidence in between. #369: the order is read
@@ -401,9 +443,10 @@ test('the consumer-side drift gate and the qualification ledger are removed from
   for (const token of REMOVED_LEDGER_TOKENS) {
     assert.equal(qualify.includes(token), false, `the gate entry must not name the removed ledger token ${token}`);
   }
-  assert.equal(job(REMOVED_LEDGER_JOB), '', 'the gate entry must declare no record job');
+  assert.equal(workflow.jobs.some((candidate) => candidate.id === REMOVED_LEDGER_JOB), false,
+    'the gate entry must declare no record job');
   assert.doesNotMatch(qualify, /qualification-record\.json/);
-  assert.deepEqual(uploadList(full, GATE_DIAGNOSTICS), [
+  assert.deepEqual(artifactPaths(full, GATE_DIAGNOSTICS), [
     '.e2e-inputs/live-identity.json',
     '.e2e-inputs/service-release.json',
     '.e2e-inputs/beta-environment-before.json',
@@ -415,16 +458,18 @@ test('the consumer-side drift gate and the qualification ledger are removed from
     'test-results/**/error-context.md',
   ]);
   // The report the run keeps is declared once, as the job environment the reporter reads.
-  assert.match(qualify, new RegExp(`E2E_REPORT_PATH: ${GATE_REPORT_PATH.replaceAll('.', '\\.')}`));
+  assert.equal(full.env.E2E_REPORT_PATH, GATE_REPORT_PATH);
   assert.doesNotMatch(qualify, /E2E_QUALIFICATION_REPORT/);
 
   // The `smoke` diagnostic keeps its own evidence: the authenticated observation and its
   // revision upload, which no machine reads any more, and no verdict of its own.
-  const smoke = job('smoke');
-  assert.match(smoke, /name: tested-revisions-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/);
-  assert.match(smoke, /pnpm e2e:collect/);
+  const smoke = jobOf(workflow, 'smoke');
+  assert.equal(stepNamed(smoke, 'Upload tested revisions').with.name,
+    'tested-revisions-${{ github.run_id }}-${{ github.run_attempt }}');
+  assert.match(stepNamed(smoke, 'Confirm authenticated deployed tuple remained stable').run, /pnpm e2e:collect/);
   for (const name of ['preflight', 'smoke', 'reconcile']) {
-    assert.doesNotMatch(job(name), /verify-smoke-drift/, `${name} must never run the removed drift gate`);
+    assert.equal(stringsIn(jobOf(workflow, name)).some((value) => value.includes('verify-smoke-drift')), false,
+      `${name} must never run the removed drift gate`);
   }
 
   // No workflow may reference the deleted vendored contract.
@@ -435,24 +480,30 @@ test('the consumer-side drift gate and the qualification ledger are removed from
 
 test('no gate job downloads a producer deployment record or checks out producer source', () => {
   for (const name of ['preflight', 'reconcile', 'full', 'smoke']) {
-    const section = job(name);
-    assert.doesNotMatch(section, /platform-deployment-record\.json/, `${name} must not retain the retired platform record`);
-    assert.doesNotMatch(section, /\.e2e-inputs\/deployment-record\.json/, `${name} must not retain the retired workload record`);
-    assert.doesNotMatch(section, /repository: anywear-ai\/AnyWear-Infra/, `${name} must not check out the Infra observer`);
+    const job = jobOf(workflow, name);
+    for (const token of ['platform-deployment-record.json', '.e2e-inputs/deployment-record.json']) {
+      assert.equal(stringsIn(job).some((value) => value.includes(token)), false,
+        `${name} must not retain the retired ${token}`);
+    }
+    for (const step of job.steps) {
+      assert.notEqual(step.with.repository, 'anywear-ai/AnyWear-Infra', `${name} must not check out the Infra observer`);
+    }
   }
   // The full job writes and retains the two files it reads the live tuple from: the live
   // identity and the Service release identity (#193 renamed the identity input and removed the
   // manifest bytes from the path).
-  const full = job('full');
-  assert.match(full, /\.e2e-inputs\/live-identity\.json/);
-  assert.match(full, /\.e2e-inputs\/service-release\.json/);
-  assert.doesNotMatch(full, /service-artifacts\.json/);
+  const full = jobOf(workflow, 'full');
+  const diagnostics = artifactPaths(full, GATE_DIAGNOSTICS);
+  assert.ok(diagnostics.includes('.e2e-inputs/live-identity.json'));
+  assert.ok(diagnostics.includes('.e2e-inputs/service-release.json'));
+  assert.equal(stringsIn(full).some((value) => value.includes('service-artifacts.json')), false);
   assert.doesNotMatch(qualify, /service-artifacts\.json/);
   assert.doesNotMatch(qualify, /manifest_asset_id|manifest_sha256/);
 });
 
 test('the only activation switch in this repository is ENABLE_BETA_MUTATION', () => {
-  const names = new Set([...qualify.matchAll(/\bENABLE_[A-Z0-9_]+\b/g)].map((match) => match[0]));
+  const names = new Set(stringsIn(workflow)
+    .flatMap((value) => [...value.matchAll(/\bENABLE_[A-Z0-9_]+\b/g)].map((match) => match[0])));
   assert.deepEqual([...names], ['ENABLE_BETA_MUTATION']);
   assert.doesNotMatch(check, /\bENABLE_[A-Z0-9_]+\b/);
   const guard = readFileSync(join(repositoryRoot, 'scripts', 'execution-guard.mjs'), 'utf8');
@@ -492,14 +543,16 @@ test('the daily reconcile dispatch belongs to AnyWear-Infra and no E2E schedule 
 
   // The receiver keeps exactly what the Infra entry dispatches: the closed operation menu and
   // the `scheduled` trigger bound to the reconcile operation and slot offset 0.
-  const scheduled = /^ {12}scheduled\)\n([\s\S]*?)^ {14};;$/m.exec(qualify)?.[1] ?? '';
-  assert.ok(scheduled.length > 0, 'the preflight must keep the scheduled trigger');
+  const validation = stepNamed(jobOf(workflow, 'preflight'),
+    'Validate the dispatch operation, trigger and input scope');
+  const scheduled = triggerBranch(validation.run, 'scheduled');
   assert.match(scheduled, /trigger scheduled requires operation reconcile/);
   assert.match(scheduled, /trigger scheduled requires worker_slot_offset 0/);
   // #358: the closed set is the gate wording; the retired spellings are deleted from the input
   // and the validator together.
-  assert.match(inputBlock('trigger'), /options: \[manual, deploy-smoke, deploy-gate, release-gate, scheduled\]/);
-  assert.match(inputBlock('operation'), /options: \[full, smoke, reconcile\]/);
+  const inputs = workflow.triggers.workflow_dispatch.inputs;
+  assert.deepEqual(inputs.trigger.options, ['manual', 'deploy-smoke', 'deploy-gate', 'release-gate', 'scheduled']);
+  assert.deepEqual(inputs.operation.options, ['full', 'smoke', 'reconcile']);
 });
 
 test('the preflight admits a gate through one credential-free outbound writer read', () => {
@@ -508,22 +561,22 @@ test('the preflight admits a gate through one credential-free outbound writer re
   // allocation 7) with the same app id and private key the Service read uses, and the other
   // reads the writer runs through `scripts/writer-admission.mjs`. The mint is a step of its own
   // because every App token in this repository is minted by that reviewed action.
-  const preflight = job('preflight');
-  const token = stepSection(preflight, 'Generate Infra writer read token');
-  assert.match(token, /uses: actions\/create-github-app-token@v3/);
-  assert.match(token, /app-id: \$\{\{ vars\.APP_ID \}\}/);
-  assert.match(token, /private-key: \$\{\{ secrets\.APP_PRIVATE_KEY \}\}/);
-  assert.match(token, /repositories: AnyWear-Infra/);
-  assert.match(token, /permission-actions: read/);
-  assert.doesNotMatch(token, /permission-contents|permission-actions: write/);
+  const preflight = jobOf(workflow, 'preflight');
+  const token = stepNamed(preflight, 'Generate Infra writer read token');
+  assert.equal(token.uses, 'actions/create-github-app-token@v3');
+  assert.equal(token.with['app-id'], '${{ vars.APP_ID }}');
+  assert.equal(token.with['private-key'], '${{ secrets.APP_PRIVATE_KEY }}');
+  assert.equal(token.with.repositories, 'AnyWear-Infra');
+  assert.equal(token.with['permission-actions'], 'read');
+  assert.equal(Object.hasOwn(token.with, 'permission-contents'), false);
+  assert.notEqual(token.with['permission-actions'], 'write');
 
-  const admission = stepSection(preflight, 'Admit this gate only when no Infra writer holds the tuple');
-  assert.match(admission, /GH_TOKEN: \$\{\{ steps\.infra-writer-token\.outputs\.token \}\}/);
-  assert.match(admission, /DISPATCHED_BY: \$\{\{ inputs\.dispatched_by \}\}/);
+  const admission = stepNamed(preflight, 'Admit this gate only when no Infra writer holds the tuple');
+  assert.equal(admission.env.GH_TOKEN, '${{ steps.infra-writer-token.outputs.token }}');
+  assert.equal(admission.env.DISPATCHED_BY, '${{ inputs.dispatched_by }}');
   // One declared command, and one input: the rule's only exemption is the dispatch's
   // `dispatched_by` matching a candidate run — there is no second exemption flag.
-  assert.deepEqual(admission.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('run: ')),
-    ['run: node scripts/writer-admission.mjs --dispatched-by "$DISPATCHED_BY"']);
+  assert.equal(admission.run, 'node scripts/writer-admission.mjs --dispatched-by "$DISPATCHED_BY"');
 
   // #344 review: the read belongs to the operator entry. `manual` is the human dispatch of all
   // three operations and `release-gate` the human re-gate; the automated dispatches are the
@@ -533,10 +586,10 @@ test('the preflight admits a gate through one credential-free outbound writer re
   //
   // #358: the retired `release-qualify` spelling is deleted from the gate, so an operator cannot
   // dispatch a value that skips the read.
-  const gate = /^ {8}if: (.+)$/m.exec(admission)?.[1] ?? '';
+  const gate = admission.if;
   assert.equal(gate, "inputs.trigger == 'manual' || inputs.trigger == 'release-gate'",
     'the admission must be gated on the operator triggers');
-  assert.equal(/^ {8}if: (.+)$/m.exec(token)?.[1] ?? '', gate, 'the token mint must carry the admission gate');
+  assert.equal(token.if, gate, 'the token mint must carry the admission gate');
 
   const gated = admittedTriggers(gate);
   assert.deepEqual([...gated].sort(), ['manual', 'release-gate'],
@@ -551,7 +604,7 @@ test('the preflight admits a gate through one credential-free outbound writer re
   // The step sits after the source and operation-scope checks and before the Service read, so
   // it precedes every job that can hold an AWS credential; it declares no environment and no
   // AWS or OIDC material of its own. #369: the position is an index into the parsed step list.
-  const preflightSteps = stepNames(jobOf(workflow, 'preflight'));
+  const preflightSteps = stepNames(preflight);
   const admissionIndex = preflightSteps.indexOf('Admit this gate only when no Infra writer holds the tuple');
   assert.ok(admissionIndex > preflightSteps.indexOf('Require protected execution'));
   assert.ok(admissionIndex < preflightSteps.indexOf('Generate Service artifact read token'));
@@ -560,21 +613,17 @@ test('the preflight admits a gate through one credential-free outbound writer re
 
   // Both new steps are credential-free: the job's absent environment and its parsed permissions
   // are unchanged by the addition.
-  assert.deepEqual(jobOf(workflow, 'preflight').permissions, { contents: 'read' });
-  for (const step of [token, admission]) assert.doesNotMatch(step, /configure-aws-credentials|id-token|environment:/);
+  assert.deepEqual(preflight.permissions, { contents: 'read' });
+  assert.equal(preflight.environment, undefined);
+  for (const step of [token, admission]) {
+    assert.equal((step.uses ?? '').includes('configure-aws-credentials'), false);
+    assert.equal(stringsIn(step).some((value) => value.includes('id-token')), false);
+  }
 });
 
 // #287: the cleanup capability version ARN is read from the deployment by one resolver, pinned
 // once per job, and gated before the first account or deletion. The retired repository variable
 // must not return, and no second reader may appear.
-function stepSection(section, header) {
-  const start = section.indexOf(`- name: ${header}`);
-  assert.ok(start >= 0, `${header} must be a step of this job`);
-  const rest = section.slice(start + 1);
-  const next = rest.search(/\n {6}- name: /);
-  return `- name: ${header}` + (next < 0 ? rest : rest.slice(0, next));
-}
-
 test('both entries read the cleanup capability version from the deployment, once per job', () => {
   // No workflow reads the retired repository variable, in any spelling.
   for (const [name, source] of [['beta-e2e.yml', qualify], ['check.yml', check]]) {
@@ -605,17 +654,24 @@ test('both entries read the cleanup capability version from the deployment, once
     assert.match(identity.run, /\} >> "\$GITHUB_ENV"/,
       `${name} must append the resolved value to the job environment`);
   }
-  // #369: the gate is named in the suite step of each job. That the block runs the execution guard
-  // first, the gate second and the suite third is no longer asserted: a `run:` block is one shell,
-  // and the order inside it is review (the loss is recorded in the pull request).
-  const gated = [
+  // #370 item 6: in each gate job the cleanup-capability gate runs in the suite step, not in a
+  // second step. The set of step names whose `run` names the gate must be exactly the suite
+  // step, so a gate moved into a separate step, wrapped in its own `if:`, or dropped fails.
+  //
+  // Retired: the order *inside* one `run:` block. `bash -e` aborts the step when the gate
+  // refuses, so a reorder shows as a failed run; it becomes assertable as structure only if the
+  // gate becomes its own step, and `beta-e2e.yml` does not change.
+  const suiteSteps = [
     ['full', 'Run the release-gating business regression suite'],
     ['smoke', 'Run deployed Beta smoke tests'],
     ['reconcile', 'Reconcile recent E2E leftover identities'],
   ];
-  for (const [name, header] of gated) {
-    assert.match(stepNamed(jobOf(workflow, name), header).run, /node scripts\/cleanup-capability\.mjs gate/,
-      `${name}: the suite step must still gate on the cleanup capability`);
+  for (const [name, suiteStep] of suiteSteps) {
+    const gated = jobOf(workflow, name).steps
+      .filter((step) => /\bcleanup-capability\.mjs gate\b/.test(step.run ?? ''))
+      .map((step) => step.name);
+    assert.deepEqual(gated, [suiteStep],
+      `${name}: the only step that names the cleanup-capability gate must be the suite step`);
   }
 });
 
