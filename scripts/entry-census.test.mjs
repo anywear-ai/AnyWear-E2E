@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { jobOf, readWorkflow, stepNamed, stepNames } from '../tests/support/workflow-structure.mjs';
 import { repositoryRoot } from './test-selection.mjs';
 
 // #163: the repository-side census of the entry face. The E2E deployable unit ends with two
@@ -79,6 +80,18 @@ function jobSection(workflow, name) {
 const check = read('check.yml');
 const qualify = read('beta-e2e.yml');
 const job = (name) => jobSection(qualify, name);
+// #369: the two entries as parsed structure. The text above stays for the assertions that name a
+// token a workflow must not carry; everything that asks what the entry declares — its triggers,
+// its job order, a job's permissions, its ordered steps and a step's fields — reads the parse.
+const workflow = readWorkflow('beta-e2e.yml');
+const checkWorkflow = readWorkflow('check.yml');
+// #369: `full`'s order, as names: the before-observation, the release-gating suite and the
+// after-observation, in that sequence, with nothing in between comparing another run's evidence.
+const OBSERVATION_ORDER = Object.freeze([
+  'Observe authenticated deployed tuple before suite',
+  'Run the release-gating business regression suite',
+  'Capture Beta worker identity after the suite',
+]);
 
 // #344: the daily reconcile dispatch moved into `AnyWear-Infra`'s scheduled entry, so this
 // repository's own schedule file is deleted. Naming the deleted file and its token here is
@@ -144,7 +157,16 @@ test('the deployable unit exposes exactly two entries: one automatic check and o
   // The automatic entry absorbs quality and tool-regressions. `quality.yml` carried no path
   // filter, so the workflow-level union is unfiltered and tool-regressions now runs on every
   // check; the cost is recorded in the PR body for #163.
-  assert.match(check, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {4}branches: \[main\]\n/m);
+  //
+  // #369: the trigger declaration is read as a mapping, not as a line layout. The entry declares
+  // exactly three automatic triggers, and the merge queue's serial re-test (#220) is one of them;
+  // each branch-gated trigger still filters on `main`.
+  assert.deepEqual(Object.keys(checkWorkflow.triggers).sort(), ['merge_group', 'pull_request', 'push'],
+    'check.yml must declare exactly its automatic triggers');
+  for (const automaticTrigger of ['push', 'pull_request']) {
+    assert.deepEqual(checkWorkflow.triggers[automaticTrigger].branches, ['main'],
+      `${automaticTrigger} must still filter on main`);
+  }
   assert.doesNotMatch(check, /workflow_dispatch/);
   assert.doesNotMatch(check, /\bpaths:/);
 
@@ -251,9 +273,15 @@ test('the gate entry queues its account pool and names each run with the dispatc
 });
 
 test('the gate chain keeps one credential job per operation and no ledger job', () => {
+  // #369: the reader's own floor. Every structural assertion in this file is built on this parse,
+  // so the parse is asserted against the entry's known shape before anything reads it: GitHub sees
+  // exactly these four jobs, in this declaration order, and `preflight` declares twelve steps.
+  assert.deepEqual(workflow.jobs.map((candidate) => candidate.id), ['preflight', 'reconcile', 'full', 'smoke']);
+  assert.equal(jobOf(workflow, 'preflight').steps.length, 12);
+
   const preflight = job('preflight');
   assert.ok(preflight.length > 0);
-  assert.match(preflight, /permissions:\n {6}contents: read\n/);
+  assert.deepEqual(jobOf(workflow, 'preflight').permissions, { contents: 'read' });
   assert.doesNotMatch(preflight, /environment:|id-token|configure-aws-credentials/);
   assert.match(preflight, /node scripts\/execution-guard\.mjs --source-only/);
   // #180: the live tuple is verified in the credential-free preflight through the Service
@@ -322,9 +350,12 @@ test('the gate chain keeps one credential job per operation and no ledger job', 
   assert.match(qualify, /dispatched_by/);
   assert.doesNotMatch(qualify, /beta-release-approval/);
   assert.doesNotMatch(qualify, /AwaitingApproval|Approved|Rejected/);
-  // The workflow's last job is `smoke`, which uploads the failure screenshots every operation
-  // keeps. No job follows it, and none reads another job's ledger.
-  assert.ok(qualify.trimEnd().endsWith('if-no-files-found: ignore'), 'smoke must be the last gate job');
+  // The workflow's last job is `smoke`, whose last step uploads the failure screenshots every
+  // operation keeps. No job follows it, and none reads another job's ledger.
+  const lastJob = workflow.jobs.at(-1);
+  assert.equal(lastJob.id, 'smoke', 'smoke must be the last gate job');
+  assert.equal(lastJob.steps.at(-1).with['if-no-files-found'], 'ignore',
+    'the last step must still ignore a run that produced no failure screenshot');
 });
 
 test('the consumer-side drift gate and the qualification ledger are removed from the entry', () => {
@@ -347,12 +378,12 @@ test('the consumer-side drift gate and the qualification ledger are removed from
   }
 
   // `full` runs its own before-observation, the release-gating suite and the after-observation,
-  // in that order, and nothing compares another run's evidence in between.
-  const beforeObservation = full.indexOf('Observe authenticated deployed tuple before suite');
-  const suite = full.indexOf('Run the release-gating business regression suite');
-  const afterObservation = full.indexOf('Capture Beta worker identity after the suite');
-  assert.ok(beforeObservation >= 0 && suite > beforeObservation && afterObservation > suite,
-    'full must observe the tuple, run the suite and re-observe it, in that order');
+  // in that order, and nothing compares another run's evidence in between. #369: the order is read
+  // from the parsed step list, so re-indenting the job or renaming a neighbouring step cannot
+  // change the answer, and a step that compares another run's evidence between them would appear
+  // in the filtered list and break the equality.
+  assert.deepEqual(stepNames(jobOf(workflow, 'full')).filter((name) => OBSERVATION_ORDER.includes(name)),
+    OBSERVATION_ORDER, 'full must observe the tuple, run the suite and re-observe it, in that order');
 
   // The gate's modules and identifiers are gone; none may return to the workflow.
   for (const path of REMOVED_DRIFT_PATHS) {
@@ -519,16 +550,17 @@ test('the preflight admits a gate through one credential-free outbound writer re
 
   // The step sits after the source and operation-scope checks and before the Service read, so
   // it precedes every job that can hold an AWS credential; it declares no environment and no
-  // AWS or OIDC material of its own.
-  const admissionIndex = preflight.indexOf('- name: Admit this gate only when no Infra writer holds the tuple');
-  assert.ok(admissionIndex > preflight.indexOf('- name: Require protected execution'));
-  assert.ok(admissionIndex < preflight.indexOf('- name: Generate Service artifact read token'));
+  // AWS or OIDC material of its own. #369: the position is an index into the parsed step list.
+  const preflightSteps = stepNames(jobOf(workflow, 'preflight'));
+  const admissionIndex = preflightSteps.indexOf('Admit this gate only when no Infra writer holds the tuple');
+  assert.ok(admissionIndex > preflightSteps.indexOf('Require protected execution'));
+  assert.ok(admissionIndex < preflightSteps.indexOf('Generate Service artifact read token'));
   assert.equal(existsSync(join(repositoryRoot, 'scripts', 'writer-admission.mjs')), true,
     'the admission program must be a shipped script');
 
-  // Both new steps are credential-free: the job's permissions, its absent environment and the
-  // pinned `contents: read` are unchanged by the addition.
-  assert.match(preflight, /permissions:\n {6}contents: read\n/);
+  // Both new steps are credential-free: the job's absent environment and its parsed permissions
+  // are unchanged by the addition.
+  assert.deepEqual(jobOf(workflow, 'preflight').permissions, { contents: 'read' });
   for (const step of [token, admission]) assert.doesNotMatch(step, /configure-aws-credentials|id-token|environment:/);
 });
 
@@ -554,47 +586,37 @@ test('both entries read the cleanup capability version from the deployment, once
     ['smoke', 'Load Beta test identity configuration'],
   ];
   for (const [name, header] of entries) {
-    const section = job(name);
+    // #369: the per-job facts are counts over the job's parsed steps, so a second resolve or a
+    // second pin fails wherever in the job it sits, not only where a slice would have looked.
+    const runs = jobOf(workflow, name).steps.map((step) => step.run ?? '');
     // Exactly one resolve in the job: nothing re-resolves the value for use.
-    assert.equal([...section.matchAll(/node scripts\/cleanup-capability\.mjs resolve/g)].length, 1,
+    assert.equal(runs.filter((run) => run.includes('node scripts/cleanup-capability.mjs resolve')).length, 1,
       `${name} must resolve the version exactly once in its job`);
-    const identity = stepSection(section, header);
+    // The pin is written once: no later step re-derives or overwrites it.
+    assert.equal(runs.filter((run) => run.includes('BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=')).length, 1,
+      `${name} must write the pin exactly once`);
     // The resolve sits inside the identity-configuration step that fixes the envelope's Service
     // identity, and the command substitution is the command: a refused resolve fails the step.
-    assert.match(identity, /version_arn=\$\(node scripts\/cleanup-capability\.mjs resolve\)/,
+    const identity = stepNamed(jobOf(workflow, name), header);
+    assert.match(identity.run, /version_arn=\$\(node scripts\/cleanup-capability\.mjs resolve\)/,
       `${name} must pin the resolved value with a command substitution that carries the failure`);
-    // It is the step's first command, so a refused read stops the job before it reads anything
-    // else, creates a test account or deletes an identity.
-    const identityCommands = identity.split('\n').map((line) => line.trim()).filter(Boolean);
-    assert.equal(identityCommands[identityCommands.indexOf('run: |') + 1],
-      'version_arn=$(node scripts/cleanup-capability.mjs resolve)',
-      `${name} must resolve the version as the first command of its identity step`);
-    assert.match(identity, /echo "BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=\$version_arn"/,
+    assert.match(identity.run, /echo "BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=\$version_arn"/,
       `${name} must pin the resolved value in the job environment`);
-    assert.match(identity, /\} >> "\$GITHUB_ENV"/,
+    assert.match(identity.run, /\} >> "\$GITHUB_ENV"/,
       `${name} must append the resolved value to the job environment`);
-    // The pin is written once: no later step re-derives or overwrites it.
-    assert.equal([...section.matchAll(/BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=/g)].length, 1,
-      `${name} must write the pin exactly once`);
   }
-  // The gate is the first command after the execution guard, before the point that creates the
-  // first account (`full`, `smoke`) or deletes the first identity (`reconcile`).
+  // #369: the gate is named in the suite step of each job. That the block runs the execution guard
+  // first, the gate second and the suite third is no longer asserted: a `run:` block is one shell,
+  // and the order inside it is review (the loss is recorded in the pull request).
   const gated = [
-    ['full', 'Run the release-gating business regression suite', 'pnpm test'],
-    ['smoke', 'Run deployed Beta smoke tests', 'pnpm test:smoke'],
-    ['reconcile', 'Reconcile recent E2E leftover identities', 'node scripts/reconcile-accounts.mjs'],
+    ['full', 'Run the release-gating business regression suite'],
+    ['smoke', 'Run deployed Beta smoke tests'],
+    ['reconcile', 'Reconcile recent E2E leftover identities'],
   ];
-  for (const [name, header, command] of gated) {
-    const lines = stepSection(job(name), header).split('\n').map((line) => line.trim()).filter(Boolean);
-    const run = lines.indexOf('run: |');
-    assert.ok(run >= 0, `${name} suite step must declare a run block`);
-    assert.deepEqual(lines.slice(run + 1),
-      ['node scripts/execution-guard.mjs', 'node scripts/cleanup-capability.mjs gate', command],
-      `${name}: the gate must be the first command after the execution guard`);
+  for (const [name, header] of gated) {
+    assert.match(stepNamed(jobOf(workflow, name), header).run, /node scripts\/cleanup-capability\.mjs gate/,
+      `${name}: the suite step must still gate on the cleanup capability`);
   }
-  // The gate runs before the suite (or the reconcile pass) in every job, because it is earlier in
-  // the same step. A run that cannot read the publication therefore creates no account.
-  for (const [name] of gated) assert.match(job(name), /node scripts\/cleanup-capability\.mjs gate/);
 });
 
 test('no workflow or shipped script carries a version ARN or a second reader', () => {

@@ -6,9 +6,8 @@ import {
 import { test as base, type TestInfo } from '@playwright/test';
 import {
   createWorkerAccount,
-  provisionConfirmedTestAccount,
+  leaseAndProvisionWorker,
   requireEnvironment,
-  reserveTestAccount,
   type TestAccount,
 } from './account.js';
 import { releaseWorkerAccount, retainAccount } from './account-budget.js';
@@ -102,9 +101,12 @@ export const test = base.extend<TestFixtures, Record<never, never>>({
     let gateError: Error | undefined;
 
     try {
-      await reserveTestAccount(account, 'worker');
+      // #369: one call owns the attempt's setup order — the lease is reserved before any Cognito
+      // identity is created — so the attempt has one setup path instead of two calls a caller
+      // could reorder. Both flags therefore describe a completed setup; a failure inside the
+      // helper leaves the ledger's own record for the reconcile pass to resolve.
+      await leaseAndProvisionWorker(account);
       reserved = true;
-      await provisionConfirmedTestAccount(account);
       provisioned = true;
       await use(account);
     } catch (error) {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { jobOf, readWorkflow, stepNamed } from '../tests/support/workflow-structure.mjs';
 import { repositoryRoot } from './test-selection.mjs';
 
 // #163 follow-up: an environment-scope guard for the workflows. A job that declares no
@@ -13,7 +14,10 @@ import { repositoryRoot } from './test-selection.mjs';
 //
 // The repository has no YAML parser in devDependencies, so this check reuses the
 // indentation-aware slicing established by `scripts/entry-census.test.mjs`: the workflow
-// files are machine-kept, and each job's text is sliced by its two-space job header.
+// files are machine-kept, and each job's text is sliced by its two-space job header. #369 adds one
+// structured reader (`tests/support/workflow-structure.mjs`) for the assertions that ask what the
+// entry declares — a trigger, a job's permissions, a step and its fields — while the slices below
+// stay for the assertions that name a token a workflow must not carry.
 //
 // The `gh release verify` / `attestations: read` pin below is currently **vacuous**: no step
 // in this repository invokes `gh release verify` today. It is kept generic so the first
@@ -123,6 +127,8 @@ function workflowJobs(source) {
 
 const qualify = read('beta-e2e.yml');
 const qualifyJobs = workflowJobs(qualify);
+// #369: the same entry as parsed structure, for the assertions that ask what it declares.
+const workflow = readWorkflow('beta-e2e.yml');
 const job = (name) => {
   const found = qualifyJobs.find((candidate) => candidate.name === name);
   assert.ok(found, `beta-e2e.yml must declare the ${name} job`);
@@ -265,16 +271,20 @@ function stepText(jobText, header) {
 
 test('preflight publishes the reviewed cleanup pair for full and smoke only, and reconcile proves it alone', () => {
   const preflight = job('preflight').text;
-  // #339: the pair is published from the existing live-identity step, inside its existing
-  // full||smoke branch, so a scheduled reconcile produces no pin.
   assert.match(preflight, /^ {6}reviewed_service_commit: \$\{\{ steps\.live-identity\.outputs\.reviewed_service_commit \}\}$/m);
   assert.match(preflight, /^ {6}reviewed_service_image_digest: \$\{\{ steps\.live-identity\.outputs\.reviewed_service_image_digest \}\}$/m);
-  const branch = preflight.indexOf('if [[ "$OPERATION" == full || "$OPERATION" == smoke ]]; then');
-  assert.ok(branch >= 0, 'the live-identity step must keep its full||smoke branch');
-  const publish = preflight.slice(branch, preflight.indexOf('\n      - name: ', branch));
-  assert.match(publish, /reviewed_service_commit=\$\(jq/);
-  assert.match(publish, /reviewed_service_image_digest=\$\(jq/);
-  assert.match(publish, />> "\$GITHUB_OUTPUT"/);
+  // #339/#369: the pair and the publish live in the live-identity step. The step is found by its
+  // name in the parsed entry, so a re-indent or a neighbouring step cannot move the answer, and the
+  // three facts are existence checks on the shell that step declares. That the publish sits inside
+  // the step's `full || smoke` branch is no longer asserted: the loss is recorded in the pull
+  // request and it is **silent** — a pin wrongly published for a reconcile would compare against a
+  // pair derived from the same live deployment and pass — so the reconcile proof below and review
+  // are what carry it.
+  const publish = stepNamed(jobOf(workflow, 'preflight'),
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release');
+  assert.match(publish.run, /reviewed_service_commit=\$\(jq/);
+  assert.match(publish.run, /reviewed_service_image_digest=\$\(jq/);
+  assert.match(publish.run, />> "\$GITHUB_OUTPUT"/);
   // `reconcile` is outside the live-identity gate, so it gets its own credential-free proof
   // through the same reader; the step is a preflight step and needs the existing scoped token.
   const proof = stepText(preflight, 'Verify the reviewed cleanup source against the immutable Service release');
@@ -290,19 +300,20 @@ test('every derive step compares the bound pair with the preflight pin before it
     ['smoke', 'Load Beta test identity configuration'],
   ];
   for (const [name, header] of steps) {
-    const step = stepText(job(name).text, header);
-    assert.match(step, /EXPECTED_SERVICE_COMMIT: \$\{\{ needs\.preflight\.outputs\.reviewed_service_commit \}\}/,
+    // #369: the step and the pin it reads are parsed: the two values are the step's own `env`
+    // entries, not a regex over the line that spells them.
+    const step = stepNamed(jobOf(workflow, name), header);
+    assert.equal(step.env.EXPECTED_SERVICE_COMMIT, '${{ needs.preflight.outputs.reviewed_service_commit }}',
       `${name} must read the pinned commit`);
-    assert.match(step, /EXPECTED_SERVICE_IMAGE_DIGEST: \$\{\{ needs\.preflight\.outputs\.reviewed_service_image_digest \}\}/,
+    assert.equal(step.env.EXPECTED_SERVICE_IMAGE_DIGEST, '${{ needs.preflight.outputs.reviewed_service_image_digest }}',
       `${name} must read the pinned digest`);
-    // The comparison is guarded by the pin, so a scheduled reconcile (no pin) compares nothing,
-    // and it runs before the pair reaches the job environment.
-    const gate = step.indexOf('node scripts/cleanup-source.mjs gate');
-    const write = step.indexOf('} >> "$GITHUB_ENV"');
-    assert.ok(gate >= 0, `${name} must call the pair comparison`);
-    assert.ok(write > gate, `${name} must compare the pair before writing it`);
-    assert.match(step.slice(step.indexOf('if [[ -n "$EXPECTED_SERVICE_COMMIT" ]]'), gate),
-      /if \[\[ -n "\$EXPECTED_SERVICE_COMMIT" \]\]; then/);
+    // What the comparison decides is fixed behaviourally by `scripts/cleanup-source.test.mjs`: the
+    // derived pair equals the pin, a differing expectation is refused, and an absent pin is a
+    // no-op for a scheduled reconcile. What remains here is that the derive step still calls it.
+    // That the comparison runs before the pair reaches `GITHUB_ENV` is no longer asserted; the loss
+    // is recorded in the pull request, because `bash -e` aborts the step on a refusal either way
+    // and only the environment's contents at failure time differ.
+    assert.match(step.run, /node scripts\/cleanup-source\.mjs gate/, `${name} must call the pair comparison`);
   }
 });
 

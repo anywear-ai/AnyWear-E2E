@@ -997,14 +997,14 @@ test('an unset or malformed pinned value throws and writes refused evidence inst
 });
 
 test('no deferred return or silent-warn branch remains on the cleanup path', () => {
-  // The silent defer was `console.warn(...) ... return undefined`. Neither survives, and the
-  // function's declared result can no longer be an absent value.
+  // The silent defer was `console.warn(...) ... return undefined`. Neither survives. #369 deleted
+  // the two assertions that spelled the removal out as text — the multiline signature regex and the
+  // `return undefined` count. The declared result is carried by `tsc --noEmit` over
+  // `Promise<CleanupOperationEvidence>`, and the behaviour by the tests below: a refusal writes
+  // `operation_start` refused evidence instead of deferring (`an unset or malformed pinned value…`),
+  // and the verified path reads the pinned value back from disk (`the transport submits…`).
   assert.equal(capabilityOperationSource.includes('cleanup deferred'), false);
   assert.equal(capabilityOperationSource.includes('is not configured'), false);
-  assert.match(capabilityOperationSource,
-    /export async function runCleanupOperation\(inputs: ServiceCleanupInputs, environment: NodeJS\.ProcessEnv = process\.env,\s*\n\s*io\?: CleanupOperationIo, options: CleanupOperationOptions = \{\}\): Promise<CleanupOperationEvidence> \{/);
-  // The only `return undefined` left is the describe-not-found absence read.
-  assert.equal([...capabilityOperationSource.matchAll(/return undefined;/g)].length, 1);
 });
 
 test('the transport submits the pinned value verbatim and performs no CloudFormation read', async () => {
