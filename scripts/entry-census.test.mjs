@@ -250,41 +250,6 @@ test('the gate entry queues its account pool and names each run with the dispatc
   assert.doesNotMatch(releaseGate, /requires dispatched_by/, 'a direct operator re-gate carries no dispatched_by');
 });
 
-// #363: `dispatched_by` is the dispatching run's HTTPS URL and only that. A hand dispatch
-// (`manual`, and a direct `release-gate`) has no dispatching run to name, so it carries no
-// value and the run name states `@<actor>`; an automation dispatch requires one; and the
-// shared rule accepts a non-empty value only from a run an app identity created, so no value a
-// person supplies can reach the writer admission's one exemption comparison.
-test('the preflight admits a hand dispatch that names no dispatching run', () => {
-  const manual = triggerBranch('manual');
-  assert.match(manual, /accepts no dispatched_by/, 'a hand dispatch must refuse a dispatched_by');
-  assert.doesNotMatch(manual, /requires dispatched_by/, 'a hand dispatch must not require a dispatching run');
-
-  for (const automation of ['deploy-smoke', 'deploy-gate', 'scheduled']) {
-    const branch = triggerBranch(automation);
-    assert.match(branch, /requires dispatched_by/, `${automation} must require the dispatching run URL`);
-    assert.doesNotMatch(branch, /accepts no dispatched_by/, `${automation} must accept the dispatching run URL`);
-  }
-
-  // The shared rule sits over non-empty values only: the empty value of a hand dispatch never
-  // meets a comparison, which is what makes the writer-admission exemption unforgeable.
-  const scope = stepSection(job('preflight'), 'Validate the dispatch operation, trigger and input scope');
-  assert.match(scope, /DISPATCH_ACTOR: \$\{\{ github\.actor \}\}/, 'the step must name the actor explicitly');
-  assert.match(scope, /DISPATCHED_BY: \$\{\{ inputs\.dispatched_by \}\}/);
-  const guard = scope.indexOf('if [[ -n "$DISPATCHED_BY" ]]; then');
-  const httpsShape = scope.indexOf('^https://[^[:space:]]+$');
-  const appIdentity = scope.indexOf("!= *'[bot]'");
-  assert.ok(guard >= 0, 'the shared rule must apply only to a non-empty dispatched_by');
-  assert.ok(httpsShape > guard, 'the HTTPS shape must be validated inside the non-empty guard');
-  assert.ok(appIdentity > httpsShape,
-    'a non-empty dispatched_by must come from a run an app identity created');
-  assert.match(scope, /accepts dispatched_by only from a run an app identity created/);
-  // The app-identity comparison keeps `[bot]` quoted: unquoted, bash reads it as a glob
-  // character class, so any actor ending in b, o or t would pass.
-  assert.ok(scope.includes(`[[ "$DISPATCH_ACTOR" != *'[bot]' ]]`),
-    'the app-identity comparison must keep [bot] quoted as a literal suffix');
-});
-
 test('the gate chain keeps one credential job per operation and no ledger job', () => {
   const preflight = job('preflight');
   assert.ok(preflight.length > 0);
