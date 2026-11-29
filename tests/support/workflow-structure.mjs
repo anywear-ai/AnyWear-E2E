@@ -232,6 +232,9 @@ function workflowFrom(document, file) {
     triggers: document.on ?? {},
     permissions: document.permissions ?? {},
     env: document.env ?? {},
+    // #370: the workflow-level `concurrency:` mapping — the account-pool group, its
+    // cancellation property and its queue bound are values, not a line layout.
+    concurrency: document.concurrency ?? {},
     // `jobs:` is a mapping, so the jobs are exposed in declaration order as a list: "the last job"
     // and "job A runs before job B" are questions about that order.
     jobs: Object.entries(document.jobs ?? {}).map(([id, raw]) => jobOfMapping(id, raw)),
@@ -242,7 +245,7 @@ function workflowFrom(document, file) {
  * Read one workflow file and return its parsed structure.
  *
  * `file` is a name inside `.github/workflows/` (`'beta-e2e.yml'`) or an absolute path. The result
- * is `{ file, name, runName, triggers, permissions, env, jobs }`; `jobs` is an ordered list of
+ * is `{ file, name, runName, triggers, permissions, env, concurrency, jobs }`; `jobs` is an ordered list of
  * `{ id, ... }` objects carrying each job's own keys (`name`, `if`, `needs`, `outputs`, …) with
  * `permissions`, `env` and `steps` always present, and each step carries whatever fields it
  * declares with `with` and `env` always objects.
