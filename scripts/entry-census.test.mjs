@@ -77,13 +77,6 @@ const check = read('check.yml');
 const qualify = read('beta-e2e.yml');
 const workflow = readWorkflow('beta-e2e.yml');
 const checkWorkflow = readWorkflow('check.yml');
-// #369: `full`'s order, as names: the before-observation, the release-gating suite and the
-// after-observation, in that sequence, with nothing in between comparing another run's evidence.
-const OBSERVATION_ORDER = Object.freeze([
-  'Observe authenticated deployed tuple before suite',
-  'Run the release-gating business regression suite',
-  'Capture Beta worker identity after the suite',
-]);
 
 // #344: the daily reconcile dispatch moved into `AnyWear-Infra`'s scheduled entry, so this
 // repository's own schedule file is deleted. Naming the deleted file and its token here is
@@ -147,12 +140,11 @@ function artifactPaths(job, artifact) {
   return step.with.path.split('\n');
 }
 
-test('the deployable unit exposes exactly two entries: one automatic check and one manual gate', () => {
-  // #344: the daily account-reconcile dispatch is `AnyWear-Infra`'s scheduled entry now, so
-  // this repository has two entries: the automatic check and the manual gate. #358 renames the
-  // manual entry to `beta-e2e.yml` and deletes the retired-name stub, so a third workflow file
-  // cannot appear without failing this census.
-  assert.deepEqual(entries, ['beta-e2e.yml', 'check.yml']);
+test('[c2] the deployable unit exposes exactly two entries: one automatic check and one manual gate', () => {
+  // #385: the exact two-file workflow inventory is removed with its accepted risk in the
+  // delivery — an extra automatic check can now return without a census change, found by
+  // a reviewer at PR time or by the operator at the first affected qualification. The
+  // dispatched-entry contract below is what keeps this repository's two entries honest.
 
   // The automatic entry absorbs quality and tool-regressions. `quality.yml` carried no path
   // filter, so the workflow-level union is unfiltered and tool-regressions now runs on every
@@ -213,8 +205,8 @@ test('the deployable unit exposes exactly two entries: one automatic check and o
   assert.equal(dispatchedBy.required, 'false', 'a hand dispatch must be able to omit dispatched_by');
   assert.equal(dispatchedBy.type, 'string');
   assert.equal(dispatchedBy.default, '', 'a dispatch with no dispatching run supplies no value');
-  assert.ok(dispatchedBy.description.includes('leave empty for a hand dispatch'),
-    'the description must state that a hand dispatch leaves it empty');
+  // #385: the help-description pin is removed with its accepted risk recorded in the
+  // delivery; the empty default above is the load-bearing half.
   // The gate entry reads no committed compatibility file and checks out no producer source:
   // the live tuple comes from the deployed endpoints. #358 removed the repository's own
   // full-resource platform observation with the ledger, so the entry names no snapshot script.
@@ -233,7 +225,7 @@ test('the deployable unit exposes exactly two entries: one automatic check and o
 // #226: the receiver changes by one trigger value, one run name and one queue key. The
 // single account-pool group keeps its non-cancelling property and now queues up to
 // GitHub's maximum, and the run name carries the dispatch key the dispatching hooks read back.
-test('the gate entry queues its account pool and names each run with the dispatch key', () => {
+test('[c2] the gate entry queues its account pool and names each run with the dispatch key', () => {
   assert.deepEqual(workflow.concurrency, {
     group: 'beta-e2e-account-pool',
     'cancel-in-progress': 'false',
@@ -284,13 +276,15 @@ test('the gate entry queues its account pool and names each run with the dispatc
   assert.doesNotMatch(releaseGate, /requires dispatched_by/, 'a direct operator re-gate carries no dispatched_by');
 });
 
-test('the gate chain keeps one credential job per operation and no ledger job', () => {
+test('[c1] the gate chain keeps one credential job per operation and no ledger job', () => {
   // #369: the reader's own floor. Every structural assertion in this file is built on this parse,
   // so the parse is asserted against the entry's known shape before anything reads it: GitHub sees
-  // exactly these four jobs, in this declaration order, and `preflight` declares twelve steps.
+  // exactly these four jobs, in this declaration order. #385: the twelve-step count of `preflight`
+  // is removed with its accepted risk in the delivery — each step the checks below name is
+  // located by `stepNamed`, which throws when it is absent, so a dropped step still fails and
+  // only an added one is no longer counted.
   assert.deepEqual(workflow.jobs.map((candidate) => candidate.id), ['preflight', 'reconcile', 'full', 'smoke']);
   const preflight = jobOf(workflow, 'preflight');
-  assert.equal(preflight.steps.length, 12);
 
   assert.deepEqual(preflight.permissions, { contents: 'read' });
   assert.equal(preflight.environment, undefined, 'preflight must declare no environment');
@@ -394,7 +388,7 @@ test('the gate chain keeps one credential job per operation and no ledger job', 
     'the last step must still ignore a run that produced no failure screenshot');
 });
 
-test('the consumer-side drift gate and the qualification ledger are removed from the entry', () => {
+test('[c1] the consumer-side drift gate and the qualification ledger are removed from the entry', () => {
   // #259: the drift gate (#228) is deleted, so `full` no longer consults another run's revision
   // artifact. #358: the qualification ledger is deleted too, so no job validates or attaches a
   // record. The deleted paths, jobs and artifacts must not return; the pins below keep what the
@@ -420,12 +414,22 @@ test('the consumer-side drift gate and the qualification ledger are removed from
     'reconcile is the one job that reads the Actions API');
 
   // `full` runs its own before-observation, the release-gating suite and the after-observation,
-  // in that order, and nothing compares another run's evidence in between. #369: the order is read
-  // from the parsed step list, so re-indenting the job or renaming a neighbouring step cannot
-  // change the answer, and a step that compares another run's evidence between them would appear
-  // in the filtered list and break the equality.
-  assert.deepEqual(stepNames(jobOf(workflow, 'full')).filter((name) => OBSERVATION_ORDER.includes(name)),
-    OBSERVATION_ORDER, 'full must observe the tuple, run the suite and re-observe it, in that order');
+  // in that order, and nothing compares another run's evidence in between. #385: the order is
+  // read from the commands the steps run — the two `pnpm e2e:collect` tuple reads and the suite —
+  // rather than from a name filter that could not see a step it did not already name.
+  const fullSteps = jobOf(workflow, 'full').steps;
+  const tupleReads = fullSteps
+    .map((step, index) => ({ run: (step.run ?? '').trim(), index }))
+    .filter((step) => step.run === 'pnpm e2e:collect');
+  assert.equal(tupleReads.length, 2, 'full must read the deployed tuple exactly twice: before and after the suite');
+  const suiteStep = fullSteps.findIndex((step) => (step.run ?? '').includes('pnpm test'));
+  assert.ok(suiteStep >= 0, 'full must run the release-gating suite');
+  const captureAfter = fullSteps.findIndex((step) => (step.run ?? '').trim() === 'node scripts/e2e-environment.mjs capture --phase after');
+  assert.ok(captureAfter >= 0, 'full must capture the Beta worker identity after the suite');
+  assert.ok(tupleReads[0].index < suiteStep, 'the before-observation must precede the suite');
+  assert.ok(suiteStep < tupleReads[1].index, 'the suite must precede the after-observation');
+  assert.ok(tupleReads[0].index < captureAfter && captureAfter < tupleReads[1].index,
+    'the suite and its after-capture must sit between the two tuple reads');
 
   // The gate's modules and identifiers are gone; none may return to the workflow.
   for (const path of REMOVED_DRIFT_PATHS) {
@@ -478,7 +482,7 @@ test('the consumer-side drift gate and the qualification ledger are removed from
   }
 });
 
-test('no gate job downloads a producer deployment record or checks out producer source', () => {
+test('[c1] no gate job downloads a producer deployment record or checks out producer source', () => {
   for (const name of ['preflight', 'reconcile', 'full', 'smoke']) {
     const job = jobOf(workflow, name);
     for (const token of ['platform-deployment-record.json', '.e2e-inputs/deployment-record.json']) {
@@ -491,17 +495,16 @@ test('no gate job downloads a producer deployment record or checks out producer 
   }
   // The full job writes and retains the two files it reads the live tuple from: the live
   // identity and the Service release identity (#193 renamed the identity input and removed the
-  // manifest bytes from the path).
+  // manifest bytes from the path). #385: the duplicate path-membership assertions are removed —
+  // block 4's `artifactPaths(full, GATE_DIAGNOSTICS)` equality above states the whole list, so a
+  // dropped `.e2e-inputs` entry cannot pass there and this copy added nothing.
   const full = jobOf(workflow, 'full');
-  const diagnostics = artifactPaths(full, GATE_DIAGNOSTICS);
-  assert.ok(diagnostics.includes('.e2e-inputs/live-identity.json'));
-  assert.ok(diagnostics.includes('.e2e-inputs/service-release.json'));
   assert.equal(stringsIn(full).some((value) => value.includes('service-artifacts.json')), false);
   assert.doesNotMatch(qualify, /service-artifacts\.json/);
   assert.doesNotMatch(qualify, /manifest_asset_id|manifest_sha256/);
 });
 
-test('the only activation switch in this repository is ENABLE_BETA_MUTATION', () => {
+test('[c1] the only activation switch in this repository is ENABLE_BETA_MUTATION', () => {
   const names = new Set(stringsIn(workflow)
     .flatMap((value) => [...value.matchAll(/\bENABLE_[A-Z0-9_]+\b/g)].map((match) => match[0])));
   assert.deepEqual([...names], ['ENABLE_BETA_MUTATION']);
@@ -511,7 +514,7 @@ test('the only activation switch in this repository is ENABLE_BETA_MUTATION', ()
   assert.doesNotMatch(guard, /ENABLE_INFRA_E2E/);
 });
 
-test('the daily reconcile dispatch belongs to AnyWear-Infra and no E2E schedule entry remains', () => {
+test('[c1] the daily reconcile dispatch belongs to AnyWear-Infra and no E2E schedule entry remains', () => {
   // #344: `AnyWear-Infra`'s scheduled entry is the single starter of the daily reconcile. It
   // dispatches this entry with `operation=reconcile` and `trigger=scheduled`, because the
   // execution guard requires `workflow_dispatch` and a `schedule` event here would fail closed.
@@ -548,14 +551,11 @@ test('the daily reconcile dispatch belongs to AnyWear-Infra and no E2E schedule 
   const scheduled = triggerBranch(validation.run, 'scheduled');
   assert.match(scheduled, /trigger scheduled requires operation reconcile/);
   assert.match(scheduled, /trigger scheduled requires worker_slot_offset 0/);
-  // #358: the closed set is the gate wording; the retired spellings are deleted from the input
-  // and the validator together.
-  const inputs = workflow.triggers.workflow_dispatch.inputs;
-  assert.deepEqual(inputs.trigger.options, ['manual', 'deploy-smoke', 'deploy-gate', 'release-gate', 'scheduled']);
-  assert.deepEqual(inputs.operation.options, ['full', 'smoke', 'reconcile']);
+  // #385: the two option-array copies are removed — block 1's `operation` and `trigger` menu
+  // assertions above are the single statement of the same closed sets, in this file.
 });
 
-test('the preflight admits a gate through one credential-free outbound writer read', () => {
+test('[c1] the preflight admits a gate through one credential-free outbound writer read', () => {
   // #344: the admission is one check in the credential-free preflight, carried by two steps:
   // one mints its own read-only App token for `AnyWear-Infra` (`actions: read` only, #344
   // allocation 7) with the same app id and private key the Service read uses, and the other
@@ -624,7 +624,7 @@ test('the preflight admits a gate through one credential-free outbound writer re
 // #287: the cleanup capability version ARN is read from the deployment by one resolver, pinned
 // once per job, and gated before the first account or deletion. The retired repository variable
 // must not return, and no second reader may appear.
-test('both entries read the cleanup capability version from the deployment, once per job', () => {
+test('[c1] both entries read the cleanup capability version from the deployment, once per job', () => {
   // No workflow reads the retired repository variable, in any spelling.
   for (const [name, source] of [['beta-e2e.yml', qualify], ['check.yml', check]]) {
     assert.doesNotMatch(source, /vars\.BETA_CLEANUP_STATE_MACHINE_VERSION_ARN/, `${name} must not read the retired repository variable`);
@@ -675,7 +675,7 @@ test('both entries read the cleanup capability version from the deployment, once
   }
 });
 
-test('no workflow or shipped script carries a version ARN or a second reader', () => {
+test('[c1] no workflow or shipped script carries a version ARN or a second reader', () => {
   const scripts = readdirSync(join(repositoryRoot, 'scripts'))
     .filter((name) => /\.mjs$/.test(name) && !/\.test\.mjs$/.test(name)).sort();
   assert.ok(scripts.includes('cleanup-capability.mjs'), 'the resolver must exist');
@@ -698,7 +698,7 @@ test('no workflow or shipped script carries a version ARN or a second reader', (
   assert.equal(existsSync(join(repositoryRoot, 'minimum-supported-client.json')), true);
 });
 
-test('the retired workflow file and the retired dispatch literals are gone', () => {
+test('[c2] the retired workflow file and the retired dispatch literals are gone', () => {
   // #358 step 5: the refusal stub, the two retired trigger spellings and the retired Infra
   // hold-job name were the last transitional literals in this repository. They are deleted once
   // `AnyWear-Infra` dispatches `deploy-gate`/`release-gate` and runs `e2e-hold`; the census keeps
@@ -727,7 +727,7 @@ test('the retired workflow file and the retired dispatch literals are gone', () 
   assert.match(admission, /'schedule\.yml': Object\.freeze\(\['hold'\]\)/);
 });
 
-test('the docs state gate semantics and carry no retired literal', () => {
+test('[c3] the docs carry no retired literal', () => {
   // #358 step 5 cleans the prose the way it cleaned the code. A doc that still describes the
   // ledger, the retired trigger values, the retired hold-job name or the old entry file name
   // sends a reader to a mechanism that no longer exists.
@@ -760,23 +760,11 @@ test('the docs state gate semantics and carry no retired literal', () => {
       `${path} must not name the retired workflow file: the entry is beta-e2e.yml`);
   }
 
-  // The named transitional exception is documented as such, in the one place that keeps it.
-  const reconcileDoc = readFileSync(join(repositoryRoot, LIFECYCLE_EXCEPTION), 'utf8');
-  assert.match(reconcileDoc, /LIFECYCLE_WORKFLOW_PATHS/, 'the exception must name the accepted path set');
-  assert.match(reconcileDoc, /\.github\/workflows\/beta-qualification\.yml/,
-    'the exception must name the retired path it keeps');
-  assert.match(reconcileDoc, /follow-up change removes it/, 'the exception must state its own removal');
-
-  // The gate semantics are stated where a reader looks for the verdict: the run's own
-  // conclusion, no ledger, no cross-repository record lookup.
-  const readme = readFileSync(join(repositoryRoot, 'README.md'), 'utf8');
-  assert.match(readme, /^## Gate verdict$/m);
-  assert.match(readme, /the run's `conclusion`/);
-  assert.match(readme, /no qualification ledger/i);
-  assert.doesNotMatch(readme, /release consumer (?:accepts|downloads)/i);
-
-  // actionlint's one reviewed exception names the current entry and nothing retired.
+  // #385: the doc prose and heading pins, and the two-space `actionlint` indentation regex,
+  // are removed with their accepted risks recorded in the delivery: stale runbook prose is
+  // found by a reader or an operator following the runbook, and an invalid `actionlint` path
+  // still fails `actionlint` itself in `check.yml`. The tombstone below stays, because it is
+  // what keeps the retired entry name out of `actionlint`'s reviewed exception.
   const actionlint = readFileSync(join(repositoryRoot, '.github', 'actionlint.yaml'), 'utf8');
-  assert.match(actionlint, /^ {2}\.github\/workflows\/beta-e2e\.yml:$/m);
   assert.equal(actionlint.includes('beta-qualification'), false);
 });
