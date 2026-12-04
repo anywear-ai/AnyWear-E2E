@@ -427,9 +427,12 @@ test('[c1] the consumer-side drift gate and the qualification ledger are removed
   const captureAfter = fullSteps.findIndex((step) => (step.run ?? '').trim() === 'node scripts/e2e-environment.mjs capture --phase after');
   assert.ok(captureAfter >= 0, 'full must capture the Beta worker identity after the suite');
   assert.ok(tupleReads[0].index < suiteStep, 'the before-observation must precede the suite');
-  assert.ok(suiteStep < tupleReads[1].index, 'the suite must precede the after-observation');
-  assert.ok(tupleReads[0].index < captureAfter && captureAfter < tupleReads[1].index,
-    'the suite and its after-capture must sit between the two tuple reads');
+  // The four steps are one chain, so every edge is stated: the before-read, the suite, the
+  // capture the suite leaves behind, and the after-read. Dropping the `suite -> capture` edge
+  // would let the after-capture move ahead of the suite while still sitting between the two
+  // tuple reads, which is the ordering this block exists to refuse.
+  assert.ok(suiteStep < captureAfter, 'the suite must precede the Beta worker identity after-capture, so that capture reads the post-suite state');
+  assert.ok(captureAfter < tupleReads[1].index, 'the after-capture must precede the after-observation');
 
   // The gate's modules and identifiers are gone; none may return to the workflow.
   for (const path of REMOVED_DRIFT_PATHS) {
