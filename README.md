@@ -32,8 +32,9 @@ and Beta's Cognito IDs. The deployment workflows load the identity IDs from
 `/anywear/beta/cognito_user_pool_id` and `/anywear/beta/cognito_client_id` in SSM.
 Do not commit `.env` or Playwright authentication state.
 
-The deployed gate profile sets two workers, two active-account slots and six new
-account leases per run. There is no quarantine budget: a teardown that cannot prove deletion
+The deployed gate profile sets two workers, two active-account slots and sixteen new
+account leases per run for the `full` operation.
+There is no quarantine budget: a teardown that cannot prove deletion
 records the identity `retained` with a reason and a `reconcileBy` bound, and the `reconcile`
 operation resolves it inside 24 hours (#217). Beta registration is gated by the exact
 tester allowlist, so an attempt may only use a listed address: each Playwright parallel slot
