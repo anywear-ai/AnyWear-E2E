@@ -59,7 +59,10 @@ test.describe('Self-service account deletion @regression @full-stack', () => {
     // `Account information` entry is what opens the account page.
     await page.getByRole('link', { name: 'Account settings', exact: true }).click();
     await expect(page).toHaveURL((url) => url.pathname === '/settings');
-    await page.getByRole('link', { name: 'Account information', exact: true }).click();
+    // The hub entry's accessible name is the title span plus the description span,
+    // so this locator deliberately matches the title inside that concatenation
+    // instead of pinning the whole name.
+    await page.getByRole('link', { name: /Account information/ }).click();
     await expect(page).toHaveURL((url) => url.pathname === '/settings/account');
     await expect(page.getByRole('heading', { name: 'Account information', exact: true })).toBeVisible();
 
