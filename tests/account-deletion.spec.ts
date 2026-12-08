@@ -34,8 +34,8 @@ test.describe('Self-service account deletion @regression @full-stack', () => {
       teardownResult: 'passed',
       reason: 'the attempt deletes its own account and creates no business resource',
     });
-    // The deletion commits its rows, drains its manifest and deletes the identity; the
-    // bound covers that deployed round trip, not a latency SLA.
+    // The attempt's account owns no image row, so the delete commits no `user_delete` manifest,
+    // drains nothing and deletes the Cognito identity; the bound covers that round trip, not a latency SLA.
     test.setTimeout(120_000);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
