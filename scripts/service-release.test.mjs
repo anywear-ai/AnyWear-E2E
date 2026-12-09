@@ -218,6 +218,39 @@ test('parses the CLI surface and refuses an unknown or incomplete one', () => {
   });
   assert.deepEqual(serviceReleaseArguments(['--operation', 'reconcile']), { operation: 'reconcile' });
   assert.deepEqual(serviceReleaseArguments(['--help']), { help: true });
+  // #416: the agent triple is one dispatch member. The three arguments parse as one group...
+  const agent = {
+    commit: 'c'.repeat(40),
+    digest: `sha256:${'d'.repeat(64)}`,
+    url: 'https://agent.example',
+  };
+  assert.deepEqual(serviceReleaseArguments([
+    '--operation', 'full', '--client-url', 'https://client.example', '--service-url', 'https://api.example',
+    '--expected-service-commit', serviceSha,
+    '--agent-url', agent.url, '--expected-agent-commit', agent.commit, '--expected-agent-image-digest', agent.digest,
+  ]), {
+    operation: 'full',
+    clientUrl: 'https://client.example',
+    serviceUrl: 'https://api.example',
+    expectedServiceCommit: serviceSha,
+    agentUrl: agent.url,
+    expectedAgentCommit: agent.commit,
+    expectedAgentImageDigest: agent.digest,
+  });
+  // ...and a partial group is refused instead of being read as "no agent".
+  assert.throws(() => serviceReleaseArguments([
+    '--operation', 'full', '--client-url', 'https://client.example', '--service-url', 'https://api.example',
+    '--agent-url', agent.url,
+  ]), /requires --agent-url, --expected-agent-commit and --expected-agent-image-digest together; missing --expected-agent-commit, --expected-agent-image-digest/);
+  assert.throws(() => serviceReleaseArguments([
+    '--operation', 'full', '--client-url', 'https://client.example', '--service-url', 'https://api.example',
+    '--expected-agent-commit', agent.commit,
+  ]), /missing --agent-url, --expected-agent-image-digest/);
+  // The pair only names an agent when the Service revision it serves is named too.
+  assert.throws(() => serviceReleaseArguments([
+    '--operation', 'full', '--client-url', 'https://client.example', '--service-url', 'https://api.example',
+    '--agent-url', agent.url, '--expected-agent-commit', agent.commit, '--expected-agent-image-digest', agent.digest,
+  ]), /requires --expected-service-commit with the agent triple/);
   for (const [argv, pattern] of [
     [[], /requires --operation/],
     [['--operation', 'preflight'], /does not know the operation/],
@@ -246,6 +279,25 @@ const liveMetadata = () => ({
 const fetcherFor = ({ client, service }) => async (url) => new Response(
   JSON.stringify(url.pathname === '/build-metadata.json' ? client : service), { status: 200 },
 );
+
+// #416: the live agent endpoint the pair names. `GET /chat/health` is routed like the other two
+// reads, and the `seen` list lets a case prove the CLI actually read it.
+const agentUrl = 'https://agent123.cloudfront.net';
+const agentLive = {
+  status: 'ok',
+  agent_commit: 'c'.repeat(40),
+  agent_image_digest: `sha256:${'d'.repeat(64)}`,
+};
+const pairFetcherFor = ({ client, service, agent = agentLive, seen = [] }) => async (url) => {
+  seen.push({ path: url.pathname, href: url.href });
+  return new Response(JSON.stringify(url.pathname === '/build-metadata.json' ? client
+    : url.pathname === '/chat/health' ? agent : service), { status: 200 });
+};
+const agentArguments = (agent = agentLive) => [
+  '--agent-url', agentUrl,
+  '--expected-agent-commit', agent.agent_commit,
+  '--expected-agent-image-digest', agent.agent_image_digest,
+];
 
 test('skips the live check for the operations that do not gate on the deployed tuple', async () => {
   let called = false;
@@ -280,7 +332,11 @@ test('writes the verified live identity and release identity for the record', as
     // The retired manifest input is not produced: the record builder reads the release
     // identity, and no file carries a manifest body.
     await assert.rejects(access(join(directory, LEGACY_MANIFEST_ASSET)), /ENOENT/);
-    assert.deepEqual(JSON.parse(await readFile(join(directory, 'live-identity.json'), 'utf8')), {
+    const preChangeLive = JSON.parse(await readFile(join(directory, 'live-identity.json'), 'utf8'));
+    // #416: a dispatch that names no agent writes no `agent` member, so the pre-change shape
+    // stays exactly what an agent-free read produces.
+    assert.equal(Object.hasOwn(preChangeLive, 'agent'), false);
+    assert.deepEqual(preChangeLive, {
       client: {
         url: 'https://client123.cloudfront.net', source_commit: 'a'.repeat(40),
         built_at: '2026-10-07T00:00:00.000Z', client_version: committedFloor,
@@ -317,4 +373,75 @@ test('refuses a wrong expectation or floor before the release read', async () =>
   assert.equal(apiCalled, false);
   await assert.rejects(run(), /release read must not run/);
   assert.equal(apiCalled, true);
+});
+
+// #416: the CLI reads the agent half of the pair and writes it beside the Service revision it
+// serves, so the precondition-free gate states exactly the pair it qualified.
+test('reads the agent through the CLI and writes the pair into the live identity', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'anywear-service-release-pair-'));
+  try {
+    const seen = [];
+    const metadata = liveMetadata();
+    const result = await runServiceRelease({
+      argv: [
+        '--operation', 'full',
+        '--client-url', 'https://client123.cloudfront.net',
+        '--service-url', 'https://api123.cloudfront.net',
+        '--expected-service-commit', serviceSha,
+        '--expected-client-commit', 'a'.repeat(40),
+        ...agentArguments(),
+      ],
+      environment: { GITHUB_RUN_ID: '123', SERVICE_ARTIFACT_READ_TOKEN: READ_TOKEN },
+      api: apiFor(),
+      fetcher: pairFetcherFor({ ...metadata, seen }),
+      inputsDirectory: directory,
+      log: () => {},
+    });
+    assert.deepEqual(result.identity.agent, {
+      url: agentUrl,
+      agent_commit: agentLive.agent_commit,
+      agent_image_digest: agentLive.agent_image_digest,
+    });
+    assert.ok(seen.some(({ path }) => path === '/chat/health'), 'the CLI must read the agent endpoint');
+    assert.deepEqual(JSON.parse(await readFile(join(directory, 'live-identity.json'), 'utf8')), {
+      client: {
+        url: 'https://client123.cloudfront.net', source_commit: 'a'.repeat(40),
+        built_at: '2026-10-07T00:00:00.000Z', client_version: committedFloor,
+      },
+      service: {
+        url: 'https://api123.cloudfront.net', service_commit: serviceSha,
+        image_digest: `sha256:${'c'.repeat(64)}`, minimum_client_version: committedFloor,
+      },
+      agent: {
+        url: agentUrl,
+        agent_commit: agentLive.agent_commit,
+        agent_image_digest: agentLive.agent_image_digest,
+      },
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('refuses a mismatched agent expectation through the CLI before the release read', async () => {
+  const metadata = liveMetadata();
+  let apiCalled = false;
+  const expectedCommit = 'f'.repeat(40);
+  await assert.rejects(runServiceRelease({
+    argv: [
+      '--operation', 'full',
+      '--client-url', 'https://client123.cloudfront.net',
+      '--service-url', 'https://api123.cloudfront.net',
+      '--expected-service-commit', serviceSha,
+      ...agentArguments({ ...agentLive, agent_commit: expectedCommit }),
+    ],
+    environment: { GITHUB_RUN_ID: '123', SERVICE_ARTIFACT_READ_TOKEN: READ_TOKEN },
+    api: () => { apiCalled = true; throw new Error('release read must not run'); },
+    fetcher: pairFetcherFor(metadata),
+    inputsDirectory: join(tmpdir(), 'anywear-service-release-unused'),
+    log: () => {},
+  }), {
+    message: `Deployed agent agent_commit mismatch at ${agentUrl}/chat/health: expected ${expectedCommit} (dispatch input), observed ${agentLive.agent_commit} (live); the Service revision is ${serviceSha}`,
+  });
+  assert.equal(apiCalled, false);
 });
