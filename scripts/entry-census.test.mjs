@@ -237,6 +237,9 @@ test('[c2] the gate entry queues its account pool and names each run with the di
   // `AnyWear-Meta` ADR-0027 §4 pins the whole name, so the prefix, the ` · ` separators and the
   // four segments are pinned here. A dispatch with no expected commit renders `-`. #363: a hand
   // dispatch names no dispatching run, so the fourth segment falls back to `@<actor>`.
+  //
+  // #416: the third segment names the qualification pair — `service=<sha> agent=<sha>` — so the
+  // agent expression is part of the same four-segment contract, not a fifth segment.
   const runName = workflow.runName ?? '';
   assert.ok(runName.length > 0, 'the gate entry must declare a run-name');
   assert.match(runName, /^Beta E2E gate: /, 'the run name must carry the gate run-name prefix');
@@ -244,10 +247,15 @@ test('[c2] the gate entry queues its account pool and names each run with the di
     '${{ inputs.operation }}',
     '${{ inputs.trigger }}',
     "${{ inputs.expected_service_commit || '-' }}",
+    "${{ inputs.expected_agent_commit || '-' }}",
     "${{ inputs.dispatched_by || format('@{0}', github.actor) }}",
   ]) {
     assert.ok(runName.includes(expression), `the run name must render ${expression}`);
   }
+  // Both pair members render into the third segment, labelled, with `-` for an unnamed member.
+  assert.match(runName,
+    /service=\$\{\{ inputs\.expected_service_commit \|\| '-' \}\} agent=\$\{\{ inputs\.expected_agent_commit \|\| '-' \}\}/,
+    'the third segment must name the Service and agent pair with their labels');
   // The hand-dispatch fallback is required, not merely allowed: a bare `by <dispatched_by>`
   // would render an empty fourth segment for a `manual` dispatch and break the read contract.
   assert.ok(runName.includes("by ${{ inputs.dispatched_by || format('@{0}', github.actor) }}"),
@@ -274,6 +282,122 @@ test('[c2] the gate entry queues its account pool and names each run with the di
   assert.match(releaseGate, /trigger \$TRIGGER requires expected_service_commit/);
   assert.match(releaseGate, /dispatched_by/, 'the direct re-gate branch must state both accepted shapes');
   assert.doesNotMatch(releaseGate, /requires dispatched_by/, 'a direct operator re-gate carries no dispatched_by');
+});
+
+// #416: the qualification pair's producer side. `full` accepts the agent triple as one dispatch
+// member, refuses it everywhere else, and passes it to the credential-free live-tuple reads and
+// to both of its own tuple reads; the preflight summary states the agent it observed.
+test('[c2] the gate names and reads the agent half of the qualification pair', () => {
+  const inputs = workflow.triggers.workflow_dispatch.inputs;
+  for (const name of ['expected_agent_commit', 'expected_agent_image_digest', 'agent_url']) {
+    assert.equal(Object.hasOwn(inputs, name), true, `the dispatch must declare ${name}`);
+    assert.equal(inputs[name].required, 'false', `${name} must stay optional so an agent-free full remains legal`);
+    assert.equal(inputs[name].type, 'string');
+    assert.match(inputs[name].description, /\bfull\b/, `${name} must state that only operation full accepts it`);
+  }
+
+  const preflight = jobOf(workflow, 'preflight');
+  const validation = stepNamed(preflight, 'Validate the dispatch operation, trigger and input scope');
+  for (const [name, expression] of [
+    ['EXPECTED_AGENT_COMMIT', '${{ inputs.expected_agent_commit }}'],
+    ['EXPECTED_AGENT_IMAGE_DIGEST', '${{ inputs.expected_agent_image_digest }}'],
+    ['AGENT_URL', '${{ inputs.agent_url }}'],
+  ]) {
+    assert.equal(validation.env[name], expression, `the preflight validation must read ${name}`);
+  }
+
+  // Every non-full operation refuses any of the three by name, before the trigger rules run.
+  const scopeStart = validation.run.indexOf('if [[ "$OPERATION" != full ]]; then');
+  assert.ok(scopeStart >= 0, 'the preflight must scope the agent triple to operation full');
+  const scopeEnd = validation.run.indexOf('agent_inputs=0', scopeStart);
+  assert.ok(scopeEnd > scopeStart, 'the non-full agent scope must precede the triple accounting');
+  const nonFullScope = validation.run.slice(scopeStart, scopeEnd);
+  assert.match(nonFullScope, /for name in EXPECTED_AGENT_COMMIT EXPECTED_AGENT_IMAGE_DIGEST AGENT_URL; do/);
+  assert.ok(nonFullScope.includes('echo "::error::$name is only accepted by operation full"'),
+    'the non-full scope must refuse the agent inputs by name');
+
+  // A partial triple is refused naming the missing member, and the whole triple needs the Service
+  // revision it serves.
+  assert.match(validation.run, /if \(\( agent_inputs > 0 && agent_inputs < 3 \)\); then/);
+  assert.ok(validation.run.includes('echo "::error::the agent inputs are accepted together only; missing $missing_agent_inputs"'),
+    'a partial agent triple must be refused naming the missing member');
+  assert.match(validation.run, /if \(\( agent_inputs == 3 \)\) && \[\[ -z "\$EXPECTED_SERVICE_COMMIT" \]\]; then/);
+  assert.ok(validation.run.includes('require expected_service_commit'),
+    'the agent triple must require the Service revision it serves');
+
+  // The deploy chain names the pair on every dispatch; a `deploy-gate` without it is refused.
+  const deployGate = triggerBranch(validation.run, 'deploy-gate');
+  assert.ok(deployGate.includes('agent_inputs < 3'), 'a deploy-gate must require the whole agent triple');
+  assert.ok(deployGate.includes('requires the agent triple expected_agent_commit, expected_agent_image_digest and agent_url'),
+    'the deploy-gate refusal must name the triple it requires');
+  // The direct re-gate stays legal without the triple: it names the Service revision alone.
+  const releaseGate = triggerBranch(validation.run, 'release-gate');
+  assert.equal(releaseGate.includes('agent_inputs'), false,
+    'release-gate must stay legal without the agent triple');
+
+  // Shapes: the commit is the shared 40-hex check, the digest is `sha256:<64hex>` and the URL is
+  // HTTPS.
+  assert.ok(validation.run.includes('for name in EXPECTED_SERVICE_COMMIT EXPECTED_CLIENT_COMMIT EXPECTED_AGENT_COMMIT; do'),
+    'the agent commit must be checked with the other commit inputs');
+  assert.ok(validation.run.includes('=~ ^sha256:[0-9a-f]{64}$'), 'the agent digest must have one shape');
+  assert.ok(validation.run.includes('=~ ^https://[^[:space:]]+$'), 'the agent endpoint must be an HTTPS URL');
+
+  // The credential-free live-tuple reads pass the triple through to the reader.
+  for (const [job, name] of [
+    ['preflight', 'Verify the live deployed tuple, supported-Client floor and immutable Service release'],
+    ['full', 'Verify the live deployed tuple and the immutable Service release'],
+  ]) {
+    const step = stepNamed(jobOf(workflow, job), name);
+    assert.equal(step.env.AGENT_URL, '${{ inputs.agent_url }}', `${job} must read the dispatch agent URL`);
+    assert.equal(step.env.EXPECTED_AGENT_COMMIT, '${{ inputs.expected_agent_commit }}');
+    assert.equal(step.env.EXPECTED_AGENT_IMAGE_DIGEST, '${{ inputs.expected_agent_image_digest }}');
+    assert.ok(step.run.includes('args+=(--agent-url "$AGENT_URL")'), `${job} must pass --agent-url`);
+    assert.ok(step.run.includes('args+=(--expected-agent-commit "$EXPECTED_AGENT_COMMIT")'),
+      `${job} must pass --expected-agent-commit`);
+    assert.ok(step.run.includes('args+=(--expected-agent-image-digest "$EXPECTED_AGENT_IMAGE_DIGEST")'),
+      `${job} must pass --expected-agent-image-digest`);
+    assert.ok(step.run.includes('node scripts/service-release.mjs "${args[@]}"'));
+  }
+
+  // Both `full` tuple reads carry the triple; no other `pnpm e2e:collect` read does, so a
+  // pair-named `full` compares the agent before and after the suite and an agent-free run keeps
+  // the pre-change observation shape.
+  const tupleReads = workflow.jobs.flatMap((candidate) => candidate.steps
+    .filter((step) => (step.run ?? '').trim() === 'pnpm e2e:collect')
+    .map((step) => ({ job: candidate.id, step })));
+  assert.deepEqual(tupleReads.map(({ job, step }) => `${job}:${step.name}`), [
+    'full:Observe authenticated deployed tuple before suite',
+    'full:Confirm deployed identities remained stable',
+    'smoke:Observe authenticated deployed tuple before smoke',
+    'smoke:Confirm authenticated deployed tuple remained stable',
+  ]);
+  assert.deepEqual(tupleReads.filter(({ step }) => Object.hasOwn(step.env, 'AGENT_URL')).map(({ job, step }) => `${job}:${step.name}`), [
+    'full:Observe authenticated deployed tuple before suite',
+    'full:Confirm deployed identities remained stable',
+  ], 'only the two full tuple reads may carry the agent triple');
+  for (const { step } of tupleReads.filter(({ job }) => job === 'full')) {
+    assert.equal(step.env.AGENT_URL, '${{ inputs.agent_url }}');
+    assert.equal(step.env.EXPECTED_AGENT_COMMIT, '${{ inputs.expected_agent_commit }}');
+    assert.equal(step.env.EXPECTED_AGENT_IMAGE_DIGEST, '${{ inputs.expected_agent_image_digest }}');
+  }
+
+  // The preflight summary states the observed agent when the dispatch named one, and states that
+  // none was named otherwise. The existing Client/Service/Image/Minimum Client/release lines stay.
+  const summary = stepNamed(preflight,
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release').run;
+  const summaryStart = summary.indexOf('echo "### Live Beta tuple"');
+  assert.ok(summaryStart >= 0, 'the preflight must publish the live tuple summary');
+  const summaryBlock = summary.slice(summaryStart);
+  for (const line of ['- Client:', '- Service:', '- Image:', '- Minimum Client:', '- Service release:']) {
+    assert.ok(summaryBlock.includes(`echo "${line}`), `the preflight summary must keep the ${line} line`);
+  }
+  assert.ok(summaryBlock.includes('if [[ -n "$AGENT_URL" ]]; then'), 'the summary must branch on the named agent');
+  assert.ok(summaryBlock.includes("echo \"- Agent: \\`$(jq -r '.agent.agent_commit' .e2e-inputs/live-identity.json)\\`"),
+    'the summary must state the observed agent commit');
+  assert.ok(summaryBlock.includes("$(jq -r '.agent.agent_image_digest' .e2e-inputs/live-identity.json)"),
+    'the summary must state the observed agent image digest');
+  assert.ok(summaryBlock.includes('echo "- Agent: none named by this dispatch"'),
+    'the summary must state when no agent was named');
 });
 
 test('[c1] the gate chain keeps one credential job per operation and no ledger job', () => {

@@ -120,15 +120,18 @@ export async function readServiceRelease({ serviceSha, repository = repositories
   };
 }
 
-const USAGE = `Usage: node scripts/service-release.mjs --operation <full|smoke|reconcile> --client-url <url> --service-url <url> [--expected-service-commit <sha>] [--expected-client-commit <sha>] [--inputs-dir <dir>]
+const USAGE = `Usage: node scripts/service-release.mjs --operation <full|smoke|reconcile> --client-url <url> --service-url <url> [--expected-service-commit <sha>] [--expected-client-commit <sha>] [--agent-url <url> --expected-agent-commit <sha> --expected-agent-image-digest <sha256:hex>] [--inputs-dir <dir>]
 
 Reads the live Client build metadata and Service health, compares them with the
 dispatch expectation, enforces the committed supported-Client floor, and verifies
 that the live Service commit resolves to an immutable Service release whose tag
 resolves to that commit and whose four expected assets each carry a published
-digest. Writes live-identity.json and service-release.json under the inputs
-directory. It never reads a committed compatibility file, never downloads a
-release asset and never requests an AWS credential.
+digest. When the agent triple is supplied it also reads the agent's
+/chat/health and compares its identity with the expectation, so the written pair
+names the Service revision and the agent revision that serves it. Writes
+live-identity.json and service-release.json under the inputs directory. It never
+reads a committed compatibility file, never downloads a release asset and never
+requests an AWS credential.
 `;
 
 const ARGUMENTS = Object.freeze({
@@ -137,8 +140,20 @@ const ARGUMENTS = Object.freeze({
   '--service-url': 'serviceUrl',
   '--expected-service-commit': 'expectedServiceCommit',
   '--expected-client-commit': 'expectedClientCommit',
+  '--agent-url': 'agentUrl',
+  '--expected-agent-commit': 'expectedAgentCommit',
+  '--expected-agent-image-digest': 'expectedAgentImageDigest',
   '--inputs-dir': 'inputsDir',
 });
+
+// #416: the agent half of the qualification pair. The three arguments are one dispatch member,
+// so the CLI refuses a partial triple instead of silently reading no agent, and it refuses a
+// pair whose Service revision is unnamed: the agent is only qualified as the Service it serves.
+const AGENT_ARGUMENTS = Object.freeze([
+  ['--agent-url', 'agentUrl'],
+  ['--expected-agent-commit', 'expectedAgentCommit'],
+  ['--expected-agent-image-digest', 'expectedAgentImageDigest'],
+]);
 
 export function serviceReleaseArguments(argv = []) {
   if (argv.includes('--help')) return { help: true };
@@ -160,6 +175,14 @@ export function serviceReleaseArguments(argv = []) {
     for (const key of ['clientUrl', 'serviceUrl']) {
       if (!options[key]) throw new Error(`service-release requires --${key === 'clientUrl' ? 'client-url' : 'service-url'} for operation ${options.operation}`);
     }
+  }
+  const suppliedAgentArguments = AGENT_ARGUMENTS.filter(([, key]) => options[key] !== undefined);
+  if (suppliedAgentArguments.length > 0 && suppliedAgentArguments.length < AGENT_ARGUMENTS.length) {
+    const missing = AGENT_ARGUMENTS.filter(([, key]) => options[key] === undefined).map(([flag]) => flag);
+    throw new Error(`service-release requires --agent-url, --expected-agent-commit and --expected-agent-image-digest together; missing ${missing.join(', ')}`);
+  }
+  if (suppliedAgentArguments.length === AGENT_ARGUMENTS.length && !options.expectedServiceCommit) {
+    throw new Error('service-release requires --expected-service-commit with the agent triple');
   }
   return options;
 }
@@ -183,10 +206,13 @@ export async function runServiceRelease({
   const expected = {
     service_commit: options.expectedServiceCommit ?? null,
     client_commit: options.expectedClientCommit ?? null,
+    agent_commit: options.expectedAgentCommit ?? null,
+    agent_image_digest: options.expectedAgentImageDigest ?? null,
   };
   const identity = await collectDeploymentEvidence({
     clientUrl: options.clientUrl,
     serviceUrl: options.serviceUrl,
+    agentUrl: options.agentUrl,
     runId: environment.GITHUB_RUN_ID,
   }, expected, fetcher);
   const release = await readServiceRelease({
@@ -199,10 +225,12 @@ export async function runServiceRelease({
   const live = {
     client: { ...identity.client, client_version: identity.client_version },
     service: { ...identity.service, minimum_client_version: identity.minimum_client_version },
+    ...(identity.agent ? { agent: identity.agent } : {}),
   };
   await writeFile(resolve(directory, 'live-identity.json'), `${JSON.stringify(live, null, 2)}\n`);
   await writeFile(resolve(directory, 'service-release.json'), `${JSON.stringify(release.identity, null, 2)}\n`);
-  log(`Live tuple: Client ${identity.client.source_commit} version ${identity.client_version}; Service ${identity.service.service_commit} ${identity.service.image_digest}; minimum Client ${identity.minimum_client_version}`);
+  log(`Live tuple: Client ${identity.client.source_commit} version ${identity.client_version}; Service ${identity.service.service_commit} ${identity.service.image_digest}; minimum Client ${identity.minimum_client_version}`
+    + (identity.agent ? `; agent ${identity.agent.agent_commit} ${identity.agent.agent_image_digest}` : ''));
   log(`Immutable Service release ${release.identity.tag}: release ${release.identity.release_id}, target ${release.identity.target_commit}, ${SERVICE_RELEASE_ASSET_NAMES.length} expected assets with published digests`);
   return { identity, release: release.identity, live };
 }

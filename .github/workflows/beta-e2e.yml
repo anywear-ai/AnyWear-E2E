@@ -1,15 +1,20 @@
 name: Beta E2E gate
 # AnyWear #358: this run *is* the gate verdict. A green `full` run whose name states the
-# operation, the trigger, the expected Service commit (`-` when none was supplied) and the
-# dispatching run URL — or, for a hand dispatch, the `@<actor>` that started it (#363) — is the
-# whole release decision: there is no ledger artifact, no `record` job
-# and no cross-repository record lookup. The verdict words are the run's own `conclusion`.
+# operation, the trigger, the expected Service commit (`-` when none was supplied), the expected
+# agent commit (`-` when the dispatch named no agent) and the dispatching run URL — or, for a
+# hand dispatch, the `@<actor>` that started it (#363) — is the whole release decision: there is
+# no ledger artifact, no `record` job and no cross-repository record lookup. The verdict words
+# are the run's own `conclusion`.
+#
+# #416: the third segment names the qualification pair — `service=<sha> agent=<sha>` — with
+# `-` standing in for a member the dispatch did not name, so a pair-named run and an
+# agent-free run are told apart by the name alone.
 #
 # The run name is a cross-repository read contract: `AnyWear-Infra`'s `e2e-admission.mjs`
 # filters its repository run list by the `Beta E2E gate: full` prefix, and its `e2e-hold` job
 # reads this run's URL back from its own dispatch. Keep the ` · ` separators and the four
 # segments exactly as they are.
-run-name: "Beta E2E gate: ${{ inputs.operation }} · ${{ inputs.trigger }} · ${{ inputs.expected_service_commit || '-' }} · by ${{ inputs.dispatched_by || format('@{0}', github.actor) }}"
+run-name: "Beta E2E gate: ${{ inputs.operation }} · ${{ inputs.trigger }} · service=${{ inputs.expected_service_commit || '-' }} agent=${{ inputs.expected_agent_commit || '-' }} · by ${{ inputs.dispatched_by || format('@{0}', github.actor) }}"
 
 # The E2E deployable unit's single manual entry: the gate. One protected dispatch surface
 # carries three operations — `full` (the release gate), `smoke` (deployed diagnostic) and
@@ -61,6 +66,22 @@ on:
         type: string
       expected_client_commit:
         description: Expected live Client source commit (40-hex); optional, and only operation full accepts it
+        required: false
+        type: string
+      expected_agent_commit:
+        # #416: the agent half of the qualification pair. Only `full` reads it, it is given with
+        # `expected_agent_image_digest` and `agent_url` or not at all, and it needs
+        # `expected_service_commit` because an agent revision is only qualified as the Service it
+        # serves. `deploy-gate` requires the whole triple; `release-gate` / `manual` may omit it.
+        description: Expected live agent commit (40-hex); optional, only operation full accepts it, and given with the other two agent inputs
+        required: false
+        type: string
+      expected_agent_image_digest:
+        description: Expected live agent image digest (sha256:<64hex>); optional, only operation full accepts it, and given with the other two agent inputs
+        required: false
+        type: string
+      agent_url:
+        description: HTTPS URL of the live agent read through /chat/health; optional, only operation full accepts it, and given with the other two agent inputs
         required: false
         type: string
       trigger:
@@ -182,6 +203,9 @@ jobs:
           TRIGGER: ${{ inputs.trigger }}
           EXPECTED_SERVICE_COMMIT: ${{ inputs.expected_service_commit }}
           EXPECTED_CLIENT_COMMIT: ${{ inputs.expected_client_commit }}
+          EXPECTED_AGENT_COMMIT: ${{ inputs.expected_agent_commit }}
+          EXPECTED_AGENT_IMAGE_DIGEST: ${{ inputs.expected_agent_image_digest }}
+          AGENT_URL: ${{ inputs.agent_url }}
           DISPATCHED_BY: ${{ inputs.dispatched_by }}
           DISPATCH_ACTOR: ${{ github.actor }}
           WORKER_SLOT_OFFSET: ${{ inputs.worker_slot_offset }}
@@ -206,6 +230,35 @@ jobs:
           esac
           if [[ "$OPERATION" != reconcile && "$RECONCILE_LOOKBACK_DAYS" != 7 ]]; then
             echo "::error::reconcile_lookback_days is only accepted by operation reconcile"
+            exit 1
+          fi
+          # #416: the agent triple is the pair's second member. Only the release-gating operation
+          # reads it, it is one dispatch member given whole or not at all, and it only names a
+          # pair when the Service revision it serves is named too. It is refused here, before any
+          # live read, so an agent-free run cannot silently lose half of a supplied pair.
+          if [[ "$OPERATION" != full ]]; then
+            for name in EXPECTED_AGENT_COMMIT EXPECTED_AGENT_IMAGE_DIGEST AGENT_URL; do
+              if [[ -n "${!name}" ]]; then
+                echo "::error::$name is only accepted by operation full"
+                exit 1
+              fi
+            done
+          fi
+          agent_inputs=0
+          missing_agent_inputs=""
+          for name in EXPECTED_AGENT_COMMIT EXPECTED_AGENT_IMAGE_DIGEST AGENT_URL; do
+            if [[ -n "${!name}" ]]; then
+              agent_inputs=$((agent_inputs + 1))
+            else
+              missing_agent_inputs+="${missing_agent_inputs:+, }$name"
+            fi
+          done
+          if (( agent_inputs > 0 && agent_inputs < 3 )); then
+            echo "::error::the agent inputs are accepted together only; missing $missing_agent_inputs"
+            exit 1
+          fi
+          if (( agent_inputs == 3 )) && [[ -z "$EXPECTED_SERVICE_COMMIT" ]]; then
+            echo "::error::the agent inputs EXPECTED_AGENT_COMMIT, EXPECTED_AGENT_IMAGE_DIGEST and AGENT_URL require expected_service_commit"
             exit 1
           fi
           # #180/#358: the dispatch trigger is a closed combination with the operation, the
@@ -264,12 +317,19 @@ jobs:
               # operation, no expected commit or a displaced worker slot is a mistake refused
               # here, before the reconcile job or the suite. #363: it is an automation dispatch,
               # so it must name the dispatching Infra run's HTTPS URL.
+              # #416: the deploy chain reads the live agent before it dispatches, so this trigger
+              # always names the pair. A `deploy-gate` without the triple is refused rather than
+              # degraded to a Service-only run.
               if [[ "$OPERATION" != full ]]; then
                 echo "::error::trigger $TRIGGER requires operation full (got '$OPERATION')"
                 exit 1
               fi
               if [[ -z "$EXPECTED_SERVICE_COMMIT" ]]; then
                 echo "::error::trigger $TRIGGER requires expected_service_commit"
+                exit 1
+              fi
+              if (( agent_inputs < 3 )); then
+                echo "::error::trigger $TRIGGER requires the agent triple expected_agent_commit, expected_agent_image_digest and agent_url"
                 exit 1
               fi
               if [[ "$WORKER_SLOT_OFFSET" != 0 ]]; then
@@ -332,12 +392,22 @@ jobs:
               fi
             done
           fi
-          for name in EXPECTED_SERVICE_COMMIT EXPECTED_CLIENT_COMMIT; do
+          for name in EXPECTED_SERVICE_COMMIT EXPECTED_CLIENT_COMMIT EXPECTED_AGENT_COMMIT; do
             if [[ -n "${!name}" && ! "${!name}" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::$name must be a full lowercase 40-character commit SHA"
               exit 1
             fi
           done
+          # #416: the agent image digest and endpoint have one shape each, checked here so a
+          # malformed pair is refused before the credential-free live read would dereference it.
+          if [[ -n "$EXPECTED_AGENT_IMAGE_DIGEST" && ! "$EXPECTED_AGENT_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::EXPECTED_AGENT_IMAGE_DIGEST must be a sha256:<64 lowercase hex> image digest"
+            exit 1
+          fi
+          if [[ -n "$AGENT_URL" && ! "$AGENT_URL" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::AGENT_URL must be an HTTPS URL"
+            exit 1
+          fi
           # Publish the validated operation. The credential jobs gate on this output, so the
           # job that authorizes them is the job that checked the operation and its inputs.
           echo "operation=$OPERATION" >> "$GITHUB_OUTPUT"
@@ -402,11 +472,19 @@ jobs:
           OPERATION: ${{ steps.operation-scope.outputs.operation }}
           EXPECTED_SERVICE_COMMIT: ${{ inputs.expected_service_commit }}
           EXPECTED_CLIENT_COMMIT: ${{ inputs.expected_client_commit }}
+          EXPECTED_AGENT_COMMIT: ${{ inputs.expected_agent_commit }}
+          EXPECTED_AGENT_IMAGE_DIGEST: ${{ inputs.expected_agent_image_digest }}
+          AGENT_URL: ${{ inputs.agent_url }}
         shell: bash
         run: |
           args=(--operation "$OPERATION" --client-url "$E2E_CLIENT_URL" --service-url "$E2E_SERVICE_URL")
           if [[ -n "$EXPECTED_SERVICE_COMMIT" ]]; then args+=(--expected-service-commit "$EXPECTED_SERVICE_COMMIT"); fi
           if [[ -n "$EXPECTED_CLIENT_COMMIT" ]]; then args+=(--expected-client-commit "$EXPECTED_CLIENT_COMMIT"); fi
+          # #416: the three agent values travel together; the preflight refused a partial triple
+          # before this step, so the read is either a pair or no agent read at all.
+          if [[ -n "$AGENT_URL" ]]; then args+=(--agent-url "$AGENT_URL"); fi
+          if [[ -n "$EXPECTED_AGENT_COMMIT" ]]; then args+=(--expected-agent-commit "$EXPECTED_AGENT_COMMIT"); fi
+          if [[ -n "$EXPECTED_AGENT_IMAGE_DIGEST" ]]; then args+=(--expected-agent-image-digest "$EXPECTED_AGENT_IMAGE_DIGEST"); fi
           node scripts/service-release.mjs "${args[@]}"
           if [[ "$OPERATION" == full || "$OPERATION" == smoke ]]; then
             {
@@ -415,6 +493,11 @@ jobs:
               echo "- Client: \`$(jq -r '.client.source_commit' .e2e-inputs/live-identity.json)\` (version $(jq -r '.client.client_version' .e2e-inputs/live-identity.json))"
               echo "- Service: \`$(jq -r '.service.service_commit' .e2e-inputs/live-identity.json)\`"
               echo "- Image: \`$(jq -r '.service.image_digest' .e2e-inputs/live-identity.json)\`"
+              if [[ -n "$AGENT_URL" ]]; then
+                echo "- Agent: \`$(jq -r '.agent.agent_commit' .e2e-inputs/live-identity.json)\` (image \`$(jq -r '.agent.agent_image_digest' .e2e-inputs/live-identity.json)\`)"
+              else
+                echo "- Agent: none named by this dispatch"
+              fi
               echo "- Minimum Client: $(jq -r '.service.minimum_client_version' .e2e-inputs/live-identity.json)"
               echo "- Service release: \`$(jq -r '.tag' .e2e-inputs/service-release.json)\` (target $(jq -r '.target_commit' .e2e-inputs/service-release.json), $(jq -r '.assets | length' .e2e-inputs/service-release.json) released assets)"
             } >> "$GITHUB_STEP_SUMMARY"
@@ -649,11 +732,19 @@ jobs:
           GH_TOKEN: ${{ steps.service-artifact-token.outputs.token }}
           EXPECTED_SERVICE_COMMIT: ${{ inputs.expected_service_commit }}
           EXPECTED_CLIENT_COMMIT: ${{ inputs.expected_client_commit }}
+          EXPECTED_AGENT_COMMIT: ${{ inputs.expected_agent_commit }}
+          EXPECTED_AGENT_IMAGE_DIGEST: ${{ inputs.expected_agent_image_digest }}
+          AGENT_URL: ${{ inputs.agent_url }}
         shell: bash
         run: |
           args=(--operation full --client-url "$E2E_CLIENT_URL" --service-url "$E2E_SERVICE_URL")
           if [[ -n "$EXPECTED_SERVICE_COMMIT" ]]; then args+=(--expected-service-commit "$EXPECTED_SERVICE_COMMIT"); fi
           if [[ -n "$EXPECTED_CLIENT_COMMIT" ]]; then args+=(--expected-client-commit "$EXPECTED_CLIENT_COMMIT"); fi
+          # #416: read and compare the agent half of the pair in the job that runs the suite, so
+          # a pair-named run fails before the suite when the live agent moved.
+          if [[ -n "$AGENT_URL" ]]; then args+=(--agent-url "$AGENT_URL"); fi
+          if [[ -n "$EXPECTED_AGENT_COMMIT" ]]; then args+=(--expected-agent-commit "$EXPECTED_AGENT_COMMIT"); fi
+          if [[ -n "$EXPECTED_AGENT_IMAGE_DIGEST" ]]; then args+=(--expected-agent-image-digest "$EXPECTED_AGENT_IMAGE_DIGEST"); fi
           node scripts/service-release.mjs "${args[@]}"
 
       - name: Configure Beta AWS credentials
@@ -680,6 +771,12 @@ jobs:
       - name: Observe authenticated deployed tuple before suite
         env:
           E2E_EVIDENCE_PATH: deployment-evidence-before.json
+          # #416: both tuple reads of a pair-named `full` name and compare the agent, so the
+          # before/after stability check covers the pair and not only the Service revision. A
+          # `full` dispatched without the triple keeps the pre-change observation shape.
+          AGENT_URL: ${{ inputs.agent_url }}
+          EXPECTED_AGENT_COMMIT: ${{ inputs.expected_agent_commit }}
+          EXPECTED_AGENT_IMAGE_DIGEST: ${{ inputs.expected_agent_image_digest }}
         run: pnpm e2e:collect
 
       # #287: this step fixes the cleanup envelope's Service identity *and* pins the cleanup
@@ -799,6 +896,9 @@ jobs:
       - name: Confirm deployed identities remained stable
         env:
           E2E_BASELINE_PATH: deployment-evidence-before.json
+          AGENT_URL: ${{ inputs.agent_url }}
+          EXPECTED_AGENT_COMMIT: ${{ inputs.expected_agent_commit }}
+          EXPECTED_AGENT_IMAGE_DIGEST: ${{ inputs.expected_agent_image_digest }}
         run: pnpm e2e:collect
 
       - name: Upload gate diagnostics
