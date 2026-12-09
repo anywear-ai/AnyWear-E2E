@@ -284,6 +284,9 @@ test('requires a stable observation and refuses each changed identity by name', 
   const before = observation({ agent: agentIdentity() });
   const after = observation({ collectedAt: '2026-10-08T00:10:00.000Z', agent: agentIdentity() });
   assert.doesNotThrow(() => assertStableObservation(before, structuredClone(after)));
+  // The pre-change pair keeps its own stable case: neither side carries an agent member.
+  assert.doesNotThrow(() => assertStableObservation(observation(),
+    observation({ collectedAt: '2026-10-08T00:10:00.000Z' })));
   for (const [label, mutate, pattern] of [
     ['client source', (o) => { o.client.source_commit = sha('f'); }, /Deployed Client identity mismatch/],
     ['service commit', (o) => { o.service.service_commit = sha('e'); }, /Deployed Service identity mismatch/],
