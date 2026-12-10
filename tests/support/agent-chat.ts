@@ -121,6 +121,17 @@ export const AGENT_TOOL_FAILURE_WAIT_MS = 15_000;
 export const AGENT_RECOVERY_SETTLED_WAIT_MS = 180_000;
 
 /**
+ * The bound on the terminal `finish` chunk appearing after the terminal run row.
+ *
+ * The resumed drive commits the terminal status (`finishRun`) before it appends the bridge's
+ * terminal `finish` chunk (`await bridge.finish(status)`), so a page read the instant the run
+ * turns terminal can observe the row without that last event. The poll outlasts the append; it
+ * is a convergence ceiling on that write order, not a latency measurement, and it stays well
+ * inside the 300 s terminal bound.
+ */
+export const AGENT_FINISH_WAIT_MS = 60_000;
+
+/**
  * The bound on a created generation becoming deletable.
  *
  * `DELETE /vto/generations/{id}` refuses a generation that is still `Pending` or `Processing`,
@@ -370,6 +381,46 @@ export function runFinishStatuses(page: AgentRunPage): string[] {
       ? textOf(event.payload.messageMetadata.status)
       : undefined))
     .filter((status): status is string => status !== undefined);
+}
+
+/**
+ * Wait until the run page reports exactly the expected `finish` statuses, in order.
+ *
+ * This is a bounded poll rather than a one-shot read because the terminal run row and the
+ * bridge's terminal `finish` chunk are two writes: the row is committed first, so a page read
+ * at that instant can carry only the park's `finish`. The returned page is the snapshot that
+ * matched, so its `error` frames are the ones to assert on. On expiry the failure names the
+ * observed finish statuses, the run status and the snapshot's last sequence.
+ */
+export async function waitForRunFinishStatuses(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  runId: string,
+  expected: readonly string[],
+  wait: { timeout?: number; description?: string } = {},
+): Promise<AgentRunPage> {
+  const description = wait.description ?? 'The run must publish its finish frames';
+  const timeout = wait.timeout ?? AGENT_FINISH_WAIT_MS;
+  let lastPage: AgentRunPage | undefined;
+  let lastStatuses: string[] = [];
+  try {
+    return await waitForAgentRunPage(request, serviceUrl, headers, runId, (page) => {
+      lastPage = page;
+      lastStatuses = runFinishStatuses(page);
+      return lastStatuses.length === expected.length
+        && lastStatuses.every((status, index) => status === expected[index]);
+    }, { timeout, description });
+  } catch (error) {
+    if (!(error instanceof AgentWaitFailure)) throw error;
+    throw new AgentWaitFailure(
+      `${description}: the run ${runId} did not publish the expected finish statuses within ${timeout} ms `
+      + `(observed ${JSON.stringify(lastStatuses)}, expected ${JSON.stringify(expected)}; `
+      + `run status ${lastPage?.status ?? 'unread'}, terminal ${String(lastPage?.terminal ?? 'unread')}, `
+      + `last_seq ${lastPage?.lastSeq ?? 'unread'}). The bound is a ceiling on the platform's own `
+      + 'convergence, not a latency measurement',
+    );
+  }
 }
 
 /** One pending approval, as `GET /chat/approvals` reports it. */
