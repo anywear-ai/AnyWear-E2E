@@ -9,7 +9,7 @@ import {
 
 // #358: the qualification ledger is removed, so this module now owns one thing - the
 // declarative scenario parser that `tests/scenario-declarations.test.mjs` also uses. The
-// cases below hold the parser to the real checkout: the six tracked spec files, their
+// cases below hold the parser to the real checkout: the seven tracked spec files, their
 // declared tags, and the inventory section that records the same classification.
 //
 // The record-only derivations this file used to cover - the workflow suite-step reader, the
@@ -33,7 +33,7 @@ test('the workflow path the module names is the gate entry', () => {
 test('reads every tracked scenario declaration with its tags', () => {
   const declarations = specDeclarations();
   assert.deepEqual(declarations.map(({ file }) => file), [
-    'tests/account-deletion.spec.ts', 'tests/auth-startup.spec.ts',
+    'tests/account-deletion.spec.ts', 'tests/agent-chat.spec.ts', 'tests/auth-startup.spec.ts',
     'tests/rejection-contract.spec.ts', 'tests/vto.spec.ts', 'tests/wardrobe.spec.ts',
     'tests/worker-smoke.spec.ts',
   ]);

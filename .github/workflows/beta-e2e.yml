@@ -671,14 +671,16 @@ jobs:
       E2E_WORKERS: 2
       E2E_WORKER_SLOT_OFFSET: ${{ inputs.worker_slot_offset }}
       E2E_MAX_ACTIVE_ACCOUNTS: 2
-      # The `@regression` selection holds nine scenarios, and eight of them lease a pool
-      # address: `auth-startup` 1, `vto` 3, `wardrobe` 2, `worker-smoke` 1 and
-      # `account-deletion` 1. `rejection-contract` leases none — it uses the bare Playwright
-      # `request` fixture. 16 = 8 + one retry round: the eight leases of the attempt plus
-      # the same eight for one retry. Run 44931518368 measured the boundary: six leases
-      # succeeded and `worker-smoke` was refused with `E2E new-account budget exhausted` at
-      # the old cap of 6, so the seventh lease is where 6 runs out.
-      E2E_MAX_NEW_ACCOUNTS_PER_RUN: 16
+      # The `@regression` selection holds twelve scenarios; eleven of them lease a pool address
+      # and `rejection-contract` leases none (it uses the bare Playwright `request` fixture).
+      # 17 = 5 non-retrying leasers + 3 leasers × 3 attempts + 3 new: `vto` (3) and `wardrobe`
+      # (2) declare `retries: 0`, so their five leases happen once; `auth-startup`,
+      # `worker-smoke` and `account-deletion` lease one each at the workflow's two CI retries,
+      # so three leasers × three attempts = 9; and the three `agent-chat` scenarios declare
+      # `retries: 0` and lease one each = 3. The cap is derived, not guessed: run 44931518368
+      # measured the old cap of 6 refusing `worker-smoke` with `E2E new-account budget
+      # exhausted` at the seventh lease.
+      E2E_MAX_NEW_ACCOUNTS_PER_RUN: 17
       # The run's own Playwright JSON report, kept with the gate diagnostics for a reader and
       # for the failure screenshots beside it. Nothing derives a verdict from these bytes: the
       # run's conclusion is the verdict, and the report is what a human opens to read it.
