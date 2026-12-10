@@ -354,6 +354,24 @@ export function runErrorTextsOfKind(page: AgentRunPage, kind: string): string[] 
     .filter((text): text is string => text !== undefined);
 }
 
+/**
+ * The `messageMetadata.status` each `finish` frame carries, in event order.
+ *
+ * An interrupted run's stream finishes twice: the park writes a `finish` whose status is
+ * `waiting_approval`, and the resumed tail writes the terminal `finish` (`succeeded`, or
+ * `succeeded_with_tool_errors` when the tool result recorded an error). Neither is an `error`
+ * frame. The event page stores the `UIMessageChunk` itself as the payload
+ * (`AnyWear-Agent/src/ledger/events.ts`), and `finishChunk` puts the status at
+ * `messageMetadata.status` (`AnyWear-Agent/src/http/sse.ts`), so that is where this reads it.
+ */
+export function runFinishStatuses(page: AgentRunPage): string[] {
+  return runEventsOfKind(page, 'finish')
+    .map((event) => (isRecord(event.payload) && isRecord(event.payload.messageMetadata)
+      ? textOf(event.payload.messageMetadata.status)
+      : undefined))
+    .filter((status): status is string => status !== undefined);
+}
+
 /** One pending approval, as `GET /chat/approvals` reports it. */
 export interface AgentApproval {
   readonly id: string;

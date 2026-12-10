@@ -33,6 +33,7 @@ import {
   replayChatTurn,
   runErrorTextsOfKind,
   runEventsOfKind,
+  runFinishStatuses,
   runRecoveredFacts,
   runToolCallIdsOfKind,
   settleCapturedGenerations,
@@ -774,18 +775,22 @@ test.describe('Stylist chat approval executes one effect @regression @full-stack
       timeout: AGENT_RUN_TERMINAL_WAIT_MS,
       description: 'The approved run must reach a terminal status',
     });
+    // The attempt's generation list is read, and every observed row captured, before any
+    // assertion can throw: on a red result the teardown must still dispose of the rows and their
+    // objects, and a finish-shape failure must not leave them behind.
+    const generations = await listGenerations(page, serviceUrl, headers);
+    for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
     expect(run.status, 'an approved tool call that succeeded ends the run as a success').toBe('succeeded');
-    expect(runEventsOfKind(run, 'finish'), 'a terminal stream carries exactly one finish frame').toHaveLength(1);
+    // The approval interrupts the stream, so the run's own event page carries two `finish`
+    // frames: the park's `waiting_approval`, then the resumed tail's terminal `succeeded`.
+    // Neither is an `error` frame.
+    expect(runFinishStatuses(run), 'the approval stream finishes at the park and at the terminal tail')
+      .toEqual(['waiting_approval', 'succeeded']);
     expect(runEventsOfKind(run, 'error'), 'a succeeded run carries no error frame').toHaveLength(0);
 
     // Exactly one effect, read from the Service's own system of record: one generation row for
     // the attempt, one credit below the attempt's baseline, and one row on the attempt's own
     // outfit. Never two.
-    const generations = await listGenerations(page, serviceUrl, headers);
-    // Capture every observed row before the assertion: the red result must be cleaned up too.
-    // If the one-row assertion threw first, the teardown would report `passed` and leave the
-    // generation rows — and their S3 objects — behind.
-    for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
     expect(generations.total, 'the approved tool call executes exactly one effect').toBe(1);
     expect(generations.generations).toHaveLength(1);
     expect(await dailyCredits(page, serviceUrl, headers), 'exactly one credit is spent by the attempt')
@@ -1006,6 +1011,11 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
         timeout: AGENT_RUN_TERMINAL_WAIT_MS,
         description: 'The run with a refused tool call must reach a terminal status',
       });
+      // Capture any observed generation row before a stream assertion can throw, for the same
+      // reason as the approval scene: a red result must still be disposed of by the teardown.
+      // The arrangement expects none.
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
       expect(run.status, 'a refused tool call ends the run as a recorded tool failure, not as a failure')
         .toBe('succeeded_with_tool_errors');
       expect(runEventsOfKind(run, 'tool-output-error'), 'the stream carries exactly one tool error').toHaveLength(1);
@@ -1020,7 +1030,12 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
         .toMatch(/^the Service answered 4\d{2}$/);
       expect(toolErrorTexts[0], 'the refusal is not the Agent\'s no-saved-outfit answer, which never reaches the Service')
         .not.toContain('no saved outfit');
-      expect(runEventsOfKind(run, 'finish'), 'the answer still streams and carries one finish frame').toHaveLength(1);
+      // The approval interrupts the stream, so the refused run's event page also carries two
+      // `finish` frames: the park's `waiting_approval`, then the resumed tail's terminal
+      // `succeeded_with_tool_errors`. The tool failure is recorded, not rendered as a failed
+      // stream, so there is no `error` frame.
+      expect(runFinishStatuses(run), 'the refused stream finishes at the park and at the terminal tail')
+        .toEqual(['waiting_approval', 'succeeded_with_tool_errors']);
       expect(runEventsOfKind(run, 'error'), 'the refused tool call is not rendered as a failed stream').toHaveLength(0);
 
       // The Client's own surface: the tool card of the same call shows the failure, and no
@@ -1035,10 +1050,6 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
 
       // No effect: the attempt's read shows no generation row, no credit movement and no row on
       // its own outfit.
-      const generations = await listGenerations(page, serviceUrl, headers);
-      // Capture every observed row (normally none) before the assertion, as the other two scenes
-      // do: an unexpected row on this red path must still be disposed of by the teardown.
-      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
       expect(generations.total, 'the refused tool call executes no effect').toBe(0);
       expect(generations.generations).toHaveLength(0);
       expect(await dailyCredits(page, serviceUrl, headers), 'the refused attempt spends no credit')
