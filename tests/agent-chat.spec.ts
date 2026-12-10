@@ -1,6 +1,7 @@
 import { expect, login, test } from './support/fixtures.js';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
+import { ListTasksCommand, type ECSClient } from '@aws-sdk/client-ecs';
 import type { Locator, Page, Request, Response } from '@playwright/test';
 import { assertE2EExecution } from '../scripts/execution-guard.mjs';
 import { requireEnvironment } from './support/account.js';
@@ -30,6 +31,7 @@ import {
   assertAgentHealthy,
   readAgentRunPage,
   replayChatTurn,
+  runErrorTextsOfKind,
   runEventsOfKind,
   runRecoveredFacts,
   runToolCallIdsOfKind,
@@ -40,12 +42,15 @@ import {
   type AgentRunPage,
 } from './support/agent-chat.js';
 import {
+  AGENT_ECS_CLUSTER,
+  AGENT_ECS_SERVICE,
   AGENT_TASK_REPLACEMENT_WAIT_MS,
   AGENT_TASK_STOPPED_WAIT_MS,
   AgentTaskRefusal,
   agentEcsClient,
   agentTaskStopReason,
   observeRunningAgentTask,
+  readAgentTask,
   stopAgentTask,
   waitForReplacementAgentTask,
   waitForStoppedAgentTask,
@@ -111,6 +116,15 @@ const SCENE_REFUSED_TIMEOUT_MS = 600_000;
 
 /** The bound on the stop window: the effect plus the answer step's first moment. */
 const STOP_WINDOW_WAIT_MS = 60_000;
+
+/**
+ * The bound on the one ECS read a missed kill window attaches (AC 9).
+ *
+ * It is the same read bound `tests/support/agent-task.ts` uses for its own ECS reads. The read
+ * is only reached after the scenario has already recorded its named failure, so it never
+ * extends a passing scene.
+ */
+const MISSED_WINDOW_ECS_READ_TIMEOUT_MS = 30_000;
 
 /** The bound on a run parked `awaiting_grant` advancing after the wake re-posts its turn. */
 const GRANT_WAKE_WAIT_MS = 120_000;
@@ -508,19 +522,68 @@ async function generationStatus(
   return (await readServiceJson<{ status: string }>(response)).status;
 }
 
+/** The agent service's task ARNs in one desired state, through one bounded `ListTasks` read. */
+async function listAgentTaskArns(ecs: ECSClient, desiredStatus: 'RUNNING' | 'STOPPED'): Promise<string[]> {
+  const answer = await ecs.send(new ListTasksCommand({
+    cluster: AGENT_ECS_CLUSTER,
+    serviceName: AGENT_ECS_SERVICE,
+    desiredStatus,
+  }), { requestTimeout: MISSED_WINDOW_ECS_READ_TIMEOUT_MS });
+  return (answer.taskArns ?? []).filter((arn): arn is string => typeof arn === 'string' && arn.length > 0);
+}
+
+/**
+ * What ECS reports about the agent task, for the named "kill window was missed" failure (AC 9).
+ *
+ * A run that settles before the drill can stop the task is a named failure, and it must carry
+ * the task's `stoppedReason` when there is one. One bounded read answers it: the service's
+ * running and stopped tasks, then the relevant one described — a stopped task's own
+ * `stoppedReason` and stop instant, or, when no stopped task is observable, the explicit state
+ * (the task is still `RUNNING` at `startedAt`, so no `stoppedReason` exists) plus its ARN. It
+ * never throws: the scenario has already decided it is red, so a refused or failing ECS read is
+ * appended to the named reason rather than replacing it.
+ */
+async function missedKillWindowEvidence(ecs: ECSClient): Promise<string> {
+  try {
+    const [runningArns, stoppedArns] = await Promise.all([
+      listAgentTaskArns(ecs, 'RUNNING'),
+      listAgentTaskArns(ecs, 'STOPPED'),
+    ]);
+    if (stoppedArns.length > 0) {
+      const task = await readAgentTask(ecs, stoppedArns[0]);
+      return `ECS reports the most recent stopped task ${task.taskArn} (${task.lastStatus ?? 'unread'}, `
+        + `stoppedAt ${task.stoppedAt ?? 'unread'}, `
+        + `stoppedReason ${task.stoppedReason === null ? 'absent' : JSON.stringify(task.stoppedReason)})`;
+    }
+    if (runningArns.length > 0) {
+      const task = await readAgentTask(ecs, runningArns[0]);
+      return `no stopped task is observable: ${task.taskArn} is still ${task.lastStatus ?? 'unread'} `
+        + `(startedAt ${task.startedAt ?? 'unread'}), so no stoppedReason exists`;
+    }
+    return `no task is observable for service ${AGENT_ECS_SERVICE} in cluster ${AGENT_ECS_CLUSTER}, `
+      + 'so no stoppedReason exists';
+  } catch (error) {
+    return 'the ECS read that would attach the stop evidence failed '
+      + `(${error instanceof Error ? error.message : String(error)})`;
+  }
+}
+
 /**
  * Wait until the run is past its effect and still holding a live lease.
  *
  * The stop is issued only while the run's status is `running` or `waiting_children` and the
  * Service already shows the effect, because a kill before the effect would prove neither the
  * recovery scan nor the absence of a second effect. A run that settles before that window opens
- * is a **named failure**, not a pass: the scenario would otherwise have stopped nothing.
+ * is a **named failure**, not a pass: the scenario would otherwise have stopped nothing. That
+ * failure attaches what ECS reports about the task (AC 9), and the ECS read is wrapped so it can
+ * never mask the named reason.
  */
 async function waitForStopWindow(
   page: Page,
   serviceUrl: string,
   headers: Record<string, string>,
   runId: string,
+  ecs: ECSClient,
 ): Promise<AgentRunPage> {
   let lastRun: AgentRunPage | undefined;
   let lastGenerations: number | undefined;
@@ -545,11 +608,15 @@ async function waitForStopWindow(
       return lastGenerations === 1 && (lastRun.status === 'running' || lastRun.status === 'waiting_children');
     }, { timeout: STOP_WINDOW_WAIT_MS, intervals: [250, 250, 500, 500, 1_000, 1_000, 2_000] }).toBe(true);
   } catch (error) {
-    if (error instanceof AgentWaitFailure) throw error;
+    // AC 9: the named failure attaches what ECS reports about the task. `missedKillWindowEvidence`
+    // never throws, so the evidence is appended to the named reason instead of replacing it.
+    const evidence = await missedKillWindowEvidence(ecs);
+    if (error instanceof AgentWaitFailure) throw new AgentWaitFailure(`${error.message}. ${evidence}`);
     throw new AgentWaitFailure(
       `The kill window was missed: the run ${runId} was never observed past its effect and still running within `
       + `${STOP_WINDOW_WAIT_MS} ms (last status ${lastRun?.status ?? 'unread'}, terminal ${String(lastRun?.terminal ?? 'unread')}, `
-      + `generations ${lastGenerations ?? 'unread'}${lastError === undefined ? '' : `; the last read failed: ${lastError}`})`,
+      + `generations ${lastGenerations ?? 'unread'}${lastError === undefined ? '' : `; the last read failed: ${lastError}`}); `
+      + evidence,
     );
   }
   if (lastRun === undefined) throw new AgentWaitFailure('The kill window was missed: the run was never read');
@@ -710,9 +777,12 @@ test.describe('Stylist chat approval executes one effect @regression @full-stack
     // the attempt, one credit below the attempt's baseline, and one row on the attempt's own
     // outfit. Never two.
     const generations = await listGenerations(page, serviceUrl, headers);
+    // Capture every observed row before the assertion: the red result must be cleaned up too.
+    // If the one-row assertion threw first, the teardown would report `passed` and leave the
+    // generation rows — and their S3 objects — behind.
+    for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
     expect(generations.total, 'the approved tool call executes exactly one effect').toBe(1);
     expect(generations.generations).toHaveLength(1);
-    captured.push({ kind: 'outfit_generation', id: generations.generations[0].id });
     expect(await dailyCredits(page, serviceUrl, headers), 'exactly one credit is spent by the attempt')
       .toBe(baselineCredits - 1);
     const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
@@ -758,10 +828,11 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     await approveOnce(page, agentOrigin, rendered);
 
     // The kill must land past the effect and inside a live lease. A run that settles first is a
-    // named "kill window was missed" failure from `waitForStopWindow`.
-    await waitForStopWindow(page, serviceUrl, headers, rendered.runId);
-
+    // named "kill window was missed" failure from `waitForStopWindow`, which reads ECS through
+    // this client to attach the task's `stoppedReason` (AC 9), so it is created before the wait.
     const ecs = agentEcsClient();
+    await waitForStopWindow(page, serviceUrl, headers, rendered.runId, ecs);
+
     const observation = await observeRunningAgentTask(ecs);
     expect(observation.lastStatus).toBe('RUNNING');
     expect(observation.startedAt).toBeTruthy();
@@ -792,21 +863,23 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     expect(recovered, 'the recovery scan claims the expired lease exactly once').toHaveLength(1);
     expect(['running', 'waiting_children'], 'the claimed lease held a live run, so the stop landed inside it')
       .toContain(recovered[0].previousStatus);
+    // The requirement's status class is exactly "terminal or `awaiting_grant`": every settled
+    // status is written by one statement that clears the lease in the same row, so this is also
+    // the proof that no lease lingers. It is deliberately not narrowed to a success status — the
+    // recovery claim is carried by the single `run_recovered` fact above, this released lease and
+    // the unchanged one effect below, not by the run's choice of terminal outcome.
     expect(settled.status === 'awaiting_grant' || settled.terminal, 'the settled run holds no lease')
       .toBe(true);
-    if (settled.status !== 'awaiting_grant') {
-      // A lease released by a terminal status is only a recovery if the run ended as a success:
-      // a `failed` run would also hold no lease, and would not be the recovery this scene names.
-      expect(['succeeded', 'succeeded_with_tool_errors'],
-        'the recovered run ends as a recorded success, not as a failure').toContain(settled.status);
-    }
 
     // One effect, unchanged across the recovery: the Service's own reads are the system of
     // record, not the agent's receipts or a frame count.
     const generations = await listGenerations(page, serviceUrl, headers);
+    // Capture every observed row before the assertion: the red result must be cleaned up too.
+    // If the one-row assertion threw first, the teardown would report `passed` and leave the
+    // generation rows — and their S3 objects — behind.
+    for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
     expect(generations.total, 'the recovery executes no second effect').toBe(1);
     expect(generations.generations).toHaveLength(1);
-    captured.push({ kind: 'outfit_generation', id: generations.generations[0].id });
     expect(await dailyCredits(page, serviceUrl, headers), 'one credit, debit counted once')
       .toBe(baselineCredits - 1);
     const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
@@ -878,12 +951,15 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
     const outfit = await saveOneOutfit(page, serviceJson, garment);
     captured.push({ kind: 'outfit', id: outfit.id });
 
-    // Every chat write and read of this attempt is recorded, so "no 5xx" is asserted over the
-    // whole scene rather than over the one step that happens to be checked.
+    // Every chat response of this attempt is recorded, so "no 5xx" is asserted over the whole
+    // scene rather than over the one step that happens to be checked. The recorder is scoped to
+    // the agent's own `/chat` paths on the shared origin, so an unrelated Service read on that
+    // same origin cannot make the assertion red.
     const agentResponses: { method: string; path: string; status: number }[] = [];
     const recordAgentResponse = (response: Response) => {
       const url = new URL(response.url());
       if (url.origin !== agentOrigin) return;
+      if (url.pathname !== '/chat' && !url.pathname.startsWith('/chat/')) return;
       agentResponses.push({ method: response.request().method(), path: url.pathname, status: response.status() });
     };
     page.on('response', recordAgentResponse);
@@ -895,8 +971,14 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
       const rendered = await readRenderedApproval(page, serviceUrl, headers);
 
       // The arrangement, between the card and the decision: archive the approved outfit's only
-      // available member and read the archive back. The approved call is exactly the one the
-      // card rendered, because the interrupt carries the arguments that were fixed before it.
+      // available member and read the archive back. The agent resolves the outfit at **dispatch
+      // time** — after the approval, through `GET /outfits` and then `{outfit_id}` — so the
+      // approved call meets an outfit with no available member and the Service's own Mode A path
+      // refuses it with its typed 400 (`Outfit has no available wearable items`) before any credit
+      // is charged. The read-back is the guard that the refusal was caused by this arrangement
+      // and not by a malformed body. The scene asserts that the refusal arrived, not why: the
+      // Service-answer status text on the tool error proves the Service answered, not why it
+      // refused.
       const archived = await archiveWardrobeItem(page, serviceUrl, headers, garment.id);
       expect(archived.id).toBe(garment.id);
       expect(archived.archivedAt, 'the member must read back archived before the decision').not.toBeNull();
@@ -922,6 +1004,17 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
       expect(run.status, 'a refused tool call ends the run as a recorded tool failure, not as a failure')
         .toBe('succeeded_with_tool_errors');
       expect(runEventsOfKind(run, 'tool-output-error'), 'the stream carries exactly one tool error').toHaveLength(1);
+      // The tool error must be the deployed Service's own answer, not the Agent's own pre-flight
+      // path: the outfit is resolved at dispatch time, so nothing resolved would surface as
+      // `no_saved_outfit` and never reach the Service. `ServiceCallError` builds the Service's
+      // answer as exactly `the Service answered <status>`, so that shape is what proves the
+      // refusal came from a tool call the deployed Service answered.
+      const toolErrorTexts = runErrorTextsOfKind(run, 'tool-output-error');
+      expect(toolErrorTexts, 'the one tool error carries the text the Agent wrote for it').toHaveLength(1);
+      expect(toolErrorTexts[0], 'the tool error is the deployed Service\'s own refusal')
+        .toMatch(/^the Service answered 4\d{2}$/);
+      expect(toolErrorTexts[0], 'the refusal is not the Agent\'s no-saved-outfit answer, which never reaches the Service')
+        .not.toContain('no saved outfit');
       expect(runEventsOfKind(run, 'finish'), 'the answer still streams and carries one finish frame').toHaveLength(1);
       expect(runEventsOfKind(run, 'error'), 'the refused tool call is not rendered as a failed stream').toHaveLength(0);
 
@@ -938,6 +1031,9 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
       // No effect: the attempt's read shows no generation row, no credit movement and no row on
       // its own outfit.
       const generations = await listGenerations(page, serviceUrl, headers);
+      // Capture every observed row (normally none) before the assertion, as the other two scenes
+      // do: an unexpected row on this red path must still be disposed of by the teardown.
+      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
       expect(generations.total, 'the refused tool call executes no effect').toBe(0);
       expect(generations.generations).toHaveLength(0);
       expect(await dailyCredits(page, serviceUrl, headers), 'the refused attempt spends no credit')

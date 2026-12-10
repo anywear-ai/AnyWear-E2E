@@ -340,6 +340,20 @@ export function runToolCallIdsOfKind(page: AgentRunPage, kind: string): string[]
     .filter((id): id is string => id !== undefined);
 }
 
+/**
+ * The `errorText` one wire kind carries, from its own payload.
+ *
+ * The event page stores the `UIMessageChunk` itself as the payload
+ * (`AnyWear-Agent/src/ledger/events.ts`), so a `tool-output-error` frame's `errorText` is the
+ * text the agent wrote for that tool failure — which is how the refused-tool-call scene tells
+ * the Service's own answer from the agent's `no_saved_outfit` path without any other read.
+ */
+export function runErrorTextsOfKind(page: AgentRunPage, kind: string): string[] {
+  return runEventsOfKind(page, kind)
+    .map((event) => (isRecord(event.payload) ? textOf(event.payload.errorText) : undefined))
+    .filter((text): text is string => text !== undefined);
+}
+
 /** One pending approval, as `GET /chat/approvals` reports it. */
 export interface AgentApproval {
   readonly id: string;
