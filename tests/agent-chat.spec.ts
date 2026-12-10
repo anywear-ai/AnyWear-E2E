@@ -33,13 +33,13 @@ import {
   replayChatTurn,
   runErrorTextsOfKind,
   runEventsOfKind,
-  runFinishStatuses,
   runRecoveredFacts,
   runToolCallIdsOfKind,
   settleCapturedGenerations,
   waitForAgentRunPage,
   waitForAgentRunTerminal,
   waitForPendingApproval,
+  waitForRunFinishStatuses,
   type AgentRunPage,
 } from './support/agent-chat.js';
 import {
@@ -782,11 +782,20 @@ test.describe('Stylist chat approval executes one effect @regression @full-stack
     for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
     expect(run.status, 'an approved tool call that succeeded ends the run as a success').toBe('succeeded');
     // The approval interrupts the stream, so the run's own event page carries two `finish`
-    // frames: the park's `waiting_approval`, then the resumed tail's terminal `succeeded`.
-    // Neither is an `error` frame.
-    expect(runFinishStatuses(run), 'the approval stream finishes at the park and at the terminal tail')
-      .toEqual(['waiting_approval', 'succeeded']);
-    expect(runEventsOfKind(run, 'error'), 'a succeeded run carries no error frame').toHaveLength(0);
+    // frames: the park's `waiting_approval`, then the resumed tail's terminal `succeeded`. The
+    // resumed drive writes the terminal row before the bridge appends its `finish` chunk, so a
+    // page read at the instant the run turns terminal can miss that last event; the statuses are
+    // therefore read through a bounded poll, not from this snapshot. Its returned page is the
+    // one whose `error` frames are asserted below.
+    const finished = await waitForRunFinishStatuses(
+      page.request,
+      serviceUrl,
+      headers,
+      rendered.runId,
+      ['waiting_approval', 'succeeded'],
+      { description: 'The approval stream must publish its park and terminal finish frames' },
+    );
+    expect(runEventsOfKind(finished, 'error'), 'a succeeded run carries no error frame').toHaveLength(0);
 
     // Exactly one effect, read from the Service's own system of record: one generation row for
     // the attempt, one credit below the attempt's baseline, and one row on the attempt's own
@@ -1032,11 +1041,17 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
         .not.toContain('no saved outfit');
       // The approval interrupts the stream, so the refused run's event page also carries two
       // `finish` frames: the park's `waiting_approval`, then the resumed tail's terminal
-      // `succeeded_with_tool_errors`. The tool failure is recorded, not rendered as a failed
-      // stream, so there is no `error` frame.
-      expect(runFinishStatuses(run), 'the refused stream finishes at the park and at the terminal tail')
-        .toEqual(['waiting_approval', 'succeeded_with_tool_errors']);
-      expect(runEventsOfKind(run, 'error'), 'the refused tool call is not rendered as a failed stream').toHaveLength(0);
+      // `succeeded_with_tool_errors`. As in the approval scene the terminal row is written before
+      // the bridge appends its `finish` chunk, so the statuses are read through a bounded poll.
+      const finished = await waitForRunFinishStatuses(
+        page.request,
+        serviceUrl,
+        headers,
+        rendered.runId,
+        ['waiting_approval', 'succeeded_with_tool_errors'],
+        { description: 'The refused stream must publish its park and terminal finish frames' },
+      );
+      expect(runEventsOfKind(finished, 'error'), 'the refused tool call is not rendered as a failed stream').toHaveLength(0);
 
       // The Client's own surface: the tool card of the same call shows the failure, and no
       // danger banner claims the reply failed.
