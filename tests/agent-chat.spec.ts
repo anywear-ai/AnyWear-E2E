@@ -537,7 +537,7 @@ async function listAgentTaskArns(ecs: ECSClient, desiredStatus: 'RUNNING' | 'STO
  *
  * A run that settles before the drill can stop the task is a named failure, and it must carry
  * the task's `stoppedReason` when there is one. One bounded read answers it: the service's
- * running and stopped tasks, then the relevant one described — a stopped task's own
+ * running and stopped tasks, then the first listed one described — a stopped task's own
  * `stoppedReason` and stop instant, or, when no stopped task is observable, the explicit state
  * (the task is still `RUNNING` at `startedAt`, so no `stoppedReason` exists) plus its ARN. It
  * never throws: the scenario has already decided it is red, so a refused or failing ECS read is
@@ -551,7 +551,12 @@ async function missedKillWindowEvidence(ecs: ECSClient): Promise<string> {
     ]);
     if (stoppedArns.length > 0) {
       const task = await readAgentTask(ecs, stoppedArns[0]);
-      return `ECS reports the most recent stopped task ${task.taskArn} (${task.lastStatus ?? 'unread'}, `
+      // `ListTasks` does not order the ARNs, so the read names the first returned and, when
+      // several are retained, says how many there are instead of claiming this is the latest.
+      const scope = stoppedArns.length === 1
+        ? 'the stopped task'
+        : `one of ${stoppedArns.length} stopped tasks (ECS does not order them)`;
+      return `ECS reports ${scope}: ${task.taskArn} (${task.lastStatus ?? 'unread'}, `
         + `stoppedAt ${task.stoppedAt ?? 'unread'}, `
         + `stoppedReason ${task.stoppedReason === null ? 'absent' : JSON.stringify(task.stoppedReason)})`;
     }
