@@ -53,9 +53,11 @@ Run install and build commands from this repository.
 - Never commit credentials, browser storage state, reports, traces, screenshots,
   or videos.
 - The gate reads the live deployed tuple. The Client identifies itself through
-  `build-metadata.json` (`source_commit`, `client_version`, `built_at`, schema 3) and the
-  Service through `/health` (`service_commit`, `image_digest`, `minimum_client_version`);
-  `full` compares those values with the dispatch expectation and refuses a mismatch before
+  `build-metadata.json` (`source_commit`, `client_version`, `built_at`, schema 3), the
+  Service through `/health` (`service_commit`, `image_digest`, `minimum_client_version`)
+  and, when the dispatch named the agent triple, the agent through
+  `GET <agent_url>/chat/health` (`agent_commit`, `agent_image_digest`); `full` compares
+  those values with the dispatch expectation and refuses a mismatch before
   the suite, naming the observed and the expected value. The only committed input on the
   live path is `minimum-supported-client.json` (`{version}`): the reviewed Client floor,
   whose `version` must equal the live Service floor (a disagreement is a refusal, never an
@@ -65,11 +67,15 @@ Run install and build commands from this repository.
   `CLIENT_VERSION_UNSUPPORTED` while admitting one at it. Do not add a committed file that
   describes the deployed revisions; that is what #180 removed.
 - The release gate's verdict is the `full` run itself. Its run name carries the operation, the
-  trigger and the expected Service commit, plus the dispatching run URL when a workflow
-  dispatched the gate and the `@<actor>` that started it when a person did; the `preflight`
-  step summary states the live Client and Service revisions, the
-  image digest, the minimum Client version and the immutable Service release. The run re-reads
-  both online identities after the suite, so a mismatch or a deployment change cannot gate the
+  trigger and the third segment `service=<expected_service_commit or -> agent=<expected_agent_commit or ->`,
+  plus the dispatching run URL when a workflow dispatched the gate and the `@<actor>` that
+  started it when a person did. A `deploy-gate` dispatch names `expected_service_commit`,
+  `expected_agent_commit`, `expected_agent_image_digest` and `agent_url`; a `release-gate` or
+  a manual `full` may name no agent, and its run name renders `agent=-`. The `preflight` step
+  summary states the live Client and Service revisions, the image digest, the agent revision
+  and image digest when the dispatch named the triple, the minimum Client version and the
+  immutable Service release. The run re-reads the identities it compared after the suite, so
+  a mismatch or a deployment change cannot gate the
   tuple. The
   audit trail is the `workflow_dispatch` event (actor and time), the run object
   (`conclusion`, `path`, `display_title`) and the `beta-e2e-diagnostics-*` artifact. There
@@ -90,7 +96,7 @@ Run install and build commands from this repository.
   verifier, the two archived ledger artifacts and the repository's own full-resource
   platform hash snapshot (`scripts/infra-observation.mjs`) are deleted with
   `scripts/qualification-record.mjs`. What survives is `scripts/deployment-evidence.mjs`:
-  the two live identities, the committed floor comparison, the before/after stability
+  the live identities the run read, the committed floor comparison, the before/after stability
   check and the immutable Release identity. Do not reintroduce a record, a record job, a
   ledger artifact or a cross-repository record reader; `scripts/record-reader-census.test.mjs`
   names the forbidden ledger tokens and fails `pnpm check` if one returns.

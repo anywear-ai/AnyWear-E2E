@@ -40,13 +40,19 @@ run cannot be dispatched into an operation it did not state.
 Since [#180](https://github.com/git-malu/AnyWear/issues/180) the dispatch surface also names
 the trigger and the expectation it was dispatched for: `trigger=deploy-smoke` only runs
 `smoke`, `trigger=deploy-gate` only runs `full` and requires `expected_service_commit`,
-`worker_slot_offset=0` and the dispatching run URL, `trigger=release-gate` only runs `full`
-and requires `expected_service_commit`, and `trigger=manual` covers re-runs and diagnostics.
+`expected_agent_commit`, `expected_agent_image_digest`, `agent_url`, `worker_slot_offset=0`
+and the dispatching run URL, `trigger=release-gate` only runs `full`
+and requires `expected_service_commit` while it may name no agent, in which case its run name
+renders `agent=-`, and `trigger=manual` covers re-runs and diagnostics.
 Since [#226](https://github.com/git-malu/AnyWear/issues/226) the deploy chain's `full` uses
-`deploy-gate`, and `release-gate` has no workflow producer: it stays the value a person
-dispatches for a deliberate re-gate. `full` compares the expected Service commit
-with the live `/health` value, re-reads the live Client and Service identities after the
-suite, and verifies the immutable Service release identity (the release tag, the commit it
+`deploy-gate`. `release-gate` has two producers: a person dispatching the gate directly, which
+carries no `dispatched_by`, and `AnyWear-Infra`'s scheduled entry (`schedule.yml`), whose
+`hold` job dispatches it from inside the writer's held run with that run's URL. A `deploy-gate`
+run is named `Beta E2E gate: full · deploy-gate · service=<expected_service_commit> agent=<expected_agent_commit> · by <dispatched run URL>`.
+`full` compares the expected Service commit, and the expected agent commit when the dispatch
+named the agent triple, with the live `/health` and `GET <agent_url>/chat/health` values,
+re-reads the same identities after the suite, and verifies the immutable Service release
+identity (the release tag, the commit it
 resolves to and the four released assets with their published digests). The green `full` run
 is the release decision, with the dispatch event (actor and time) and the run object as the
 audit trail. No gate path reads a committed compatibility file; the
