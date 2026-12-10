@@ -91,9 +91,9 @@ The release gate, the smoke diagnostic and automatic leftover expiry are separat
 signed `operation` field, not by a workflow boundary, a step or a job. One protected
 dispatch surface, the gate entry in `beta-e2e.yml`, carries `full`, `smoke` and `reconcile`.
 There is no qualification ledger any more (#358): `full`'s own run is the verdict, so the
-release decision is that run's `conclusion`, its run name (operation, trigger, expected
-Service commit, and the dispatching run URL of a workflow dispatch or the `@<actor>` a hand
-dispatch states) and its
+release decision is that run's `conclusion`, its run name (operation, trigger, the expected
+Service commit and, when the dispatch named one, the expected agent commit, and the
+dispatching run URL of a workflow dispatch or the `@<actor>` a hand dispatch states) and its
 `beta-e2e-diagnostics-*` artifact. A `smoke` or
 `reconcile` run can therefore neither produce nor withhold the verdict the `full` run
 carries, and a reconcile result is never substituted for gate evidence. The
@@ -193,7 +193,9 @@ The manual `Beta E2E gate` entry (`beta-e2e.yml`) is the single protected dispat
 surface, with the required operation menu `full` (release gate), `smoke` (diagnostic) and
 `reconcile` (automatic leftover expiry). Its
 dispatch also carries
-`expected_service_commit` and `expected_client_commit` (`full` only), `trigger` (`manual`,
+`expected_service_commit` and `expected_client_commit` (`full` only), `expected_agent_commit`,
+`expected_agent_image_digest` and `agent_url` (`full` only, given together and only beside
+`expected_service_commit`), `trigger` (`manual`,
 `deploy-smoke` for the deployment smoke hook, `deploy-gate` for the deploy chain's
 gate, `release-gate` for a deliberate human re-gate, `scheduled` for the
 daily reconcile dispatch from `AnyWear-Infra`'s scheduled entry) and
@@ -214,16 +216,17 @@ admitted by that one comparison, while a hand dispatch carries no value and so c
 holding writer. The automated dispatches
 (`deploy-gate`, `deploy-smoke`, `scheduled`) are started by the writer inside its held run
 and skip the read, so they cannot be refused by a queued writer. Each run is named
-`Beta E2E gate: <operation> · <trigger> · <expected Service commit or -> · by <dispatched_by or @actor>`
+`Beta E2E gate: <operation> · <trigger> · service=<expected_service_commit or -> agent=<expected_agent_commit or -> · by <dispatched_by or @actor>`
 (exactly the shape `AnyWear-Meta` ADR-0027 §4 pins);
 that name is the cross-repository read contract (`AnyWear-Infra` filters its run list by the
 `Beta E2E gate: full` prefix and reads the run's URL back from its own dispatch). The `full` operation is the
 production-readiness gate for an already-deployed Beta environment. It reads the live Client
-`build-metadata.json` and Service `/health`, compares them with the dispatch expectation,
-verifies that the live Service commit resolves to an immutable Service release, runs the
+`build-metadata.json`, the live Service `/health` and, when the dispatch named the agent
+triple, `GET <agent_url>/chat/health`, compares them with the dispatch expectation, verifies
+that the live Service commit resolves to an immutable Service release, runs the
 release-gating deployed selection (including the
 rejection-contract leg that proves the deployed Service refuses a Client below the reviewed
-floor), and re-reads both live identities, requiring an identical tuple. A green `full` run
+floor), and re-reads the identities it compared, requiring an identical tuple. A green `full` run
 is the complete
 release decision; there is no separate approval action or approval Environment, no sealed
 record to verify, and the audit
@@ -298,13 +301,15 @@ The live tuple is:
 - the Client at `E2E_CLIENT_URL`: `/build-metadata.json` with `schema_version: 3`,
   `component: 'AnyWear-Client'`, `source_commit`, `client_version` and `built_at`;
 - the Service at `E2E_SERVICE_URL`: `/health` with `status: 'ok'`, `service_commit`,
-  `image_digest` and `minimum_client_version`.
+  `image_digest` and `minimum_client_version`;
+- the agent at `agent_url`: `/chat/health` with `agent_commit` and `agent_image_digest`,
+  when the dispatch named the agent triple.
 
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
-platform's stability across the suite is now carried by the two live identity reads and by
-the retained writer/starter mutex, so no committed stage-parameter list or observation region
-list is read on the live path.
+platform's stability across the suite is now carried by the identity reads the run made — two,
+or three when the dispatch named the agent triple — and by the retained writer/starter mutex,
+so no committed stage-parameter list or observation region list is read on the live path.
 
 The two endpoints are workflow constants in `beta-e2e.yml` (the same values as the
 `beta` environment's `BETA_CLIENT_URL`/`BETA_SERVICE_URL`). They are constants because the
@@ -344,17 +349,17 @@ There is no qualification ledger. #358 deleted the v4 record, its producer and v
 
 | Question the old record answered | Where the answer lives now |
 | --- | --- |
-| What was expected, and from which source? | the run name's third segment (`-` when a manual `full` supplied none) and the dispatch event |
-| Which Client, Service and E2E revisions ran? | the `preflight` step summary and the two live identity reads; the E2E revision is the run's `head_sha` |
+| What was expected, and from which source? | the run name's third segment (`service=<sha> agent=<sha>`, each `-` when the dispatch supplied none) and the dispatch event |
+| Which Client, Service, agent and E2E revisions ran? | the `preflight` step summary and the identity reads; the agent revision is named when the dispatch named the triple; the E2E revision is the run's `head_sha` |
 | Which immutable Service release was verified? | the `preflight` step summary's release line, read by `scripts/service-release.mjs` |
 | Did the deployment change during the suite? | `Confirm deployed identities remained stable` fails the run; the worker-environment verdict attributes a red suite |
 | Which tests ran, and how? | `beta-e2e-diagnostics-*` carries `test-results/beta-e2e-report.json` with the raw results and the error contexts |
 | Was the run green? | the run's `conclusion` — the only verdict |
 
 `full` gates the tuple from its own reads, with no cross-run comparison: it collects the live
-Client and Service identities before the suite, runs the release-gating selection, and reads
-the same observation again after the suite, refusing any difference. The two reads must be
-identical. The consumer-side drift gate that compared the deploy-smoke observation of the same
+Client and Service identities — and the agent identity when the dispatch named the triple —
+before the suite, runs the release-gating selection, and reads the same observation again
+after the suite, refusing any difference. The reads must be identical. The consumer-side drift gate that compared the deploy-smoke observation of the same
 release with this run's observation was removed (#259), because decision D2(c) of
 [#226](https://github.com/git-malu/AnyWear/issues/226) dropped the precondition it enforced;
 `smoke` keeps its own revision evidence for the operator.
