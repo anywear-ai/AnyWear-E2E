@@ -576,7 +576,7 @@ export async function waitForAgentRunPage(
   serviceUrl: string,
   headers: Record<string, string>,
   runId: string,
-  predicate: (page: AgentRunPage) => boolean,
+  predicate: (page: AgentRunPage) => boolean | Promise<boolean>,
   wait: AgentWait,
 ): Promise<AgentRunPage> {
   let lastPage: AgentRunPage | undefined;
