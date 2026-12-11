@@ -753,7 +753,7 @@ test.describe('Stylist chat approval executes one effect @regression @full-stack
   });
 });
 
-test.describe('Agent task killed mid-run recovers with no second effect @regression @full-stack', () => {
+test.describe('Agent task killed mid-run recovers with no second effect @full-stack', () => {
   // A killed agent task plus a real VTO generation per attempt: no automatic retry.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
