@@ -770,6 +770,25 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     const runScope = requireEnvironment('E2E_CLEANUP_RUN_SCOPE');
     const stopReason = agentTaskStopReason(runScope);
 
+    // Every red path between the stop and the one-row assertions must have the attempt's
+    // generation rows registered, or the teardown finalizes without them and can report `passed`
+    // while the rows and their S3 objects remain. A row is recorded once; a capture read that
+    // fails is swallowed so the named failure being raised is still the message.
+    const recordGenerations = (rows: readonly { readonly id: string }[]): void => {
+      for (const generation of rows) {
+        if (!captured.some((ref) => ref.kind === 'outfit_generation' && ref.id === generation.id)) {
+          captured.push({ kind: 'outfit_generation', id: generation.id });
+        }
+      }
+    };
+    const captureGenerations = async (): Promise<void> => {
+      try {
+        recordGenerations((await listGenerations(page, serviceUrl, headers)).generations);
+      } catch {
+        // The named failure is what the attempt reports; a capture read failure must not mask it.
+      }
+    };
+
     const baselineCredits = await dailyCredits(page, serviceUrl, headers);
     expect(Number.isInteger(baselineCredits)).toBe(true);
     expect(baselineCredits).toBeGreaterThan(0);
@@ -801,6 +820,9 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
       timeout: AGENT_TASK_STOPPED_WAIT_MS,
       description: 'The drill\'s task must reach STOPPED with the drill\'s reason',
     });
+    // The run may already own the effect (a kill that lands after the tool call), and the
+    // stoppedReason assertion and the recovery wait below can both fail.
+    await captureGenerations();
     expect(stopped.stoppedReason ?? '', 'the stopped task carries the drill\'s own reason').toContain(stopReason);
 
     // From the stop, the legitimate recovery is the first eligible sweep after lease expiry: at
@@ -811,12 +833,14 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     const settled = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId, async (candidate) => {
       const recovered = runRecoveredFacts(candidate);
       if (recovered.length > 1) {
+        await captureGenerations();
         throw new AgentWaitFailure(
           `The killed run ${rendered.runId} carries ${recovered.length} run_recovered facts; exactly one recovery is expected`,
         );
       }
       if (recovered.length === 1 && (candidate.terminal || candidate.status === 'awaiting_grant')) return true;
       if (candidate.terminal || (candidate.status !== 'running' && candidate.status !== 'waiting_children')) {
+        await captureGenerations();
         throw new AgentWaitFailure(
           `The kill window was missed: the run settled ${candidate.status} before the stop produced a recovery. `
           + await missedKillWindowEvidence(ecs),
@@ -828,6 +852,9 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
       intervals: [1_000, 2_000, 5_000],
       description: 'The killed run must settle from the recovery scan',
     });
+    // The settled run can own the effect, and the assertions below — including the replacement
+    // check and the wake path — must not leave it unregistered on a red result.
+    await captureGenerations();
     const recovered = runRecoveredFacts(settled);
     expect(recovered, 'the recovery scan claims the expired lease exactly once').toHaveLength(1);
     expect(['running', 'waiting_children'], 'the claimed lease held a live run, so the stop landed inside it')
@@ -866,21 +893,31 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
           + 'sent, so the run cannot be woken through its own replay path',
         );
       }
-      const wakeStatus = await replayChatTurn(page.request, serviceUrl, headers, {
-        id: turn.clientRequestId,
-        ...(turn.conversationId === undefined ? {} : { conversationId: turn.conversationId }),
-        messages: [{ role: 'user', content: TRY_ON_SENTENCE }],
-      }, AGENT_RUN_TERMINAL_WAIT_MS);
-      expect(wakeStatus, 'the wake must be accepted as the run\'s own replay stream').toBe(200);
-      const advanced = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
-        (candidate) => candidate.terminal, {
-          timeout: GRANT_WAKE_WAIT_MS,
-          description: 'The parked run must advance after the wake re-posts its turn',
-        });
+      const clientRequestId = turn.clientRequestId;
+      // The wake can commit the first effect before any of its assertions run, so the attempt's
+      // rows are registered when the wake returns and again if it fails; the status assertion
+      // follows the capture.
+      const advanced = await (async () => {
+        try {
+          const wakeStatus = await replayChatTurn(page.request, serviceUrl, headers, {
+            id: clientRequestId,
+            ...(turn.conversationId === undefined ? {} : { conversationId: turn.conversationId }),
+            messages: [{ role: 'user', content: TRY_ON_SENTENCE }],
+          }, AGENT_RUN_TERMINAL_WAIT_MS);
+          expect(wakeStatus, 'the wake must be accepted as the run\'s own replay stream').toBe(200);
+          return await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+            (candidate) => candidate.terminal, {
+              timeout: GRANT_WAKE_WAIT_MS,
+              description: 'The parked run must advance after the wake re-posts its turn',
+            });
+        } finally {
+          await captureGenerations();
+        }
+      })();
       expect(['succeeded', 'succeeded_with_tool_errors'], 'the woken run ends as a recorded success')
         .toContain(advanced.status);
       const afterWake = await listGenerations(page, serviceUrl, headers);
-      for (const generation of afterWake.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+      recordGenerations(afterWake.generations);
       expect(afterWake.total, 'the attempt executes exactly one effect across the recovery and the wake').toBe(1);
       expect(afterWake.generations).toHaveLength(1);
       expect(await dailyCredits(page, serviceUrl, headers), 'the attempt spends exactly one credit across the wake')
@@ -890,7 +927,7 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     } else {
       const generations = await listGenerations(page, serviceUrl, headers);
       // Capture every observed row before the assertion: the red result must be cleaned up too.
-      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+      recordGenerations(generations.generations);
       expect(generations.total, 'the recovery executes no second effect').toBe(1);
       expect(generations.generations).toHaveLength(1);
       expect(await dailyCredits(page, serviceUrl, headers), 'one credit, debit counted once')
