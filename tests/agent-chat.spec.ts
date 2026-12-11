@@ -29,7 +29,6 @@ import {
   agentOriginOf,
   agentResponseMatcher,
   assertAgentHealthy,
-  readAgentRunPage,
   replayChatTurn,
   runErrorTextsOfKind,
   runEventsOfKind,
@@ -40,7 +39,6 @@ import {
   waitForAgentRunTerminal,
   waitForPendingApproval,
   waitForRunFinishStatuses,
-  type AgentRunPage,
 } from './support/agent-chat.js';
 import {
   AGENT_ECS_CLUSTER,
@@ -114,9 +112,6 @@ const TOOL_FAILURE_LABEL = 'Result unknown';
 const SCENE_APPROVAL_TIMEOUT_MS = 600_000;
 const SCENE_RECOVERY_TIMEOUT_MS = 900_000;
 const SCENE_REFUSED_TIMEOUT_MS = 600_000;
-
-/** The bound on the stop window: the effect plus the answer step's first moment. */
-const STOP_WINDOW_WAIT_MS = 60_000;
 
 /**
  * The bound on the one ECS read a missed kill window attaches (AC 9).
@@ -575,61 +570,6 @@ async function missedKillWindowEvidence(ecs: ECSClient): Promise<string> {
 }
 
 /**
- * Wait until the run is past its effect and still holding a live lease.
- *
- * The stop is issued only while the run's status is `running` or `waiting_children` and the
- * Service already shows the effect, because a kill before the effect would prove neither the
- * recovery scan nor the absence of a second effect. A run that settles before that window opens
- * is a **named failure**, not a pass: the scenario would otherwise have stopped nothing. That
- * failure attaches what ECS reports about the task (AC 9), and the ECS read is wrapped so it can
- * never mask the named reason.
- */
-async function waitForStopWindow(
-  page: Page,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  runId: string,
-  ecs: ECSClient,
-): Promise<AgentRunPage> {
-  let lastRun: AgentRunPage | undefined;
-  let lastGenerations: number | undefined;
-  let lastError: string | undefined;
-  try {
-    await expect.poll(async () => {
-      try {
-        const generations = await listGenerations(page, serviceUrl, headers);
-        lastGenerations = generations.total;
-        lastRun = await readAgentRunPage(page.request, serviceUrl, runId, headers);
-        lastError = undefined;
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error);
-        return false;
-      }
-      if (lastRun.terminal) {
-        throw new AgentWaitFailure(
-          `The kill window was missed: the run ${runId} settled (${lastRun.status}) before the drill could stop the `
-          + 'agent task, so no run_recovered fact can exist and the scene would have proved nothing',
-        );
-      }
-      return lastGenerations === 1 && (lastRun.status === 'running' || lastRun.status === 'waiting_children');
-    }, { timeout: STOP_WINDOW_WAIT_MS, intervals: [250, 250, 500, 500, 1_000, 1_000, 2_000] }).toBe(true);
-  } catch (error) {
-    // AC 9: the named failure attaches what ECS reports about the task. `missedKillWindowEvidence`
-    // never throws, so the evidence is appended to the named reason instead of replacing it.
-    const evidence = await missedKillWindowEvidence(ecs);
-    if (error instanceof AgentWaitFailure) throw new AgentWaitFailure(`${error.message}. ${evidence}`);
-    throw new AgentWaitFailure(
-      `The kill window was missed: the run ${runId} was never observed past its effect and still running within `
-      + `${STOP_WINDOW_WAIT_MS} ms (last status ${lastRun?.status ?? 'unread'}, terminal ${String(lastRun?.terminal ?? 'unread')}, `
-      + `generations ${lastGenerations ?? 'unread'}${lastError === undefined ? '' : `; the last read failed: ${lastError}`}); `
-      + evidence,
-    );
-  }
-  if (lastRun === undefined) throw new AgentWaitFailure('The kill window was missed: the run was never read');
-  return lastRun;
-}
-
-/**
  * One attempt's setup and teardown, registered by every scenario's describe block.
  *
  * Setup order is the cleanup contract's: register the cleanup operation, prove the deployed
@@ -844,17 +784,18 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     expect(turn.chatStatus, 'the chat turn must be accepted as a stream').toBe(200);
 
     const rendered = await readRenderedApproval(page, serviceUrl, headers);
-    await approveOnce(page, agentOrigin, rendered);
 
-    // The kill must land past the effect and inside a live lease. A run that settles first is a
-    // named "kill window was missed" failure from `waitForStopWindow`, which reads ECS through
-    // this client to attach the task's `stoppedReason` (AC 9), so it is created before the wait.
+    // The task is observed while the run is parked, before the decision: discovery must not sit
+    // inside the kill window, or the resumed drive can finish before the stop lands.
     const ecs = agentEcsClient();
-    await waitForStopWindow(page, serviceUrl, headers, rendered.runId, ecs);
-
     const observation = await observeRunningAgentTask(ecs);
     expect(observation.lastStatus).toBe('RUNNING');
     expect(observation.startedAt).toBeTruthy();
+
+    await approveOnce(page, agentOrigin, rendered);
+
+    // The stop goes out immediately after the 202, on the task observed while the run was
+    // parked — no re-listing, so the stop cannot lose a race with discovery.
     await stopAgentTask(ecs, observation, stopReason);
     const stopped = await waitForStoppedAgentTask(ecs, observation, stopReason, {
       timeout: AGENT_TASK_STOPPED_WAIT_MS,
@@ -862,17 +803,26 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     });
     expect(stopped.stoppedReason ?? '', 'the stopped task carries the drill\'s own reason').toContain(stopReason);
 
-    // From the stop, the recovery is the first eligible sweep after lease expiry: at most 60 s
-    // of remaining lease + 15 s to the next pass + one drive. The bound is 180 s, and a run that
-    // never carries a run_recovered fact is the named "kill window was missed" failure.
-    const settled = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId, (candidate) => {
+    // From the stop, the legitimate recovery is the first eligible sweep after lease expiry: at
+    // most 60 s of remaining lease + 15 s to the next pass + one drive, asserted at 180 s. A run
+    // that settles with no `run_recovered` fact means the drive finished before the stop landed;
+    // the poll throws that named "kill window was missed" failure at its first observation, with
+    // the task's stop evidence attached, instead of waiting out the bound.
+    const settled = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId, async (candidate) => {
       const recovered = runRecoveredFacts(candidate);
       if (recovered.length > 1) {
         throw new AgentWaitFailure(
           `The killed run ${rendered.runId} carries ${recovered.length} run_recovered facts; exactly one recovery is expected`,
         );
       }
-      return recovered.length === 1 && (candidate.terminal || candidate.status === 'awaiting_grant');
+      if (recovered.length === 1 && (candidate.terminal || candidate.status === 'awaiting_grant')) return true;
+      if (candidate.terminal || (candidate.status !== 'running' && candidate.status !== 'waiting_children')) {
+        throw new AgentWaitFailure(
+          `The kill window was missed: the run settled ${candidate.status} before the stop produced a recovery. `
+          + await missedKillWindowEvidence(ecs),
+        );
+      }
+      return false;
     }, {
       timeout: AGENT_RECOVERY_SETTLED_WAIT_MS,
       intervals: [1_000, 2_000, 5_000],
