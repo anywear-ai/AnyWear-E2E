@@ -840,22 +840,9 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     expect(settled.status === 'awaiting_grant' || settled.terminal, 'the settled run holds no lease')
       .toBe(true);
 
-    // One effect, unchanged across the recovery: the Service's own reads are the system of
-    // record, not the agent's receipts or a frame count.
-    const generations = await listGenerations(page, serviceUrl, headers);
-    // Capture every observed row before the assertion: the red result must be cleaned up too.
-    // If the one-row assertion threw first, the teardown would report `passed` and leave the
-    // generation rows — and their S3 objects — behind.
-    for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
-    expect(generations.total, 'the recovery executes no second effect').toBe(1);
-    expect(generations.generations).toHaveLength(1);
-    expect(await dailyCredits(page, serviceUrl, headers), 'one credit, debit counted once')
-      .toBe(baselineCredits - 1);
-    const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
-    expect(outfitAfter.generationCount, 'the outfit\'s generation count is unchanged by the recovery').toBe(1);
-
     // The fault was a task death the service healed from, not the agent being taken out of
-    // service: ECS must run a replacement task.
+    // service: ECS must run a replacement task. This is checked before any wake, because the
+    // wake's re-post needs the replacement task serving the service.
     const replacement = await waitForReplacementAgentTask(ecs, observation.taskArn, {
       timeout: AGENT_TASK_REPLACEMENT_WAIT_MS,
       description: 'The agent service must show a replacement RUNNING task',
@@ -863,9 +850,16 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
     expect(replacement.taskArn, 'the replacement is a different task').not.toBe(observation.taskArn);
     expect(replacement.lastStatus).toBe('RUNNING');
 
-    // A run that parks for a fresh user token is woken by re-posting the same client request id,
-    // and the wake executes no second effect: the receipt keeps the effect exactly once.
+    // One effect, unchanged across the recovery: the Service's own reads are the system of
+    // record, not the agent's receipts or a frame count. The effect may not exist yet: the
+    // corrected window allows the kill to land before the tool call, and a no-token recovered
+    // drive parks `awaiting_grant` before dispatch, so the wake below executes the first effect.
+    // Either outcome reads and captures every observed row before asserting, so a red result is
+    // still disposable.
     if (settled.status === 'awaiting_grant') {
+      // A run that parks for a fresh user token is woken by re-posting the same client request
+      // id, and the wake re-targets the non-committed receipt under the new run token, so the
+      // attempt still executes exactly one effect.
       if (!turn.clientRequestId) {
         throw new AgentTaskRefusal(
           'The recovered run parked awaiting_grant but the attempt did not capture the client request id the Client '
@@ -886,9 +880,23 @@ test.describe('Agent task killed mid-run recovers with no second effect @regress
       expect(['succeeded', 'succeeded_with_tool_errors'], 'the woken run ends as a recorded success')
         .toContain(advanced.status);
       const afterWake = await listGenerations(page, serviceUrl, headers);
-      expect(afterWake.total, 'the wake executes no second effect').toBe(1);
-      expect(await dailyCredits(page, serviceUrl, headers), 'the wake spends no second credit')
+      for (const generation of afterWake.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+      expect(afterWake.total, 'the attempt executes exactly one effect across the recovery and the wake').toBe(1);
+      expect(afterWake.generations).toHaveLength(1);
+      expect(await dailyCredits(page, serviceUrl, headers), 'the attempt spends exactly one credit across the wake')
         .toBe(baselineCredits - 1);
+      const outfitAfterWake = await readOutfit(page, serviceUrl, headers, outfit.id);
+      expect(outfitAfterWake.generationCount, 'the outfit carries exactly one generation row across the wake').toBe(1);
+    } else {
+      const generations = await listGenerations(page, serviceUrl, headers);
+      // Capture every observed row before the assertion: the red result must be cleaned up too.
+      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+      expect(generations.total, 'the recovery executes no second effect').toBe(1);
+      expect(generations.generations).toHaveLength(1);
+      expect(await dailyCredits(page, serviceUrl, headers), 'one credit, debit counted once')
+        .toBe(baselineCredits - 1);
+      const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
+      expect(outfitAfter.generationCount, 'the outfit\'s generation count is unchanged by the recovery').toBe(1);
     }
 
     // The product assertion stands on its own; teardown runs separately in afterEach.
