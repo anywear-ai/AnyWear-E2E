@@ -3,7 +3,7 @@ import type { APIRequestContext, APIResponse, Response } from '@playwright/test'
 import { isJsonContentType } from './service-json-response.mjs';
 
 /**
- * The deployed chat agent's own public read and decision surface (#418).
+ * The deployed chat agent's own AG-UI surface (#460).
  *
  * The agent is a separate deployable (`AnyWear-Agent`) with its own ECS service and its own
  * database, but it is served by the **same** CloudFront origin as the Service: `/chat` and
@@ -11,29 +11,47 @@ import { isJsonContentType } from './service-json-response.mjs';
  * origin as `AGENT_URL`, so the suite needs no new environment variable — the agent origin is
  * the `E2E_SERVICE_URL` origin, and no workflow surface changes.
  *
- * This module owns only what the gate reads from the agent itself:
+ * What the wire is, and therefore what this module can read:
  *
- *  - `GET /chat/health`, the public identity read, as the scenarios' precondition;
- *  - `GET /chat/runs/{id}/events`, the run's own event page (`{run_id, status, terminal,
- *    last_seq, events}` over **wire and audit** kinds), which is how `run_recovered`,
- *    `tool-output-error` and `finish`/`error` are observed without a CloudWatch grant;
- *  - the approvals pair, `GET /chat/approvals` and `POST /chat/approvals/{id}` (202), as the
- *    typed read and decision of one route contract. The three scenes press the Client's own
- *    `Approve`, so the `202` they record is the Client's, and no scene sends a second decision;
- *    the decision caller exists so a decision is expressed once, against one typed pair;
- *  - `POST /chat` as the wake a run parked `awaiting_grant` needs, replaying the same client
- *    request id the Client already sent.
+ *  - `POST /chat` takes an AG-UI `RunAgentInput` (`threadId`, `runId`, `messages`, `resume[]`,
+ *    `state`, `forwardedProps.turnId`) and answers `text/event-stream` of **AG-UI 1.0 events**
+ *    (`AnyWear-Meta` ADR-0045 §1). There is no `id: <seq>` frame field and no `data: [DONE]`:
+ *    a stream ends with `RUN_FINISHED` or `RUN_ERROR`, and every persisted event carries its
+ *    journal position in `metadata.anywear.seq` (ADR-0045 §6). The transport keepalive is an
+ *    SSE **comment**, `: anywear-keepalive`, written at least once every 15 s and never more
+ *    than 60 s apart while a stream is open, because CloudFront's origin read timeout and the
+ *    ALB's idle timeout are both 60 s.
+ *  - `GET /chat/runs/{id}/events?after_seq=<seq>` is the journal read that a reattach names.
+ *    Its JSON page carries the *wire* events only — no audit kind appears in either form — so
+ *    the recovery drill reads the protocol run identity (`runId` is `${durableRunId}#${attempt}`)
+ *    rather than the retired `run_recovered` audit fact.
+ *  - `GET /chat/approvals` remains the read-only reconciliation read a freshly mounted client
+ *    uses to build a covered `resume[]`. `POST /chat/approvals/{id}` **does not exist**:
+ *    `RunAgentInput.resume[]` is the only public decision ingress (ADR-0045 §5).
+ *
+ * The vocabulary is not redeclared here. Nothing in this repository imports `@ag-ui/core`; the
+ * events are read structurally by their `type`, exactly as the deployed Client and Agent read
+ * them, and a shape this module does not recognise is a named failure rather than a silent
+ * empty observation.
  *
  * Every wait is a bounded `expect.poll` and never a latency assertion: each bound states the
- * platform behaviour it outlasts (a recovery scan, an approval card, an ECS replacement), and a
- * wait that expires fails by name with what it last observed, because the repository requires a
- * required CI gate to fail clearly instead of skipping. The Service's own user data
- * (`GET /vto/generations`, `GET /outfits`, `GET /users/me`, `POST /wardrobe/items/{id}/archive`)
- * stays in the scenarios that own it.
+ * platform behaviour it outlasts, and a wait that expires fails by name with what it last
+ * observed, because the repository requires a required CI gate to fail clearly instead of
+ * skipping. The Service's own user data (`GET /vto/generations`, `GET /outfits`,
+ * `GET /users/me`, `POST /wardrobe/items/{id}/archive`) stays in the scenarios that own it.
  */
 
 /** The agent's route prefix on the shared origin; the whole surface is under it. */
 export const AGENT_CHAT_PREFIX = '/chat';
+
+/** The one interrupt reason an approval park carries on the wire (`AnyWear-Agent` `src/agui/events.ts`). */
+export const APPROVAL_INTERRUPT_REASON = 'anywear:approval_required';
+
+/** The one interrupt reason a credential park carries on the wire. */
+export const AUTHORIZATION_INTERRUPT_REASON = 'anywear:authorization_required';
+
+/** The transport keepalive comment's payload, without the leading `: `. */
+export const KEEPALIVE_COMMENT = 'anywear-keepalive';
 
 /**
  * The agent origin: the Service origin, because the edge routes `/chat` and `/chat/*` to the
@@ -53,9 +71,9 @@ export function agentURLOf(serviceUrl: string, path: string): string {
  *
  * It deliberately differs from `serviceResponseMatcher`: the chat stream answers
  * `text/event-stream`, so requiring a JSON content type (which the Service's own predicate
- * does) would never match the `POST /chat` stream or the `POST /chat/approvals/{id}` answer.
- * The origin scope and the document-navigation exclusion are the two properties that keep the
- * Client SPA's own fallback document from satisfying a race.
+ * does) would never match the `POST /chat` stream. The origin scope and the
+ * document-navigation exclusion are the two properties that keep the Client SPA's own
+ * fallback document from satisfying a race.
  */
 export function agentResponseMatcher(
   agentOrigin: string,
@@ -89,6 +107,10 @@ function textOf(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+function numberOf(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
+}
+
 /** A Service-shaped agent error code from a JSON body, or `undefined` when the body is not that shape. */
 function errorCodeOf(body: unknown): string | undefined {
   if (!isRecord(body)) return undefined;
@@ -106,12 +128,12 @@ export const AGENT_HEALTH_TIMEOUT_MS = 15_000;
 export const AGENT_READ_TIMEOUT_MS = 30_000;
 
 /**
- * The per-scenario bounds from #418's `### Bounds`, as the waits that enforce them.
+ * The per-scenario bounds, as the waits that enforce them.
  *
  * Each is a ceiling on the platform behaviour it outlasts, never a measurement of observed
- * latency: the approval card, the decision, the run's terminal status, the observation of a
- * refused tool call, and the first eligible sweep after a killed lease expires. A wait that
- * reaches its ceiling fails by name with what it last observed.
+ * latency: the approval card, the decision's dispatch, the run's terminal status, the
+ * observation of a refused tool call, and the first eligible sweep after a killed lease
+ * expires. A wait that reaches its ceiling fails by name with what it last observed.
  */
 export const AGENT_CARD_WAIT_MS = 120_000;
 export const AGENT_APPROVAL_ROW_WAIT_MS = 15_000;
@@ -121,25 +143,42 @@ export const AGENT_TOOL_FAILURE_WAIT_MS = 15_000;
 export const AGENT_RECOVERY_SETTLED_WAIT_MS = 180_000;
 
 /**
- * The bound on the terminal `finish` chunk appearing after the terminal run row.
+ * The 60 s idle window the keepalive exists to stay inside.
  *
- * The resumed drive commits the terminal status (`finishRun`) before it appends the bridge's
- * terminal `finish` chunk (`await bridge.finish(status)`), so a page read the instant the run
- * turns terminal can observe the row without that last event. The poll outlasts the append; it
- * is a convergence ceiling on that write order, not a latency measurement, and it stays well
- * inside the 300 s terminal bound.
+ * CloudFront's origin read timeout and the ALB's idle timeout are both 60 s, so a stream that
+ * goes this long without a byte is closed by the edge. The bridge writes `: anywear-keepalive`
+ * at a 15 s cadence, which is what makes the assertion below a statement about the platform
+ * bound rather than a measurement of the observed cadence.
  */
-export const AGENT_FINISH_WAIT_MS = 60_000;
+export const AGENT_IDLE_WINDOW_MS = 60_000;
+
+/**
+ * How long one journal tail is read while the keepalive is observed.
+ *
+ * Two full 60 s windows would be 120 s; 90 s is enough to observe a keepalive that respects the
+ * bound (the cadence is 15 s) and still lets a stream that never writes one be reported as the
+ * violation it is, rather than as a read that timed out.
+ */
+export const AGENT_KEEPALIVE_OBSERVE_MS = 90_000;
+
+/**
+ * The bound on the body of one `POST /chat` stream.
+ *
+ * A chat stream is not idle: it carries the model's events and ends with its terminator, so
+ * this is a ceiling on the deployment answering at all. A stream that never terminates is a
+ * named failure.
+ */
+export const AGENT_STREAM_BODY_TIMEOUT_MS = 180_000;
 
 /**
  * The bound on a created generation becoming deletable.
  *
  * `DELETE /vto/generations/{id}` refuses a generation that is still `Pending` or `Processing`,
  * so the attempt's teardown waits inside the scenario's own budget. It is deliberately shorter
- * than the VTO platform's 900 s worker-recovery floor: the scene budgets (600 s and 900 s) are
- * the binding bounds, and a generation a worker replacement interrupts past this wait is
- * reported as the separate teardown-gate failure the repository already owns rather than
- * extending the scenario by a recovery floor.
+ * than the VTO platform's 900 s worker-recovery floor: the scene budgets are the binding bounds,
+ * and a generation a worker replacement interrupts past this wait is reported as the separate
+ * teardown-gate failure the repository already owns rather than extending the scenario by a
+ * recovery floor.
  */
 export const AGENT_GENERATION_DELETABLE_WAIT_MS = 120_000;
 
@@ -160,8 +199,8 @@ export interface AgentHealth {
 /**
  * The scenarios' precondition: the deployed agent answered `GET /chat/health` with its identity.
  *
- * A refusal here is a **named failure**, never a skip: a gate whose agent is unreachable must be
- * red for that reason, and the message names the URL, the status and the typed body code the
+ * A refusal here is a **named failure**, never a skip: a gate whose agent is unreachable must
+ * be red for that reason, and the message names the URL, the status and the typed body code the
  * agent answered with. It reads no environment itself, so `playwright test --list` can load a
  * spec that imports this module with no E2E environment.
  */
@@ -214,7 +253,25 @@ export async function assertAgentHealthy(
   };
 }
 
-/** One committed event on the run's page: a wire chunk or an audit fact. */
+// ---------------------------------------------------------------------------------------------
+// The AG-UI wire model.
+//
+// An event is read by its published `type`, as the deployed ends read it: nothing below lists
+// the vocabulary, and a shape this module cannot place is reported by name instead of being
+// dropped, so a page whose shape moved can never read as "zero events".
+// ---------------------------------------------------------------------------------------------
+
+/** One committed wire event, as the run page reports it and as its own payload restates it. */
+export interface AguiEvent {
+  /** The journal position: `chat.events.seq`, also carried as `metadata.anywear.seq`. */
+  readonly seq: number;
+  /** The event's published `type` (`RUN_STARTED`, `TOOL_CALL_RESULT`, …). */
+  readonly type: string;
+  /** The complete AG-UI event this row stored. */
+  readonly payload: Record<string, unknown>;
+}
+
+/** One committed event on the run's page, before its payload is placed on the wire. */
 export interface AgentRunEvent {
   readonly seq: number;
   readonly kind: string;
@@ -223,26 +280,21 @@ export interface AgentRunEvent {
   readonly createdAt: string;
 }
 
-/**
- * The run's own event page (`GET /chat/runs/{id}/events`, `Accept: application/json`).
- *
- * `events` carries **wire and audit** kinds, so the same read that proves the stream's
- * `finish`/`tool-output-error` frames also carries `run_recovered` and `run_status`. That is why
- * the drill needs no CloudWatch grant.
- */
+/** The run's own event page (`GET /chat/runs/{id}/events`, `Accept: application/json`). */
 export interface AgentRunPage {
   readonly runId: string;
   readonly status: string;
   readonly terminal: boolean;
+  /** The page's own `last_seq`; a reattach names it and a positioned read is checked against it. */
   readonly lastSeq: number;
   readonly events: readonly AgentRunEvent[];
 }
 
 function parseRunEvent(value: unknown): AgentRunEvent | undefined {
   if (!isRecord(value)) return undefined;
-  const seq = value.seq;
+  const seq = numberOf(value.seq);
   const kind = textOf(value.kind);
-  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || kind === undefined) return undefined;
+  if (seq === undefined || kind === undefined) return undefined;
   const childRunId = value.child_run_id;
   return {
     seq,
@@ -254,19 +306,20 @@ function parseRunEvent(value: unknown): AgentRunEvent | undefined {
 }
 
 /**
- * One run page read, validated before it is used.
+ * One run page read, from `afterSeq` onwards, validated before it is used.
  *
- * A malformed page is a named failure rather than a silently empty observation: the scenarios
- * count frames and audit facts on this page, so a page whose shape moved would otherwise read
- * as "zero events".
+ * `afterSeq` is the warm reattach's own parameter: a client that lost a stream reconnects with
+ * the position it last applied, and the page answers only what is committed after it. A
+ * malformed page is a named failure rather than a silently empty observation.
  */
 export async function readAgentRunPage(
   request: APIRequestContext,
   serviceUrl: string,
   runId: string,
   headers: Record<string, string>,
+  afterSeq = 0,
 ): Promise<AgentRunPage> {
-  const url = agentURLOf(serviceUrl, `/runs/${encodeURIComponent(runId)}/events`);
+  const url = agentURLOf(serviceUrl, `/runs/${encodeURIComponent(runId)}/events?after_seq=${afterSeq}`);
   const response = await request.get(url, {
     headers: { ...headers, Accept: 'application/json' },
     timeout: AGENT_READ_TIMEOUT_MS,
@@ -291,10 +344,10 @@ export async function readAgentRunPage(
   const observedRunId = textOf(body.run_id);
   const runStatus = textOf(body.status);
   const terminal = body.terminal;
-  const lastSeq = body.last_seq;
+  const lastSeq = numberOf(body.last_seq);
   const rawEvents = body.events;
   if (observedRunId !== runId || runStatus === undefined || typeof terminal !== 'boolean'
-    || typeof lastSeq !== 'number' || !Number.isSafeInteger(lastSeq) || !Array.isArray(rawEvents)) {
+    || lastSeq === undefined || !Array.isArray(rawEvents)) {
     throw new Error(
       `The deployed agent's run page read failed: GET ${url} answered a malformed page `
       + `(run_id ${JSON.stringify(body.run_id)}, status ${JSON.stringify(body.status)}, `
@@ -313,115 +366,626 @@ export async function readAgentRunPage(
   return { runId: observedRunId, status: runStatus, terminal, lastSeq, events };
 }
 
-/** The page's events of one kind, in sequence order. */
-export function runEventsOfKind(page: AgentRunPage, kind: string): AgentRunEvent[] {
-  return page.events.filter((event) => event.kind === kind);
-}
-
-/** One `run_recovered` audit fact, as the sweeper writes it. */
-export interface RunRecoveredFact {
-  readonly previousAttempt: number | null;
-  readonly newAttempt: number | null;
-  readonly previousStatus: string | null;
-}
-
-/**
- * The page's `run_recovered` facts, read from their own payload.
- *
- * The sweeper appends `{previous_attempt, new_attempt, previous_status}` when it claims an
- * expired lease, and `previous_status` is the status the claim predicate selected
- * (`running`/`waiting_children`) — which is also the proof that the stop landed inside a live
- * run rather than after it settled.
- */
-export function runRecoveredFacts(page: AgentRunPage): RunRecoveredFact[] {
-  return runEventsOfKind(page, 'run_recovered').map((event) => {
-    const payload = isRecord(event.payload) ? event.payload : {};
-    return {
-      previousAttempt: typeof payload.previous_attempt === 'number' ? payload.previous_attempt : null,
-      newAttempt: typeof payload.new_attempt === 'number' ? payload.new_attempt : null,
-      previousStatus: textOf(payload.previous_status) ?? null,
-    };
+/** The run page's events placed on the wire: `kind` is the payload's own `type`, `seq` is `metadata.anywear.seq`. */
+export function wireEventsOf(page: AgentRunPage): AguiEvent[] {
+  return page.events.map((event) => {
+    if (!isRecord(event.payload)) {
+      throw new AgentWireFailure(
+        `The run page for ${page.runId} carries a ${event.kind} row (seq ${event.seq}) whose payload is not a JSON object`,
+      );
+    }
+    const type = textOf(event.payload.type);
+    if (type === undefined) {
+      throw new AgentWireFailure(
+        `The run page for ${page.runId} carries a seq ${event.seq} row whose payload names no event type`,
+      );
+    }
+    if (type !== event.kind) {
+      throw new AgentWireFailure(
+        `The run page for ${page.runId} carries a seq ${event.seq} row whose column kind ${event.kind} `
+        + `disagrees with its payload type ${type}`,
+      );
+    }
+    const position = seqOfEvent(event.payload);
+    if (position === undefined) {
+      throw new AgentWireFailure(
+        `The run page for ${page.runId} carries a ${type} row (seq ${event.seq}) without metadata.anywear.seq, `
+        + 'so a reattach cannot name the position it applied',
+      );
+    }
+    if (position !== event.seq) {
+      throw new AgentWireFailure(
+        `The run page for ${page.runId} carries a ${type} row at seq ${event.seq} whose metadata.anywear.seq is ${position}`,
+      );
+    }
+    return { seq: event.seq, type, payload: event.payload };
   });
 }
 
-/** The tool call ids one wire kind names, from its own payload. */
-export function runToolCallIdsOfKind(page: AgentRunPage, kind: string): string[] {
-  return runEventsOfKind(page, kind)
-    .map((event) => (isRecord(event.payload) ? textOf(event.payload.toolCallId) : undefined))
-    .filter((id): id is string => id !== undefined);
+/** The journal position one event carries in `metadata.anywear.seq`. */
+export function seqOfEvent(event: unknown): number | undefined {
+  if (!isRecord(event) || !isRecord(event.metadata)) return undefined;
+  const anywear = event.metadata.anywear;
+  if (!isRecord(anywear)) return undefined;
+  return numberOf(anywear.seq);
 }
 
 /**
- * The `errorText` one wire kind carries, from its own payload.
+ * One protocol run: a `RUN_STARTED` and the events up to and including its terminator.
  *
- * The event page stores the `UIMessageChunk` itself as the payload
- * (`AnyWear-Agent/src/ledger/events.ts`), so a `tool-output-error` frame's `errorText` is the
- * text the agent wrote for that tool failure — which is how the refused-tool-call scene tells
- * the Service's own answer from the agent's `no_saved_outfit` path without any other read.
+ * The protocol run is one *invocation*, not one conversation turn: a parked run closes its run
+ * with an interrupting `RUN_FINISHED`, and the continuation is a **new** protocol run on the
+ * same `threadId` whose `runId` is `${durableRunId}#${attempt}` (ADR-0045 §4). Its identity is
+ * therefore how many invocations the run took and what each one did.
  */
-export function runErrorTextsOfKind(page: AgentRunPage, kind: string): string[] {
-  return runEventsOfKind(page, kind)
-    .map((event) => (isRecord(event.payload) ? textOf(event.payload.errorText) : undefined))
-    .filter((text): text is string => text !== undefined);
+export interface ProtocolRun {
+  /** The wire `runId`, `${durableRunId}#${attempt}`. */
+  readonly runId: string;
+  /** `chat.runs.conversation_id`: the same value on every invocation of one conversation. */
+  readonly threadId: string;
+  /** The attempt suffix `chat.runs.attempt` states for this invocation. */
+  readonly attempt: number;
+  /** The events from `RUN_STARTED` through the terminator, in journal order. */
+  readonly events: readonly AguiEvent[];
+  /** The terminator: `RUN_FINISHED` or `RUN_ERROR`. */
+  readonly terminator: AguiEvent;
+}
+
+/** The protocol run's attempt suffix, from its `${durableRunId}#${attempt}` identity. */
+export function attemptOfRunId(runId: string): number | undefined {
+  const hash = runId.lastIndexOf('#');
+  if (hash < 0) return undefined;
+  const suffix = runId.slice(hash + 1);
+  return /^(0|[1-9][0-9]*)$/.test(suffix) ? Number(suffix) : undefined;
+}
+
+/** The durable run one wire `runId` names: `${durableRunId}#${attempt}` -> `${durableRunId}`. */
+export function durableRunIdOfRunId(runId: string): string | undefined {
+  const hash = runId.lastIndexOf('#');
+  return hash <= 0 ? undefined : runId.slice(0, hash);
 }
 
 /**
- * The `messageMetadata.status` each `finish` frame carries, in event order.
+ * The assistant messages the run's last `MESSAGES_SNAPSHOT` carried.
  *
- * An interrupted run's stream finishes twice: the park writes a `finish` whose status is
- * `waiting_approval`, and the resumed tail writes the terminal `finish` (`succeeded`, or
- * `succeeded_with_tool_errors` when the tool result recorded an error). Neither is an `error`
- * frame. The event page stores the `UIMessageChunk` itself as the payload
- * (`AnyWear-Agent/src/ledger/events.ts`), and `finishChunk` puts the status at
- * `messageMetadata.status` (`AnyWear-Agent/src/http/sse.ts`), so that is where this reads it.
+ * A parked run publishes one before its interrupting `RUN_FINISHED`, and that snapshot is the
+ * only copy of the transcript a rebuilt client can repaint from — no transcript is persisted
+ * locally (`stylist_chat_frontend.md` §5.1). Its size is therefore the number of parts a
+ * correct repaint may render, and more is a duplicated part.
  */
-export function runFinishStatuses(page: AgentRunPage): string[] {
-  return runEventsOfKind(page, 'finish')
-    .map((event) => (isRecord(event.payload) && isRecord(event.payload.messageMetadata)
-      ? textOf(event.payload.messageMetadata.status)
-      : undefined))
-    .filter((status): status is string => status !== undefined);
+export function snapshotMessagesOf(events: readonly AguiEvent[]): readonly unknown[] {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.type !== 'MESSAGES_SNAPSHOT') continue;
+    const messages = event.payload.messages;
+    return Array.isArray(messages) ? messages : [];
+  }
+  return [];
+}
+
+/** The tool call ids the events of one type name, in journal order. */
+export function toolCallIdsOf(events: readonly AguiEvent[], type: string): string[] {
+  const ids: string[] = [];
+  for (const event of events) {
+    if (event.type !== type) continue;
+    const id = textOf(event.payload.toolCallId);
+    if (id !== undefined) ids.push(id);
+  }
+  return ids;
 }
 
 /**
- * Wait until the run page reports exactly the expected `finish` statuses, in order.
+ * The error text one `TOOL_CALL_RESULT` carries.
  *
- * This is a bounded poll rather than a one-shot read because the terminal run row and the
- * bridge's terminal `finish` chunk are two writes: the row is committed first, so a page read
- * at that instant can carry only the park's `finish`. The returned page is the snapshot that
- * matched, so its `error` frames are the ones to assert on. On expiry the failure names the
- * observed finish statuses, the run status and the snapshot's last sequence.
+ * The bridge writes a tool result as one bounded JSON string, so a failed call's own words
+ * arrive as `{"error":"…"}` inside `content`. A result that is not that shape has no error
+ * text, which is how a *successful* tool result is told from a refused one.
  */
-export async function waitForRunFinishStatuses(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  runId: string,
-  expected: readonly string[],
-  wait: { timeout?: number; description?: string } = {},
-): Promise<AgentRunPage> {
-  const description = wait.description ?? 'The run must publish its finish frames';
-  const timeout = wait.timeout ?? AGENT_FINISH_WAIT_MS;
-  let lastPage: AgentRunPage | undefined;
-  let lastStatuses: string[] = [];
+export function toolResultErrorOf(event: AguiEvent): string | undefined {
+  if (event.type !== 'TOOL_CALL_RESULT') return undefined;
+  const content = event.payload.content;
+  if (typeof content !== 'string') return undefined;
+  let parsed: unknown;
   try {
-    return await waitForAgentRunPage(request, serviceUrl, headers, runId, (page) => {
-      lastPage = page;
-      lastStatuses = runFinishStatuses(page);
-      return lastStatuses.length === expected.length
-        && lastStatuses.every((status, index) => status === expected[index]);
-    }, { timeout, description });
-  } catch (error) {
-    if (!(error instanceof AgentWaitFailure)) throw error;
-    throw new AgentWaitFailure(
-      `${description}: the run ${runId} did not publish the expected finish statuses within ${timeout} ms `
-      + `(observed ${JSON.stringify(lastStatuses)}, expected ${JSON.stringify(expected)}; `
-      + `run status ${lastPage?.status ?? 'unread'}, terminal ${String(lastPage?.terminal ?? 'unread')}, `
-      + `last_seq ${lastPage?.lastSeq ?? 'unread'}). The bound is a ceiling on the platform's own `
-      + 'convergence, not a latency measurement',
+    parsed = JSON.parse(content);
+  } catch {
+    return undefined;
+  }
+  return isRecord(parsed) ? textOf(parsed.error) : undefined;
+}
+
+/** One invocation a killed driver left with no terminator: the fault the recovery drill injects. */
+export interface OpenInvocation {
+  readonly runId: string;
+  readonly threadId: string;
+  readonly attempt: number;
+  readonly events: readonly AguiEvent[];
+}
+
+/** One run page split into the invocations that closed and the ones still open at the page's end. */
+export interface InvocationScan {
+  readonly closed: readonly ProtocolRun[];
+  readonly open: readonly OpenInvocation[];
+}
+
+/**
+ * Scan one run's wire events into its invocations, tolerating an invocation that never closed.
+ *
+ * A `RUN_STARTED` opens an invocation and its terminator closes it. A terminator before any
+ * opener, or an opener followed by another opener, is a named failure: every one of them breaks
+ * the claim that one invocation is one AG-UI run. An invocation still open at the end of the page
+ * is a different fact — it is what a killed driver leaves in the journal — so it is reported
+ * separately and `protocolRunsOf` is the strict form that refuses it.
+ */
+export function scanInvocations(runId: string, events: readonly AguiEvent[]): InvocationScan {
+  const closed: ProtocolRun[] = [];
+  const open: OpenInvocation[] = [];
+  let current: { runId: string; threadId: string; attempt: number; events: AguiEvent[] } | undefined;
+  for (const event of events) {
+    if (event.type === 'RUN_STARTED') {
+      if (current !== undefined) {
+        throw new AgentWireFailure(
+          `The run ${runId} opens protocol run ${current.runId} at seq ${current.events[0].seq} and then opens `
+          + `${String(event.payload.runId)} at seq ${event.seq} without a terminator between them`,
+        );
+      }
+      const wireRunId = textOf(event.payload.runId);
+      const threadId = textOf(event.payload.threadId);
+      if (wireRunId === undefined || threadId === undefined) {
+        throw new AgentWireFailure(`The run ${runId} carries a RUN_STARTED at seq ${event.seq} without a runId and threadId`);
+      }
+      const attempt = attemptOfRunId(wireRunId);
+      if (attempt === undefined) {
+        throw new AgentWireFailure(
+          `The run ${runId} carries a RUN_STARTED whose runId ${wireRunId} is not ${runId}#<attempt>`,
+        );
+      }
+      current = { runId: wireRunId, threadId, attempt, events: [event] };
+      continue;
+    }
+    if (event.type === 'RUN_FINISHED' || event.type === 'RUN_ERROR') {
+      if (current === undefined) {
+        throw new AgentWireFailure(`The run ${runId} carries a ${event.type} at seq ${event.seq} with no open protocol run`);
+      }
+      current.events.push(event);
+      closed.push({
+        runId: current.runId,
+        threadId: current.threadId,
+        attempt: current.attempt,
+        events: current.events,
+        terminator: event,
+      });
+      current = undefined;
+      continue;
+    }
+    if (current === undefined) {
+      throw new AgentWireFailure(
+        `The run ${runId} carries a ${event.type} at seq ${event.seq} outside any protocol run`,
+      );
+    }
+    current.events.push(event);
+  }
+  if (current !== undefined) {
+    open.push({
+      runId: current.runId,
+      threadId: current.threadId,
+      attempt: current.attempt,
+      events: current.events,
+    });
+  }
+  return { closed, open };
+}
+
+/**
+ * Split one run's wire events into its protocol runs, requiring every invocation to have closed.
+ *
+ * It is the strict form of `scanInvocations`: a page with an invocation still open is a named
+ * failure here, because the scenes that use it assert that every invocation answered its caller.
+ */
+export function protocolRunsOf(runId: string, events: readonly AguiEvent[]): ProtocolRun[] {
+  const scan = scanInvocations(runId, events);
+  if (scan.open.length > 0) {
+    const [unterminated] = scan.open;
+    throw new AgentWireFailure(
+      `The run ${runId} opens protocol run ${unterminated.runId} at seq ${unterminated.events[0].seq} and never terminates it`,
     );
   }
+  return [...scan.closed];
 }
+
+/** The `metadata.anywear.status` a terminator states, when it states one. */
+export function statusOfTerminator(event: AguiEvent): string | undefined {
+  if (!isRecord(event.payload.metadata) || !isRecord(event.payload.metadata.anywear)) return undefined;
+  return textOf(event.payload.metadata.anywear.status);
+}
+
+/** One interrupt the interrupting `RUN_FINISHED` named, as the protocol publishes it. */
+export interface WireInterrupt {
+  /** The public interrupt id: the durable `chat.approvals.id` ADR-0045 §4 names. */
+  readonly id: string;
+  readonly reason: string;
+  readonly toolCallId: string | null;
+  readonly expiresAt: string | null;
+  readonly message: string | null;
+}
+
+/** The `outcome.type` a `RUN_FINISHED` states: `success` or `interrupt`. */
+export function outcomeTypeOf(event: AguiEvent): string | undefined {
+  if (event.type !== 'RUN_FINISHED' || !isRecord(event.payload.outcome)) return undefined;
+  return textOf(event.payload.outcome.type);
+}
+
+/**
+ * The interrupts one interrupting `RUN_FINISHED` names, or `[]` for a success terminator.
+ *
+ * The continuation must answer **every** one of them (ADR-0045 §5), so this list is the
+ * coverage set a `resume[]` is checked against.
+ */
+export function interruptsOf(event: AguiEvent): WireInterrupt[] {
+  if (outcomeTypeOf(event) !== 'interrupt' || !isRecord(event.payload.outcome)) return [];
+  const raw = event.payload.outcome.interrupts;
+  if (!Array.isArray(raw)) {
+    throw new AgentWireFailure(
+      `The run's interrupting RUN_FINISHED at seq ${event.seq} names an interrupt outcome with no interrupts array`,
+    );
+  }
+  const interrupts: WireInterrupt[] = [];
+  for (const value of raw) {
+    if (!isRecord(value)) continue;
+    const id = textOf(value.id);
+    const reason = textOf(value.reason);
+    if (id === undefined || reason === undefined) {
+      throw new AgentWireFailure(
+        `The run's interrupting RUN_FINISHED at seq ${event.seq} carries an interrupt without an id and reason`,
+      );
+    }
+    interrupts.push({
+      id,
+      reason,
+      toolCallId: textOf(value.toolCallId) ?? null,
+      expiresAt: textOf(value.expiresAt) ?? null,
+      message: textOf(value.message) ?? null,
+    });
+  }
+  return interrupts;
+}
+
+/** One `SUBAGENT_STARTED`/`SUBAGENT_FINISHED`/`SUBAGENT_ERROR` fact, as the wire carries it. */
+export interface SubagentFact {
+  readonly type: string;
+  /** The durable `chat.child_runs.id`, which the projection carries as `subagentRunId`. */
+  readonly subagentRunId: string;
+  readonly name: string | null;
+  readonly seq: number;
+}
+
+/** The subagent triple's facts, in journal order. */
+export function subagentFactsOf(events: readonly AguiEvent[]): SubagentFact[] {
+  const facts: SubagentFact[] = [];
+  for (const event of events) {
+    if (event.type !== 'SUBAGENT_STARTED' && event.type !== 'SUBAGENT_FINISHED' && event.type !== 'SUBAGENT_ERROR') continue;
+    const subagentRunId = textOf(event.payload.subagentRunId);
+    if (subagentRunId === undefined) {
+      throw new AgentWireFailure(`The run carries a ${event.type} at seq ${event.seq} without a subagentRunId`);
+    }
+    facts.push({ type: event.type, subagentRunId, name: textOf(event.payload.name) ?? null, seq: event.seq });
+  }
+  return facts;
+}
+
+/** The subagent ids one protocol run leaves open at its terminator. */
+export function subagentsOpenAtTerminator(run: ProtocolRun): string[] {
+  const open = new Set<string>();
+  for (const fact of subagentFactsOf(run.events)) {
+    if (fact.type === 'SUBAGENT_STARTED') {
+      open.add(fact.subagentRunId);
+      continue;
+    }
+    open.delete(fact.subagentRunId);
+  }
+  return [...open];
+}
+
+/** One `resume[]` entry, as `RunAgentInput` carries it. */
+export interface ResumeEntry {
+  readonly interruptId: string;
+  readonly status: 'resolved' | 'cancelled';
+  readonly payload?: unknown;
+}
+
+/** The `resume[]` a body carries, or `undefined` when the body is not a run input. */
+export function resumeOfRunInput(body: unknown): ResumeEntry[] | undefined {
+  if (!isRecord(body) || !Array.isArray(body.resume)) return undefined;
+  const entries: ResumeEntry[] = [];
+  for (const value of body.resume) {
+    if (!isRecord(value)) return undefined;
+    const interruptId = textOf(value.interruptId);
+    const status = value.status;
+    if (interruptId === undefined || (status !== 'resolved' && status !== 'cancelled')) return undefined;
+    entries.push({
+      interruptId,
+      status,
+      ...(value.payload === undefined ? {} : { payload: value.payload }),
+    });
+  }
+  return entries;
+}
+
+/** The `threadId` a `RunAgentInput` names, or `undefined` when the body is not a run input. */
+export function threadIdOfRunInput(body: unknown): string | undefined {
+  if (!isRecord(body)) return undefined;
+  return textOf(body.threadId);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SSE framing, as the bridge writes it.
+//
+// A frame is either an event frame (`data: <one AG-UI event>`) or a keepalive comment
+// (`: anywear-keepalive`). Neither carries an `id:` field and no frame carries `[DONE]`.
+// ---------------------------------------------------------------------------------------------
+
+/** One SSE frame: a comment (a line starting with `:`) or a set of `field: value` lines. */
+export interface SseFrame {
+  /** The comment's own text, without the leading `: `, or `null` for an event frame. */
+  readonly comment: string | null;
+  /** The frame's `field: value` lines, in the order written. */
+  readonly fields: ReadonlyArray<{ readonly name: string; readonly value: string }>;
+}
+
+/**
+ * Parse one SSE body into its frames.
+ *
+ * It is deliberately strict about the framing vocabulary: SSE names exactly four fields
+ * (`data`, `event`, `id`, `retry`) and a line that is neither a comment nor one of them is a
+ * malformed frame, which the caller reports rather than ignoring.
+ */
+export function parseSseFrames(body: string): SseFrame[] {
+  const frames: SseFrame[] = [];
+  let current: { comment: string | null; fields: { name: string; value: string }[] } | undefined;
+  const flush = (): void => {
+    if (current === undefined) return;
+    if (current.comment !== null || current.fields.length > 0) frames.push(current);
+    current = undefined;
+  };
+  for (const raw of body.split('\n')) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (line === '') {
+      flush();
+      continue;
+    }
+    if (line.startsWith(':')) {
+      if (current === undefined) current = { comment: null, fields: [] };
+      if (current.comment === null && current.fields.length === 0) {
+        current.comment = line.slice(1).trim();
+      } else {
+        throw new AgentWireFailure(`The chat stream carries a comment line "${line}" inside an event frame`);
+      }
+      continue;
+    }
+    const colon = line.indexOf(':');
+    const name = colon < 0 ? line : line.slice(0, colon);
+    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (name !== 'data' && name !== 'event' && name !== 'id' && name !== 'retry') {
+      throw new AgentWireFailure(`The chat stream carries an SSE line with the unknown field "${name}": "${line}"`);
+    }
+    if (current === undefined) current = { comment: null, fields: [] };
+    if (current.comment !== null) throw new AgentWireFailure(`The chat stream carries the field "${name}" inside a comment frame`);
+    current.fields.push({ name, value });
+  }
+  flush();
+  return frames;
+}
+
+/** One chat stream, parsed: the frames, the events, the comments and the field names it used. */
+export interface ChatStream {
+  readonly frames: readonly SseFrame[];
+  /** Every `data:` payload, unparsed, so a terminal token like `[DONE]` is still visible. */
+  readonly dataPayloads: readonly string[];
+  /** Every SSE field name the stream used, so a deleted `id:` field cannot return unnoticed. */
+  readonly fieldNames: readonly string[];
+  /** Every comment's text, which is where the transport keepalive lives. */
+  readonly comments: readonly string[];
+  /** The events the `data:` frames carried, in order. */
+  readonly events: readonly AguiEvent[];
+}
+
+/**
+ * Read one chat stream body into its frames and the wire events they carry.
+ *
+ * Every `data:` frame must hold exactly one complete AG-UI event object: a payload that is not
+ * an object, or one whose `seqOfEvent` is missing, is a named failure, because it would
+ * otherwise read as "one fewer event".
+ */
+export function chatStreamOf(body: string): ChatStream {
+  const frames = parseSseFrames(body);
+  const dataPayloads: string[] = [];
+  const fieldNames: string[] = [];
+  const comments: string[] = [];
+  const events: AguiEvent[] = [];
+  for (const frame of frames) {
+    if (frame.comment !== null) {
+      comments.push(frame.comment);
+      continue;
+    }
+    for (const field of frame.fields) {
+      fieldNames.push(field.name);
+      if (field.name !== 'data') continue;
+      dataPayloads.push(field.value);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(field.value);
+      } catch (error) {
+        throw new AgentWireFailure(`The chat stream carries a data frame that is not JSON (${messageOf(error)}): ${field.value.slice(0, 200)}`);
+      }
+      if (!isRecord(parsed)) {
+        throw new AgentWireFailure(`The chat stream carries a data frame that is not a JSON object: ${field.value.slice(0, 200)}`);
+      }
+      const type = textOf(parsed.type);
+      const seq = seqOfEvent(parsed);
+      if (type === undefined || seq === undefined) {
+        throw new AgentWireFailure(
+          `The chat stream carries a data frame without an event type and metadata.anywear.seq: ${field.value.slice(0, 200)}`,
+        );
+      }
+      events.push({ seq, type, payload: parsed });
+    }
+  }
+  return { frames, dataPayloads, fieldNames, comments, events };
+}
+
+/**
+ * The body of one `POST /chat` stream, bounded and read with a named failure.
+ *
+ * `Response.text()` resolves when the response body is complete, which is why it is only used
+ * on a stream that terminates: a chat stream ends with `RUN_FINISHED` or `RUN_ERROR`, so every
+ * stream this suite reads is finite. A body that cannot be read is reported by name instead of
+ * being treated as an empty stream.
+ */
+export async function readChatStreamBody(
+  response: Response,
+  description: string,
+  timeoutMs = AGENT_STREAM_BODY_TIMEOUT_MS,
+): Promise<string> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new AgentWireFailure(
+        `${description}: the ${response.request().method()} ${new URL(response.url()).pathname} stream did not end within `
+        + `${timeoutMs} ms, so its body could not be read. A chat stream ends with RUN_FINISHED or RUN_ERROR`,
+      ));
+    }, timeoutMs);
+  });
+  const body = response.text();
+  // The bound may win the race on a stream that never ends; the read it abandoned must not
+  // surface later as an unhandled rejection.
+  body.catch(() => undefined);
+  try {
+    return await Promise.race([body, expired]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** One keepalive observation: when the read opened, and when each keepalive arrived. */
+export interface KeepaliveObservation {
+  /** The events the journal replayed before the stream went idle, in journal order. */
+  readonly events: readonly AguiEvent[];
+  /** Milliseconds from the open to each `: anywear-keepalive` comment, in arrival order. */
+  readonly keepaliveAtMs: readonly number[];
+  /** Whether the read ended because the run's page closed, rather than because it was aborted. */
+  readonly ended: boolean;
+}
+
+/**
+ * Open the journal as an SSE tail and observe its transport keepalives.
+ *
+ * This is the read the Client's adapter makes for a warm reattach (`GET
+ * /chat/runs/{id}/events?after_seq=<applied>`, `Accept: text/event-stream`): it replays what is
+ * committed after the cursor and then tails. `APIRequestContext` buffers a body until the
+ * response ends, which a live tail never does, so the read is made with the platform `fetch`
+ * and its stream is consumed frame by frame; the caller aborts it once it has seen what it
+ * needs, exactly as a client that finished reattaching would.
+ *
+ * The returned instants are relative to the moment the response headers arrived, which is the
+ * moment the server began the tail: that is what the 60 s idle window is measured from.
+ */
+export async function observeJournalKeepalives(options: {
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly observeMs: number;
+  readonly wantKeepalives: number;
+}): Promise<KeepaliveObservation> {
+  const controller = new AbortController();
+  let response: globalThis.Response;
+  try {
+    response = await fetch(options.url, {
+      headers: { ...options.headers, Accept: 'text/event-stream' },
+      signal: controller.signal,
+    });
+  } catch (error) {
+    throw new AgentWireFailure(
+      `The journal tail could not be opened (${options.url}): ${messageOf(error)}`,
+    );
+  }
+  if (response.status !== 200) {
+    controller.abort();
+    throw new AgentWireFailure(
+      `The journal tail answered HTTP ${response.status} instead of a stream, so no keepalive could be observed (${options.url})`,
+    );
+  }
+  const body = response.body;
+  if (body === null) {
+    controller.abort();
+    throw new AgentWireFailure(`The journal tail answered HTTP 200 with no body, so no keepalive could be observed (${options.url})`);
+  }
+  const decoder = new TextDecoder();
+  const reader = body.getReader();
+  const startedAt = Date.now();
+  const keepaliveAtMs: number[] = [];
+  const events: AguiEvent[] = [];
+  let buffer = '';
+  let ended = false;
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<'deadline'>((resolve) => {
+    timer = setTimeout(() => resolve('deadline'), options.observeMs);
+  });
+  try {
+    for (;;) {
+      const read = reader.read();
+      // The deadline wins the race on a stream that never writes again, which leaves this read
+      // pending until the abort below settles it. Its rejection is the expected outcome of that
+      // abort, so it is handled here rather than surfacing as an unhandled rejection.
+      read.catch(() => undefined);
+      let outcome: Awaited<typeof read> | 'deadline';
+      try {
+        outcome = await Promise.race([read, deadline]);
+      } catch (error) {
+        throw new AgentWireFailure(`The journal tail broke while it was read (${options.url}): ${messageOf(error)}`);
+      }
+      if (outcome === 'deadline') break;
+      if (outcome.done === true) {
+        ended = true;
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(outcome.value, { stream: true });
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary >= 0) {
+        const frameText = buffer.slice(0, boundary + 2);
+        buffer = buffer.slice(boundary + 2);
+        for (const frame of parseSseFrames(frameText)) {
+          if (frame.comment !== null) {
+            if (frame.comment === KEEPALIVE_COMMENT) keepaliveAtMs.push(Date.now() - startedAt);
+            continue;
+          }
+          for (const field of frame.fields) {
+            if (field.name !== 'data') continue;
+            const parsed: unknown = JSON.parse(field.value);
+            if (!isRecord(parsed)) continue;
+            const type = textOf(parsed.type);
+            const seq = seqOfEvent(parsed);
+            if (type !== undefined && seq !== undefined) events.push({ seq, type, payload: parsed });
+          }
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+      if (keepaliveAtMs.length >= options.wantKeepalives) break;
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    controller.abort();
+    try {
+      await reader.cancel();
+    } catch {
+      // The abort already released the socket; a cancelled reader is the expected outcome.
+    }
+  }
+  return { events, keepaliveAtMs, ended };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The approvals read, the deleted decision route and the direct run input.
+// ---------------------------------------------------------------------------------------------
 
 /** One pending approval, as `GET /chat/approvals` reports it. */
 export interface AgentApproval {
@@ -477,80 +1041,89 @@ export async function readPendingApprovals(
   return approvals;
 }
 
-/** The decision `POST /chat/approvals/{id}` records. */
-export type AgentApprovalDecision = 'approve' | 'reject';
-
-/** What one decision answered; the scenario asserts the 202 and the run that follows it. */
-export interface AgentDecisionAnswer {
+/** The answer one `POST /chat/approvals/{id}` still gets: the route does not exist. */
+export interface DeletedRouteAnswer {
   readonly status: number;
   readonly body: unknown;
 }
 
 /**
- * Send exactly one decision for one approval.
+ * Post one decision to the deleted approval route and report exactly what it answered.
  *
- * It sends and reports; it never retries, because a replayed decision is refused by the
- * approval's own state and could only add noise (the Client's own transport makes the same
- * choice). The scenario asserts the `202`, so a refusal is visible where it happened.
+ * ADR-0045 §5 deletes `POST /chat/approvals/{id}`: `resume[]` is the only public decision
+ * ingress. The path falls through to the server's own `404`, so this read is how the gate
+ * proves the route is gone rather than merely unused.
  */
-export async function decideAgentApproval(
+export async function postDeletedApprovalDecision(
   request: APIRequestContext,
   serviceUrl: string,
   headers: Record<string, string>,
   approvalId: string,
-  decision: AgentApprovalDecision,
-): Promise<AgentDecisionAnswer> {
+): Promise<DeletedRouteAnswer> {
   const url = agentURLOf(serviceUrl, `/approvals/${encodeURIComponent(approvalId)}`);
   const response = await request.post(url, {
     headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
-    data: JSON.stringify({ decision }),
+    data: JSON.stringify({ decision: 'approve' }),
     timeout: AGENT_READ_TIMEOUT_MS,
   });
   return { status: response.status(), body: await agentJsonBody(response) };
 }
 
-/** One chat turn, in the Client's own `POST /chat` shape. */
-export interface AgentChatTurn {
-  /** The client request id: the original run is found by it, which is what wakes a park. */
-  readonly id: string;
-  readonly conversationId?: string;
+/** One AG-UI `RunAgentInput`, as the direct (non-Client) invocations of `POST /chat` carry it. */
+export interface RunAgentInputBody {
+  readonly threadId: string;
   readonly messages: readonly { readonly role: 'user'; readonly content: string }[];
+  readonly resume?: readonly ResumeEntry[];
+  readonly forwardedProps?: Record<string, unknown>;
 }
 
 /**
- * Re-post one turn with the client request id the Client already used.
+ * Post one run input to `POST /chat` and report the status of the stream it opened.
  *
- * This is the run-level wake a run parked `awaiting_grant` needs: the agent resolves the same
- * client request id, claims the parked run with the fresh bearer and drives it again, and the
- * tool re-executes through the same receipt. The answer is a replay stream, so the call is
- * bounded by the run's terminal wait rather than by a stream idleness rule.
+ * The scenarios use this for the one invocation a person's browser does not make for them: the
+ * wake a run parked `awaiting_grant` needs, which is a new protocol run on the same `threadId`
+ * whose `resume[]` answers the authorization interrupt (ADR-0045 §5 keeps `resume[]` the only
+ * ingress, so the wake is expressed in the same vocabulary as an approval). The stream itself
+ * is not consumed here: the run's own page is the record the scenario polls.
  */
-export async function replayChatTurn(
+export async function postRunAgentInput(
   request: APIRequestContext,
   serviceUrl: string,
   headers: Record<string, string>,
-  turn: AgentChatTurn,
+  body: RunAgentInputBody,
   timeoutMs: number,
 ): Promise<number> {
   const response = await request.post(agentURLOf(serviceUrl, ''), {
     headers: { ...headers, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
-    data: JSON.stringify(turn),
+    data: JSON.stringify(body),
     timeout: timeoutMs,
   });
   return response.status();
 }
 
+// ---------------------------------------------------------------------------------------------
+// The bounded waits.
+// ---------------------------------------------------------------------------------------------
+
 /**
  * A failure the wait must report as raised.
  *
- * A wait's predicate raises this for a state no amount of waiting can fix — two `run_recovered`
- * facts, a terminal run that never recovered — so the wait rethrows it intact instead of
- * restating it as its own timeout.
+ * A wait's predicate raises this for a state no amount of waiting can fix — a protocol run
+ * opened twice, a terminator without an opener, a terminal run that never recovered — so the
+ * wait rethrows it intact instead of restating it as its own timeout.
  */
 export class AgentWaitFailure extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'AgentWaitFailure';
+  }
+}
+
+/** A wire shape the deployed agent answered that this module cannot place. */
+export class AgentWireFailure extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgentWireFailure';
   }
 }
 
@@ -595,7 +1168,7 @@ export async function waitForAgentRunPage(
       return predicate(page);
     }, { timeout: wait.timeout, intervals: wait.intervals ?? [250, 500, 1_000, 2_000] }).toBe(true);
   } catch (error) {
-    if (error instanceof AgentWaitFailure) throw error;
+    if (error instanceof AgentWaitFailure || error instanceof AgentWireFailure) throw error;
     const observed = lastPage === undefined
       ? 'the run page was never read'
       : `last observed status ${lastPage.status}, terminal ${String(lastPage.terminal)}, ${lastPage.events.length} events`;
@@ -609,24 +1182,13 @@ export async function waitForAgentRunPage(
   return lastPage;
 }
 
-/** Wait for the run's page to report `terminal: true`. */
-export async function waitForAgentRunTerminal(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  runId: string,
-  wait: AgentWait,
-): Promise<AgentRunPage> {
-  return waitForAgentRunPage(request, serviceUrl, headers, runId, (page) => page.terminal, wait);
-}
-
 /**
  * Wait for the approval row the card rendered to appear in `GET /chat/approvals`.
  *
- * The approval route is also the only owner-facing read that names the run behind an approval,
- * so the scenarios take the run id from here. A row that never appears is a named failure: the
- * card was rendered from the stream, so its approval id must exist for the decision to be
- * addressable.
+ * The approvals read is the only owner-facing read that names the run behind an approval, so
+ * the scenarios take the run id from here. A row that never appears is a named failure: the
+ * card was rendered from the interrupting outcome, so its approval id must exist for the
+ * decision to be addressable.
  */
 export async function waitForPendingApproval(
   request: APIRequestContext,

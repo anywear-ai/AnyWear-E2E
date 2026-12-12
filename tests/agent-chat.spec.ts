@@ -2,7 +2,7 @@ import { expect, login, test } from './support/fixtures.js';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { ListTasksCommand, type ECSClient } from '@aws-sdk/client-ecs';
-import type { Locator, Page, Request, Response } from '@playwright/test';
+import type { Locator, Page, Response } from '@playwright/test';
 import { assertE2EExecution } from '../scripts/execution-guard.mjs';
 import { requireEnvironment } from './support/account.js';
 import { CLIENT_VERSION_HEADERS } from './support/client-version.js';
@@ -22,30 +22,54 @@ import {
   AGENT_CARD_WAIT_MS,
   AGENT_DECISION_WAIT_MS,
   AGENT_GENERATION_DELETABLE_WAIT_MS,
+  AGENT_IDLE_WINDOW_MS,
+  AGENT_KEEPALIVE_OBSERVE_MS,
   AGENT_RECOVERY_SETTLED_WAIT_MS,
   AGENT_RUN_TERMINAL_WAIT_MS,
   AGENT_TOOL_FAILURE_WAIT_MS,
+  APPROVAL_INTERRUPT_REASON,
+  AUTHORIZATION_INTERRUPT_REASON,
   AgentWaitFailure,
+  AgentWireFailure,
   agentOriginOf,
   agentResponseMatcher,
+  agentURLOf,
   assertAgentHealthy,
-  replayChatTurn,
-  runErrorTextsOfKind,
-  runEventsOfKind,
-  runRecoveredFacts,
-  runToolCallIdsOfKind,
+  attemptOfRunId,
+  chatStreamOf,
+  durableRunIdOfRunId,
+  interruptsOf,
+  observeJournalKeepalives,
+  outcomeTypeOf,
+  postDeletedApprovalDecision,
+  postRunAgentInput,
+  protocolRunsOf,
+  readAgentRunPage,
+  readChatStreamBody,
+  resumeOfRunInput,
+  scanInvocations,
   settleCapturedGenerations,
+  snapshotMessagesOf,
+  statusOfTerminator,
+  subagentFactsOf,
+  subagentsOpenAtTerminator,
+  threadIdOfRunInput,
+  toolCallIdsOf,
+  toolResultErrorOf,
   waitForAgentRunPage,
-  waitForAgentRunTerminal,
   waitForPendingApproval,
-  waitForRunFinishStatuses,
+  wireEventsOf,
+  type AguiEvent,
+  type ChatStream,
+  type KeepaliveObservation,
+  type ProtocolRun,
+  type WireInterrupt,
 } from './support/agent-chat.js';
 import {
   AGENT_ECS_CLUSTER,
   AGENT_ECS_SERVICE,
   AGENT_TASK_REPLACEMENT_WAIT_MS,
   AGENT_TASK_STOPPED_WAIT_MS,
-  AgentTaskRefusal,
   agentEcsClient,
   agentTaskStopReason,
   observeRunningAgentTask,
@@ -56,16 +80,50 @@ import {
 } from './support/agent-task.js';
 
 /**
- * The chat agent inside the Beta release gate (#418).
+ * The chat agent inside the Beta release gate, on the AG-UI wire (#460).
  *
- * Three deployed scenes prove the claims the gate could not make before: an approval executes
- * exactly one effect, an agent task killed mid-run recovers with no second effect, and a tool
- * call the deployed Service refuses ends the run as a recorded tool failure with no effect. They
- * drive the deployed Client (`/stylist`, the `Approval needed` card) and observe the deployed
- * agent through its own public reads (`GET /chat/health`, `GET /chat/runs/{id}/events`,
- * `GET /chat/approvals`) plus the Service's own system of record (`GET /vto/generations`,
- * `GET /outfits`, `GET /users/me`). No CloudWatch grant, no ledger and no committed revision
- * file is involved: the evidence is the gate run and these reads.
+ * Three deployed scenes prove the claims the gate makes about the stylist chat surface: one
+ * approval executes exactly one effect, an agent task killed mid-run recovers with no second
+ * effect, and a tool call the deployed Service refuses ends the run as a recorded tool failure
+ * with no effect. They drive the deployed Client (`/stylist`, the `Approval needed` interrupt
+ * card) and observe the deployed agent through its own public reads (`GET /chat/health`,
+ * `GET /chat/runs/{id}/events`, `GET /chat/approvals`) plus the Service's own system of record
+ * (`GET /vto/generations`, `GET /outfits`, `GET /users/me`). No CloudWatch grant, no ledger and
+ * no committed revision file is involved: the evidence is the gate run and these reads.
+ *
+ * **What the wire is.** The agent emits AG-UI 1.0 events (`AnyWear-Meta` ADR-0045 §1): a
+ * protocol run opens with `RUN_STARTED`, closes with `RUN_FINISHED` or `RUN_ERROR`, and carries
+ * its journal position in `metadata.anywear.seq`. There is no `id: <seq>` frame field and no
+ * `data: [DONE]`; a parked run's protocol run closes with `RUN_FINISHED` whose outcome is the
+ * interrupt, and the continuation is a **new protocol run on the same `threadId`** carrying
+ * `RunAgentInput.resume[]` (§5). `POST /chat/approvals/{id}` does not exist. While a stream is
+ * open the bridge writes the transport comment `: anywear-keepalive` every 15 s, inside
+ * CloudFront's and the ALB's 60 s idle windows (§6).
+ *
+ * **The seven proofs, and where each is asserted.**
+ *
+ * 1. *One AG-UI run* — the approval scene reads the raw `POST /chat` body the browser received
+ *    and requires `RUN_STARTED` first, one terminator last, strictly increasing
+ *    `metadata.anywear.seq`, no `id:` field and no `[DONE]` payload.
+ * 2. *One interrupt answered by `resume[]`* — the same scene requires the park's `RUN_FINISHED`
+ *    to carry `outcome.type === 'interrupt'` with `interrupts[]` naming the public approval id,
+ *    then requires the Client's continuation to be a `RunAgentInput` whose `resume[]` covers
+ *    that id on the same `threadId`; the deleted `POST /chat/approvals/{id}` is proved absent by
+ *    a direct read that must answer `404`, and the page is proved never to post to it.
+ * 3. *One `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair* — the approval scene's journal page must
+ *    carry a balanced subagent triple for one `subagentRunId` (the durable `chat.child_runs.id`)
+ *    and no subagent may be left open at any protocol run's terminator.
+ * 4. *A keepalive inside the 60 s idle windows* — the approval scene holds the parked run's
+ *    journal open as an SSE tail and requires a `: anywear-keepalive` comment inside the window.
+ * 5. *A warm reattach by `metadata.anywear.seq`* — the approval scene reconnects at the position
+ *    it last applied and requires nothing to replay at it and the exact suffix to replay before
+ *    it, so a reattach cannot duplicate a part; the rebuilt transcript is then counted against
+ *    the journal's own message snapshot.
+ * 6. *A cold rebuild from `after_seq=0`* — the approval scene reloads the page while the run is
+ *    parked and requires the Client's own reads (`after_seq=0` plus `GET /chat/approvals`), the
+ *    parked run repainted, and its covered resume offered.
+ * 7. *One approval producing exactly one effect* — the approval scene reads the Service's own
+ *    rows: one generation, one credit movement, one generation on the attempt's outfit.
  *
  * Why one file with `mode: 'serial'`: the agent service runs `desiredCount: 1`, so the recovery
  * scene takes the whole agent down for about a minute. The destructive stop must never overlap
@@ -93,28 +151,27 @@ const uploadFixture = fileURLToPath(new URL('./fixtures/dummy.png', import.meta.
  */
 const TRY_ON_SENTENCE = 'Please try on the outfit I saved.';
 
-/** The card's own words (`AnyWear-Client/src/components/stylist/ApprovalCard.tsx`). */
+/** The specialist the supervisor's fixed registry declares, and the child run it projects. */
+const WARDROBE_SCOUT = 'wardrobe_scout';
+
+/** The interrupt card's own words (`AnyWear-Client/src/components/stylist/ApprovalCard.tsx`). */
 const APPROVAL_HEADING = 'Approval needed';
-const APPROVAL_TOOL = 'start_vto wants to run.';
+const APPROVAL_TOOL = 'start_vto';
 const APPROVED_SETTLED = 'Approved, waiting for the result';
 
 /**
- * The Client's label for a tool error that followed an approval.
+ * The scene budgets; the waits inside each scene are narrower.
  *
- * `ToolCallCard` renders `Result unknown — check before acting` for that shape, because the wire
- * carries a result error but no receipt. The scene asserts the failure is shown as a tool
- * failure, not as a failed reply: the match is on the label's leading words so the explanatory
- * tail can be reworded without moving the assertion.
+ * The approval scene carries the whole life cycle — park, journal tail, reload, cold rebuild,
+ * resume and terminal — so its ceiling is wider than the other two. It is a ceiling on the
+ * platform's convergence, not a latency SLA.
  */
-const TOOL_FAILURE_LABEL = 'Result unknown';
-
-/** The scene budgets from #418's `### Bounds`; the waits inside each scene are narrower. */
-const SCENE_APPROVAL_TIMEOUT_MS = 600_000;
+const SCENE_APPROVAL_TIMEOUT_MS = 900_000;
 const SCENE_RECOVERY_TIMEOUT_MS = 900_000;
 const SCENE_REFUSED_TIMEOUT_MS = 600_000;
 
 /**
- * The bound on the one ECS read a missed kill window attaches (AC 9).
+ * The bound on the one ECS read a missed kill window attaches.
  *
  * It is the same read bound `tests/support/agent-task.ts` uses for its own ECS reads. The read
  * is only reached after the scenario has already recorded its named failure, so it never
@@ -122,8 +179,11 @@ const SCENE_REFUSED_TIMEOUT_MS = 600_000;
  */
 const MISSED_WINDOW_ECS_READ_TIMEOUT_MS = 30_000;
 
-/** The bound on a run parked `awaiting_grant` advancing after the wake re-posts its turn. */
+/** The bound on a run parked `awaiting_grant` advancing after the wake resumes it. */
 const GRANT_WAKE_WAIT_MS = 120_000;
+
+/** The bound on the Client's own rebuild reads after a reload; two cached GETs, not a stream. */
+const REBUILD_READ_WAIT_MS = 60_000;
 
 interface WardrobeItem {
   id: string;
@@ -364,52 +424,224 @@ async function openStylist(page: Page): Promise<void> {
   await expect(page.getByLabel('Chat message')).toBeVisible();
 }
 
-/** One chat turn the attempt sent, and what the stream's acceptance answered. */
-interface SentTurn {
-  readonly chatStatus: number;
-  /** The client request id the Client sent; it is what wakes the same run after a park. */
-  readonly clientRequestId: string | undefined;
-  readonly conversationId: string | undefined;
+/** One request the deployed page made to the agent origin. */
+interface AgentRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly url: string;
+}
+
+/** One response the deployed page received from the agent origin. */
+interface AgentResponseRecord {
+  readonly method: string;
+  readonly path: string;
+  readonly status: number;
+}
+
+/** What the page said to the agent, and what the agent answered, for one attempt. */
+interface AgentTraffic {
+  readonly requests: AgentRequest[];
+  readonly responses: AgentResponseRecord[];
+  stop(): void;
 }
 
 /**
- * Send one try-on sentence and wait for the stream's acceptance.
+ * Record every agent request and response the deployed page makes to the chat surface.
  *
- * The `POST /chat` answer is a `text/event-stream`, so the predicate is the agent's own (the
- * Service's JSON predicate would never match it). The client request id is read off the request
- * body: the agent resolves the same id for a replay, and a run parked `awaiting_grant` is woken
- * by re-posting it.
+ * It is how the scene proves three things the wire contract states and no single read shows:
+ * that nothing posts to the retired `POST /chat/approvals/{id}`, that the page's own cold
+ * rebuild read the journal from `after_seq=0` and reconciled `GET /chat/approvals`, and that
+ * every chat answer of a refusal scene was 2xx. Only the agent's `/chat` and `/chat/*` paths are
+ * recorded: the Client is served from the same distribution, so a document or asset load is not
+ * chat traffic. The recorder is detached in a `finally`, so a failing scene leaves no listener
+ * behind.
  */
-async function sendTryOnTurn(page: Page, agentOrigin: string): Promise<SentTurn> {
-  const sent: { clientRequestId?: string; conversationId?: string } = {};
-  const recordChatTurn = (request: Request) => {
-    if (request.method() !== 'POST') return;
-    const url = new URL(request.url());
-    if (url.origin !== agentOrigin || url.pathname !== '/chat') return;
-    let body: unknown;
-    try { body = request.postDataJSON(); } catch { return; }
-    if (typeof body !== 'object' || body === null) return;
-    const record = body as { id?: unknown; conversationId?: unknown };
-    if (typeof record.id === 'string') sent.clientRequestId = record.id;
-    if (typeof record.conversationId === 'string') sent.conversationId = record.conversationId;
+function recordAgentTraffic(page: Page, agentOrigin: string): AgentTraffic {
+  const requests: AgentRequest[] = [];
+  const responses: AgentResponseRecord[] = [];
+  const ofAgentsChat = (url: string): URL | undefined => {
+    const parsed = new URL(url);
+    if (parsed.origin !== agentOrigin) return undefined;
+    if (parsed.pathname !== '/chat' && !parsed.pathname.startsWith('/chat/')) return undefined;
+    return parsed;
   };
-  page.on('request', recordChatTurn);
+  const onRequest = (request: { method(): string; url(): string }): void => {
+    const url = ofAgentsChat(request.url());
+    if (url === undefined) return;
+    requests.push({ method: request.method(), path: url.pathname, url: request.url() });
+  };
+  const onResponse = (response: Response): void => {
+    const url = ofAgentsChat(response.url());
+    if (url === undefined) return;
+    responses.push({ method: response.request().method(), path: url.pathname, status: response.status() });
+  };
+  page.on('request', onRequest);
+  page.on('response', onResponse);
+  return {
+    requests,
+    responses,
+    stop: () => {
+      page.off('request', onRequest);
+      page.off('response', onResponse);
+    },
+  };
+}
+
+/** One `POST /chat` the Client sent, and the stream it answered. */
+interface ChatTurn {
+  readonly status: number;
+  /** The raw `text/event-stream` body, unparsed, so the framing itself is evidence. */
+  readonly body: string;
+  readonly stream: ChatStream;
+  /** The `RunAgentInput` the Client sent, as JSON. */
+  readonly requestBody: unknown;
+}
+
+/** The JSON body one browser request carried, or `undefined` when it carried none. */
+function requestBodyOf(response: Response): unknown {
   try {
-    await page.getByLabel('Chat message').fill(TRY_ON_SENTENCE);
-    // The attempt's first paid-capable step: the guard refuses a write outside the protected
-    // main Beta dispatch before the turn that can spend a credit is sent. It runs before the
-    // response waiter exists, so a refusal cannot leave a waiter behind.
-    assertE2EExecution();
-    const accepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
-    await page.getByRole('button', { name: 'Send', exact: true }).click();
-    return {
-      chatStatus: (await accepted).status(),
-      clientRequestId: sent.clientRequestId,
-      conversationId: sent.conversationId,
-    };
-  } finally {
-    page.off('request', recordChatTurn);
+    return response.request().postDataJSON();
+  } catch {
+    return undefined;
   }
+}
+
+/**
+ * Perform one action that sends `POST /chat`, and read the stream the agent answered.
+ *
+ * The waiter is registered before the action, so the stream it captures is the one the action
+ * caused and a second run can never satisfy it. A non-200 answer is a named failure carrying
+ * the body the agent refused with, because a refused turn is a product or gate condition, never
+ * a scene that silently observes nothing.
+ */
+async function chatTurnFrom(
+  page: Page,
+  agentOrigin: string,
+  action: () => Promise<void>,
+  description: string,
+): Promise<ChatTurn> {
+  const accepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
+  await action();
+  const response = await accepted;
+  const requestBody = requestBodyOf(response);
+  const status = response.status();
+  if (status !== 200) {
+    let refusal: string;
+    try {
+      refusal = await response.text();
+    } catch {
+      refusal = '(the refusal body could not be read)';
+    }
+    throw new AgentWaitFailure(
+      `${description}: POST /chat answered HTTP ${status} instead of a stream (body ${refusal.slice(0, 400)})`,
+    );
+  }
+  const body = await readChatStreamBody(response, description);
+  return { status, body, stream: chatStreamOf(body), requestBody };
+}
+
+/** The protocol identity one stream's `RUN_STARTED` states. */
+interface ProtocolIdentity {
+  /** AG-UI `threadId`: `chat.runs.conversation_id` (ADR-0045 §4). */
+  readonly threadId: string;
+  /** AG-UI `runId`: `${durableRunId}#${attempt}`. */
+  readonly runId: string;
+  /** The durable `chat.runs.id`, which the journal read addresses. */
+  readonly durableRunId: string;
+  /** The durable `chat.runs.attempt` this invocation is. */
+  readonly attempt: number;
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/**
+ * The protocol identity one stream opened with.
+ *
+ * The three identities are read from the wire rather than assumed: `threadId` is the
+ * conversation, `runId` is one *invocation* (`${durableRunId}#${attempt}`), and the durable run
+ * the journal read addresses is the first half of it.
+ */
+function protocolIdentityOf(stream: ChatStream, description: string): ProtocolIdentity {
+  const started = stream.events[0];
+  if (started === undefined || started.type !== 'RUN_STARTED') {
+    throw new AgentWireFailure(`${description}: the stream does not open with RUN_STARTED`);
+  }
+  const threadId = textOf(started.payload.threadId);
+  const runId = textOf(started.payload.runId);
+  const attempt = runId === undefined ? undefined : attemptOfRunId(runId);
+  const durableRunId = runId === undefined ? undefined : durableRunIdOfRunId(runId);
+  if (threadId === undefined || runId === undefined || attempt === undefined || durableRunId === undefined) {
+    throw new AgentWireFailure(
+      `${description}: the stream's RUN_STARTED does not state a threadId and a ${'`<durableRunId>#<attempt>`'} runId `
+      + `(threadId ${JSON.stringify(started.payload.threadId)}, runId ${JSON.stringify(started.payload.runId)})`,
+    );
+  }
+  return { threadId, runId, durableRunId, attempt };
+}
+
+/**
+ * Assert proof 1 for one `POST /chat` stream: it is one AG-UI run and nothing else.
+ *
+ * The framing claims are read off the raw body, not reconstructed from a parsed page: no frame
+ * may carry an `id:` field (the deleted frame identity, whose position now travels in
+ * `metadata.anywear.seq`), no data frame may be `[DONE]` (the retired terminal token), the run
+ * opens with `RUN_STARTED` and ends with its one terminator, and every event's position strictly
+ * increases.
+ */
+function expectWellFormedAguiStream(stream: ChatStream, description: string): void {
+  expect(
+    stream.dataPayloads.filter((payload) => payload.trim() === '[DONE]'),
+    `${description}: no data frame may carry the retired terminal token [DONE]`,
+  ).toEqual([]);
+  expect(stream.fieldNames, `${description}: no SSE frame may carry a deleted id field`).not.toContain('id');
+  const types = stream.events.map((event) => event.type);
+  expect(types[0], `${description}: the protocol run opens with RUN_STARTED`).toBe('RUN_STARTED');
+  expect(types[types.length - 1], `${description}: the protocol run ends with an AG-UI terminator`)
+    .toMatch(/^RUN_(FINISHED|ERROR)$/);
+  expect(types.filter((type) => type === 'RUN_STARTED'), `${description}: one protocol run opens once`).toHaveLength(1);
+  expect(
+    types.filter((type) => type === 'RUN_FINISHED' || type === 'RUN_ERROR'),
+    `${description}: one protocol run closes once`,
+  ).toHaveLength(1);
+  for (let index = 1; index < stream.events.length; index += 1) {
+    expect(
+      stream.events[index].seq,
+      `${description}: metadata.anywear.seq must strictly increase (seq ${stream.events[index].seq} after ${stream.events[index - 1].seq})`,
+    ).toBeGreaterThan(stream.events[index - 1].seq);
+  }
+}
+
+/** The park one stream states: its interrupting finish, the interrupts it names and its identity. */
+interface ParkedStream {
+  readonly identity: ProtocolIdentity;
+  readonly interrupts: readonly WireInterrupt[];
+}
+
+/**
+ * Assert proof 2's wire half: the run parked, and its finish names every open approval.
+ *
+ * A park is not a dropped stream: the protocol run ends with `RUN_FINISHED`, and its outcome is
+ * the interrupt whose `interrupts[]` names each open approval by the **public** id that
+ * `GET /chat/approvals` returns and that `resume[]` must answer (ADR-0045 §4/§5).
+ */
+function expectInterruptingPark(stream: ChatStream, description: string): ParkedStream {
+  const identity = protocolIdentityOf(stream, description);
+  const terminator = stream.events[stream.events.length - 1];
+  expect(terminator.type, `${description}: a park ends its protocol run with RUN_FINISHED`).toBe('RUN_FINISHED');
+  expect(outcomeTypeOf(terminator), `${description}: the finish outcome is the interrupt, not a success`).toBe('interrupt');
+  const interrupts = interruptsOf(terminator);
+  expect(interrupts.length, `${description}: the interrupting finish names at least one open interrupt`).toBeGreaterThanOrEqual(1);
+  for (const interrupt of interrupts) {
+    expect(interrupt.reason, `${description}: an approval park states the approval reason`).toBe(APPROVAL_INTERRUPT_REASON);
+    expect(interrupt.toolCallId, `${description}: the interrupt names the tool call it belongs to`).toBeTruthy();
+    expect(
+      Number.isFinite(interrupt.expiresAt === null ? Number.NaN : Date.parse(interrupt.expiresAt)),
+      `${description}: the interrupt states an ISO expiry the client can count down`,
+    ).toBe(true);
+  }
+  return { identity, interrupts };
 }
 
 /** The approval card the stream rendered, and the run its approval row names. */
@@ -420,13 +652,13 @@ interface RenderedApproval {
 }
 
 /**
- * Assert the approval the stream rendered, then resolve the run behind it.
+ * Assert the interrupt card the stream rendered, then resolve the run behind it.
  *
- * The card is produced from the stream (`tool-approval-request`), and the card's
- * `data-approval-id` is the id its decision is addressed to. `GET /chat/approvals` is the
- * owner-facing read that names the run behind that approval, so the run id comes from there and
- * its `tool_name` must be the tool the card named. A card whose id is not listed fails by name:
- * the decision would be unaddressable, and reading the run page would be impossible.
+ * The card comes from the interrupting `RUN_FINISHED`'s `interrupts[]`, and its
+ * `data-approval-id` is the public id its decision is addressed to. `GET /chat/approvals` is
+ * the owner-facing read that names the run behind that approval, so the run id comes from there
+ * and its `tool_name` must be the tool the park named. A card whose id is not listed fails by
+ * name: the decision would be unaddressable and the journal read impossible.
  */
 async function readRenderedApproval(
   page: Page,
@@ -434,7 +666,7 @@ async function readRenderedApproval(
   headers: Record<string, string>,
 ): Promise<RenderedApproval> {
   const card = page.locator('[data-approval-id]');
-  await expect(card, 'the stream must render exactly one approval card').toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  await expect(card, 'the stream must render exactly one interrupt card').toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
   await expect(card).toContainText(APPROVAL_HEADING);
   await expect(card).toContainText(APPROVAL_TOOL);
   await expect(card.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
@@ -447,42 +679,162 @@ async function readRenderedApproval(
     timeout: AGENT_APPROVAL_ROW_WAIT_MS,
     description: 'The approval the Agent rendered must be listed by the deployed approvals read',
   });
-  expect(approval.toolName, 'the listed approval must be the tool the card named').toBe('start_vto');
+  expect(approval.toolName, 'the listed approval must be the tool the card named').toBe(APPROVAL_TOOL);
   return { card, approvalId, runId: approval.runId };
 }
 
 /**
- * Press `Approve` and prove the decision was accepted exactly once.
+ * Press `Approve` on one card and read the continuation it dispatched.
  *
- * The client sends one decision per press and never retries, so the scene records every
- * `POST /chat/approvals/{id}` the page issued and requires exactly one, answered `202`, for the
- * card's own id. The card settling on `Approved, waiting for the result` is the Client's own
- * report that the 202 arrived.
+ * The Client sends one covered `resume[]` per press and never retries, and it settles the card
+ * on `Approved, waiting for the result` as soon as the decision is recorded — which is what
+ * makes the settled sentence the Client's own report that the press was taken.
  */
-async function approveOnce(
+async function pressApprove(
   page: Page,
   agentOrigin: string,
-  rendered: RenderedApproval,
-): Promise<void> {
-  const decisions: { approvalId: string; status: number }[] = [];
-  const recordDecision = (response: Response) => {
-    if (response.request().method() !== 'POST') return;
-    const url = new URL(response.url());
-    if (url.origin !== agentOrigin) return;
-    const match = /^\/chat\/approvals\/([0-9a-fA-F-]{36})$/.exec(url.pathname);
-    if (match === null) return;
-    decisions.push({ approvalId: match[1], status: response.status() });
-  };
-  page.on('response', recordDecision);
-  try {
-    await rendered.card.getByRole('button', { name: 'Approve', exact: true }).click();
-    await expect(rendered.card, 'the card must settle on the accepted decision')
-      .toContainText(APPROVED_SETTLED, { timeout: AGENT_DECISION_WAIT_MS });
-  } finally {
-    page.off('response', recordDecision);
+  card: Locator,
+  description: string,
+): Promise<ChatTurn> {
+  const turn = await chatTurnFrom(
+    page,
+    agentOrigin,
+    async () => {
+      await card.getByRole('button', { name: 'Approve', exact: true }).click();
+    },
+    description,
+  );
+  await expect(card, 'the card must settle on the decision it sent')
+    .toContainText(APPROVED_SETTLED, { timeout: AGENT_DECISION_WAIT_MS });
+  return turn;
+}
+
+/**
+ * Assert proof 2's ingress half: the continuation is a covered `resume[]` on the same thread.
+ *
+ * ADR-0045 §5 makes `RunAgentInput.resume[]` the only public decision ingress and requires every
+ * open interrupt to be answered by `interruptId`. So the continuation must name the parked
+ * run's own `threadId`, and its `resume[]` must cover exactly the ids the park named.
+ */
+function expectCoveredResume(
+  turn: ChatTurn,
+  threadId: string,
+  interrupts: readonly WireInterrupt[],
+  description: string,
+): readonly { readonly interruptId: string; readonly status: string; readonly payload?: unknown }[] {
+  expect(
+    threadIdOfRunInput(turn.requestBody),
+    `${description}: the continuation must be a RunAgentInput on the parked run's own thread`,
+  ).toBe(threadId);
+  const resume = resumeOfRunInput(turn.requestBody);
+  if (resume === undefined) {
+    throw new AgentWireFailure(
+      `${description}: the continuation carries no RunAgentInput.resume[], which is the only public decision ingress`,
+    );
   }
-  expect(decisions, 'exactly one decision must be sent, and it must answer 202')
-    .toEqual([{ approvalId: rendered.approvalId, status: 202 }]);
+  const answered = resume.map((entry) => entry.interruptId).sort();
+  const open = interrupts.map((interrupt) => interrupt.id).sort();
+  expect(answered, `${description}: the resume must answer every open interrupt by its public id`).toEqual(open);
+  for (const entry of resume) {
+    expect(['resolved', 'cancelled'], `${description}: a resume entry states resolved or cancelled`).toContain(entry.status);
+  }
+  return resume;
+}
+
+/**
+ * Assert proof 3: one specialist invocation, one balanced subagent triple, nothing left open.
+ *
+ * `subagentRunId` is the durable `chat.child_runs.id` (ADR-0045 §8), so one specialist produces
+ * one id across every closed invocation of the run; every `SUBAGENT_STARTED` is closed by its
+ * `SUBAGENT_FINISHED`/`SUBAGENT_ERROR`, and no subagent is open at any protocol run's
+ * terminator. Only closed invocations are in scope, because a killed invocation has no
+ * terminator to be open at — which is exactly why the recovery scene asserts this over the
+ * invocations that did close.
+ */
+function expectSubagentProjection(runs: readonly ProtocolRun[], description: string): void {
+  const events = runs.flatMap((run) => run.events);
+  const facts = subagentFactsOf(events);
+  const started = facts.filter((fact) => fact.type === 'SUBAGENT_STARTED');
+  const closed = facts.filter((fact) => fact.type !== 'SUBAGENT_STARTED');
+  expect(started.length, `${description}: the specialist invocation projects a SUBAGENT_STARTED`).toBeGreaterThanOrEqual(1);
+  expect(closed.length, `${description}: every started subagent is closed exactly once`).toBe(started.length);
+  for (const fact of started) {
+    expect(fact.name, `${description}: the started subagent is the declared specialist`).toBe(WARDROBE_SCOUT);
+  }
+  expect(
+    new Set(facts.map((fact) => fact.subagentRunId)).size,
+    `${description}: subagentRunId is the durable chat.child_runs.id, so one child keeps one id across invocations`,
+  ).toBe(1);
+  for (const run of runs) {
+    expect(
+      subagentsOpenAtTerminator(run),
+      `${description}: no subagent may be left open at the terminator of ${run.runId}`,
+    ).toEqual([]);
+  }
+}
+
+/**
+ * Assert proof 4: a keepalive arrived inside the platform's 60 s idle window.
+ *
+ * CloudFront's origin read timeout and the ALB's idle timeout are both 60 s, so a parked run's
+ * journal tail must receive a `: anywear-keepalive` comment inside that window, and consecutive
+ * keepalives must stay inside it. The observation is the read's own arrival instants: an SSE
+ * comment is transport, never a protocol event.
+ */
+function expectKeepalive(observation: KeepaliveObservation, description: string): void {
+  expect(
+    observation.keepaliveAtMs.length,
+    `${description}: the open stream must carry a ': anywear-keepalive' comment inside the ${AGENT_IDLE_WINDOW_MS} ms idle window`,
+  ).toBeGreaterThanOrEqual(1);
+  expect(
+    observation.keepaliveAtMs[0],
+    `${description}: the first keepalive must beat the ${AGENT_IDLE_WINDOW_MS} ms idle window`,
+  ).toBeLessThan(AGENT_IDLE_WINDOW_MS);
+  for (let index = 1; index < observation.keepaliveAtMs.length; index += 1) {
+    expect(
+      observation.keepaliveAtMs[index] - observation.keepaliveAtMs[index - 1],
+      `${description}: consecutive keepalives must stay inside the ${AGENT_IDLE_WINDOW_MS} ms idle window`,
+    ).toBeLessThan(AGENT_IDLE_WINDOW_MS);
+  }
+}
+
+/**
+ * Assert proof 5: a reconnect at the applied `metadata.anywear.seq` replays nothing twice.
+ *
+ * This is the read the Client's adapter makes for a warm reattach — `GET
+ * /chat/runs/{id}/events?after_seq=<applied>` — so the assertion is made on the same cursor the
+ * surface holds. At the applied position the page must hold nothing more committed (nothing to
+ * replay, which is what makes a duplicate part impossible), and from an earlier position it
+ * must replay exactly the suffix, in order. The union of what was applied and what was replayed
+ * therefore carries every position exactly once.
+ */
+async function expectWarmReattach(
+  request: Page['request'],
+  serviceUrl: string,
+  headers: Record<string, string>,
+  runId: string,
+  applied: readonly AguiEvent[],
+  description: string,
+): Promise<void> {
+  const cursor = applied[applied.length - 1].seq;
+  const atCursor = await readAgentRunPage(request, serviceUrl, runId, headers, cursor);
+  expect(
+    atCursor.events,
+    `${description}: a reconnect at the position the surface applied replays no event, so no part can be duplicated`,
+  ).toEqual([]);
+  expect(atCursor.lastSeq, `${description}: the page states the position it holds`).toBeGreaterThanOrEqual(cursor);
+  expect(atCursor.terminal, `${description}: a parked run is not terminal, so the journal stays open for it`).toBe(false);
+
+  const firstSeq = applied[0].seq;
+  const tail = wireEventsOf(await readAgentRunPage(request, serviceUrl, runId, headers, firstSeq));
+  expect(tail.length, `${description}: a reconnect before the applied position replays exactly the suffix`).toBe(applied.length - 1);
+  for (let index = 0; index < tail.length; index += 1) {
+    expect(tail[index].seq, `${description}: the replayed suffix is positioned by the journal seq`).toBe(applied[index + 1].seq);
+    expect(tail[index].type, `${description}: the replayed suffix carries the same events in the same order`).toBe(applied[index + 1].type);
+  }
+  const merged = [applied[0].seq, ...tail.map((event) => event.seq)];
+  expect(new Set(merged).size, `${description}: no position is replayed twice`).toBe(merged.length);
+  expect(merged, `${description}: the merged read is the applied stream itself`).toEqual(applied.map((event) => event.seq));
 }
 
 /**
@@ -529,7 +881,7 @@ async function listAgentTaskArns(ecs: ECSClient, desiredStatus: 'RUNNING' | 'STO
 }
 
 /**
- * What ECS reports about the agent task, for the named "kill window was missed" failure (AC 9).
+ * What ECS reports about the agent task, for the named "kill window was missed" failure.
  *
  * A run that settles before the drill can stop the task is a named failure, and it must carry
  * the task's `stoppedReason` when there is one. One bounded read answers it: the service's
@@ -673,16 +1025,16 @@ let productResult: ProductResult = 'skipped';
 // staying reproducible within one attempt.
 const leaseGenerationFor = (seed: string) => (parseInt(createHash('sha256').update(seed).digest('hex').slice(0, 6), 16) % 2_000_000) + 1;
 
-test.describe('Stylist chat approval executes one effect @regression @full-stack', () => {
+test.describe('Stylist chat approval executes one effect over one AG-UI run @regression @full-stack', () => {
   // Each attempt spends one real VTO generation and one approval: a failed attempt must not be
   // repeated automatically; a leftover is resolved by the reconcile operation within its bound.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
   test('accepts one approval and executes exactly one effect', async ({ page }) => {
-    // The bound covers the approval card, the decision, the run's terminal status and the
-    // teardown's own generation wait; it is a ceiling on the platform's convergence, not a
-    // latency SLA.
+    // The bound covers the park, the journal tail's keepalive window, the reload and its cold
+    // rebuild, the continuation, the run's terminal status and the teardown's own generation
+    // wait; it is a ceiling on the platform's convergence, not a latency SLA.
     test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -704,52 +1056,210 @@ test.describe('Stylist chat approval executes one effect @regression @full-stack
     captured.push({ kind: 'outfit', id: outfit.id });
 
     await openStylist(page);
-    const turn = await sendTryOnTurn(page, agentOrigin);
-    expect(turn.chatStatus, 'the chat turn must be accepted as a stream').toBe(200);
-    expect(turn.clientRequestId, 'the Client must send a client request id for its turn').toBeTruthy();
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    try {
+      // ---- The park: one protocol run, closed by an interrupting finish. --------------------
+      const park = await chatTurnFrom(
+        page,
+        agentOrigin,
+        async () => {
+          await page.getByLabel('Chat message').fill(TRY_ON_SENTENCE);
+          // The attempt's first paid-capable step: the guard refuses a write outside the
+          // protected main Beta dispatch before the turn that can spend a credit is sent. It
+          // runs before the response waiter exists, so a refusal cannot leave a waiter behind.
+          assertE2EExecution();
+          await page.getByRole('button', { name: 'Send', exact: true }).click();
+        },
+        'The chat turn the attempt sent',
+      );
+      expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
+      // Proof 1: the stream is one AG-UI run, `RUN_STARTED` … terminator, with no `id: <seq>`
+      // frame and no `[DONE]`.
+      expectWellFormedAguiStream(park.stream, 'The parked protocol run');
+      // Proof 2a: the protocol run ends with `RUN_FINISHED` whose outcome is the interrupt,
+      // and `interrupts[]` names the public approval id.
+      const parked = expectInterruptingPark(park.stream, 'The parked protocol run');
+      const interrupt = parked.interrupts[0];
+      expect(parked.interrupts, 'the park names exactly one open approval').toHaveLength(1);
 
-    const rendered = await readRenderedApproval(page, serviceUrl, headers);
-    await approveOnce(page, agentOrigin, rendered);
+      const rendered = await readRenderedApproval(page, serviceUrl, headers);
+      // The card the stream rendered is the interrupt the wire named: one identity, not two.
+      expect(rendered.approvalId, 'the card is keyed by the public interrupt id the wire carried')
+        .toBe(interrupt.id);
+      expect(rendered.runId, 'the approvals row names the run the stream started')
+        .toBe(parked.identity.durableRunId);
 
-    const run = await waitForAgentRunTerminal(page.request, serviceUrl, headers, rendered.runId, {
-      timeout: AGENT_RUN_TERMINAL_WAIT_MS,
-      description: 'The approved run must reach a terminal status',
-    });
-    // The attempt's generation list is read, and every observed row captured, before any
-    // assertion can throw: on a red result the teardown must still dispose of the rows and their
-    // objects, and a finish-shape failure must not leave them behind.
-    const generations = await listGenerations(page, serviceUrl, headers);
-    for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
-    expect(run.status, 'an approved tool call that succeeded ends the run as a success').toBe('succeeded');
-    // The approval interrupts the stream, so the run's own event page carries two `finish`
-    // frames: the park's `waiting_approval`, then the resumed tail's terminal `succeeded`. The
-    // resumed drive writes the terminal row before the bridge appends its `finish` chunk, so a
-    // page read at the instant the run turns terminal can miss that last event; the statuses are
-    // therefore read through a bounded poll, not from this snapshot. Its returned page is the
-    // one whose `error` frames are asserted below.
-    const finished = await waitForRunFinishStatuses(
-      page.request,
-      serviceUrl,
-      headers,
-      rendered.runId,
-      ['waiting_approval', 'succeeded'],
-      { description: 'The approval stream must publish its park and terminal finish frames' },
-    );
-    expect(runEventsOfKind(finished, 'error'), 'a succeeded run carries no error frame').toHaveLength(0);
+      // ---- The journal: the same rail, and the specialist's one subagent pair. -------------
+      const parkedPage = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => !candidate.terminal && candidate.events.length > 0, {
+          timeout: AGENT_APPROVAL_ROW_WAIT_MS,
+          description: 'The parked run must be readable through its own journal',
+        });
+      const parkedEvents = wireEventsOf(parkedPage);
+      const parkedRuns = protocolRunsOf(rendered.runId, parkedEvents);
+      expect(parkedRuns, 'the parked run holds exactly one protocol run so far').toHaveLength(1);
+      expect(parkedRuns[0].threadId, 'the journal names the same AG-UI thread the stream did')
+        .toBe(parked.identity.threadId);
+      expect(parkedRuns[0].attempt, 'the journal names the same invocation the stream did')
+        .toBe(parked.identity.attempt);
+      // The journal is the same events the stream carried, in the same order: the replay a
+      // reattach reads is the answer the person already saw.
+      expect(parkedEvents.map((event) => event.type), 'the journal replays the streamed events in order')
+        .toEqual(park.stream.events.map((event) => event.type));
+      expect(
+        parkedEvents.map((event) => event.seq),
+        'every event carries its own journal position in metadata.anywear.seq',
+      ).toEqual(park.stream.events.map((event) => event.seq));
+      // Proof 3: one specialist invocation, one balanced `SUBAGENT_STARTED`/`_FINISHED` pair,
+      // and no subagent open at the protocol run's terminator.
+      expectSubagentProjection(parkedRuns, 'The parked protocol run');
 
-    // Exactly one effect, read from the Service's own system of record: one generation row for
-    // the attempt, one credit below the attempt's baseline, and one row on the attempt's own
-    // outfit. Never two.
-    expect(generations.total, 'the approved tool call executes exactly one effect').toBe(1);
-    expect(generations.generations).toHaveLength(1);
-    expect(await dailyCredits(page, serviceUrl, headers), 'exactly one credit is spent by the attempt')
-      .toBe(baselineCredits - 1);
-    const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
-    expect(outfitAfter.generationCount, 'the attempt\'s one outfit gains exactly one generation row').toBe(1);
-    expect(outfitAfter.wearableItems.map((item) => item.id)).toEqual([garment.id]);
+      // ---- The journal's transport: keepalive and warm reattach. --------------------------
+      // Proof 4: the stream is still open while the run is parked, and the bridge must keep it
+      // inside the platform's 60 s idle windows with a transport comment.
+      const keepalives = await observeJournalKeepalives({
+        url: agentURLOf(serviceUrl, `/runs/${encodeURIComponent(rendered.runId)}/events?after_seq=${parkedEvents[parkedEvents.length - 1].seq}`),
+        headers,
+        observeMs: AGENT_KEEPALIVE_OBSERVE_MS,
+        wantKeepalives: 2,
+      });
+      expectKeepalive(keepalives, 'The parked run\'s journal tail');
+      expect(keepalives.events, 'a keepalive is transport, not a replayed protocol event').toEqual([]);
+      expect(keepalives.ended, 'a parked run keeps its journal open until it is resumed').toBe(false);
 
-    // The product assertion stands on its own; teardown runs separately in afterEach.
-    productResult = 'passed';
+      // Proof 5: a reconnect at the position the surface applied replays nothing twice.
+      await expectWarmReattach(
+        page.request,
+        serviceUrl,
+        headers,
+        rendered.runId,
+        parkedEvents,
+        'The warm reattach',
+      );
+
+      // ---- The cold rebuild: `after_seq=0` plus the approvals read, then a covered resume. --
+      const beforeReload = traffic.requests.length;
+      await page.reload();
+      await expect(page.getByLabel('Chat message')).toBeVisible();
+      const journalRead = (request: AgentRequest) => request.method === 'GET'
+        && request.path === `/chat/runs/${rendered.runId}/events`;
+      await expect.poll(
+        () => traffic.requests.slice(beforeReload).filter(journalRead).length,
+        { timeout: REBUILD_READ_WAIT_MS, intervals: [250, 500, 1_000] },
+      ).toBeGreaterThanOrEqual(1);
+      const rebuildTraffic = traffic.requests.slice(beforeReload);
+      // Proof 6a: the rebuild restarts the journal from zero, because no transcript is
+      // persisted locally, and reconciles the pending approvals for its resume coverage.
+      expect(
+        rebuildTraffic.filter(journalRead).map((request) => new URL(request.url).searchParams.get('after_seq')),
+        'the cold rebuild reads the journal from after_seq=0',
+      ).toContain('0');
+      expect(
+        rebuildTraffic.filter((request) => request.method === 'GET' && request.path === '/chat/approvals').length,
+        'the cold rebuild reconciles the pending approvals read',
+      ).toBeGreaterThanOrEqual(1);
+      // Proof 6b: the parked run is repainted, and its interrupt card is offered again — the
+      // surface asks the same question because the journal is the only copy of the answer.
+      const rebuiltCard = page.locator(`[data-approval-id="${rendered.approvalId}"]`);
+      await expect(rebuiltCard, 'the cold rebuild must repaint the parked run\'s interrupt card')
+        .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+      await expect(rebuiltCard).toContainText(APPROVAL_HEADING);
+      await expect(rebuiltCard.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
+      await expect(rebuiltCard.getByRole('button', { name: 'Deny', exact: true })).toBeEnabled();
+      // No duplicated part: the rebuilt transcript renders no more message parts than the
+      // journal's own message snapshot carries. A repaint that applied the stream twice would
+      // render twice as many.
+      const snapshot = snapshotMessagesOf(parkedEvents);
+      expect(
+        await page.locator('[data-message-role="assistant"]').count(),
+        'the repainted transcript renders no more message parts than the journal snapshot carries',
+      ).toBeLessThanOrEqual(snapshot.length);
+
+      // ---- The continuation: one covered `resume[]` on the same thread. --------------------
+      // Proof 2b: the rebuilt card's press is a covered `RunAgentInput.resume[]` on the parked
+      // run's own `threadId`, and the old decision route is never used.
+      const resume = await pressApprove(
+        page,
+        agentOrigin,
+        rebuiltCard,
+        'The continuation the rebuilt card dispatched',
+      );
+      expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(resume.stream, 'The continuation protocol run');
+      const answered = expectCoveredResume(
+        resume,
+        parked.identity.threadId,
+        parked.interrupts,
+        'The continuation',
+      );
+      expect(answered, 'the one open approval is answered by one resolved entry').toHaveLength(1);
+      const [answer] = answered;
+      expect(answer.interruptId, 'the resume answers the interrupt the card was keyed by').toBe(interrupt.id);
+      expect(answer.status, 'an approval press resumes the interrupt as resolved').toBe('resolved');
+      expect(answer.payload, 'the approval answer carries the decision its responseSchema publishes')
+        .toEqual({ decision: 'approve' });
+      const continuedIdentity = protocolIdentityOf(resume.stream, 'The continuation protocol run');
+      expect(continuedIdentity.threadId, 'the continuation reuses the parked run\'s thread').toBe(parked.identity.threadId);
+      expect(continuedIdentity.durableRunId, 'the continuation continues the same durable run').toBe(rendered.runId);
+      expect(continuedIdentity.attempt, 'one resume invocation bumps the durable attempt exactly once')
+        .toBe(parked.identity.attempt + 1);
+      const continuedTerminator = resume.stream.events[resume.stream.events.length - 1];
+      expect(continuedTerminator.type, 'an approved continuation closes its protocol run with a terminator')
+        .toBe('RUN_FINISHED');
+      expect(outcomeTypeOf(continuedTerminator), 'a continued run that finishes states the success outcome').toBe('success');
+
+      // ---- The terminal run, and the effect it produced. ----------------------------------
+      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The approved run must reach its terminal status with its terminator committed',
+        });
+      // The attempt's generation list is read, and every observed row captured, before any
+      // assertion can throw: on a red result the teardown must still dispose of the rows and
+      // their objects, and a wire-shape failure must not leave them behind.
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+      expect(run.status, 'an approved tool call that succeeded ends the run as a success').toBe('succeeded');
+
+      const terminalEvents = wireEventsOf(run);
+      const terminalRuns = protocolRunsOf(rendered.runId, terminalEvents);
+      expect(terminalRuns, 'one park and one continuation are exactly two protocol runs').toHaveLength(2);
+      expect(terminalRuns[0].terminator.type, 'the parked protocol run ended with a finish').toBe('RUN_FINISHED');
+      expect(outcomeTypeOf(terminalRuns[0].terminator), 'the parked protocol run ended on the interrupt').toBe('interrupt');
+      expect(terminalRuns[1].terminator.type, 'the continuation ended with its own finish').toBe('RUN_FINISHED');
+      expect(outcomeTypeOf(terminalRuns[1].terminator), 'the continuation closed the run successfully').toBe('success');
+      expect(
+        terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
+        'a succeeded run carries no RUN_ERROR frame',
+      ).toHaveLength(0);
+      // Proof 3, over the whole run: the resumed invocation may re-project the same child, and
+      // no invocation may leave it open at its terminator.
+      expectSubagentProjection(terminalRuns, 'The terminal run');
+      // Proof 2c: nothing ever posted to the deleted decision route, and it answers 404.
+      expect(
+        traffic.requests.filter((request) => request.method === 'POST' && request.path.startsWith('/chat/approvals/')),
+        'nothing may post to the deleted POST /chat/approvals/{id}',
+      ).toEqual([]);
+      const deleted = await postDeletedApprovalDecision(page.request, serviceUrl, headers, rendered.approvalId);
+      expect(deleted.status, 'POST /chat/approvals/{id} must not exist: resume[] is the only decision ingress').toBe(404);
+
+      // Proof 7: exactly one effect, read from the Service's own system of record: one
+      // generation row for the attempt, one credit below the attempt's baseline, and one row on
+      // the attempt's own outfit. Never two.
+      expect(generations.total, 'the approved tool call executes exactly one effect').toBe(1);
+      expect(generations.generations).toHaveLength(1);
+      expect(await dailyCredits(page, serviceUrl, headers), 'exactly one credit is spent by the attempt')
+        .toBe(baselineCredits - 1);
+      const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
+      expect(outfitAfter.generationCount, 'the attempt\'s one outfit gains exactly one generation row').toBe(1);
+      expect(outfitAfter.wearableItems.map((item) => item.id)).toEqual([garment.id]);
+
+      // The product assertion stands on its own; teardown runs separately in afterEach.
+      productResult = 'passed';
+    } finally {
+      traffic.stop();
+    }
   });
 });
 
@@ -799,8 +1309,19 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     captured.push({ kind: 'outfit', id: outfit.id });
 
     await openStylist(page);
-    const turn = await sendTryOnTurn(page, agentOrigin);
-    expect(turn.chatStatus, 'the chat turn must be accepted as a stream').toBe(200);
+    const park = await chatTurnFrom(
+      page,
+      agentOrigin,
+      async () => {
+        await page.getByLabel('Chat message').fill(TRY_ON_SENTENCE);
+        assertE2EExecution();
+        await page.getByRole('button', { name: 'Send', exact: true }).click();
+      },
+      'The chat turn the drill sent',
+    );
+    expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
+    expectWellFormedAguiStream(park.stream, 'The drill\'s parked protocol run');
+    const parked = expectInterruptingPark(park.stream, 'The drill\'s parked protocol run');
 
     const rendered = await readRenderedApproval(page, serviceUrl, headers);
 
@@ -811,10 +1332,13 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     expect(observation.lastStatus).toBe('RUNNING');
     expect(observation.startedAt).toBeTruthy();
 
-    await approveOnce(page, agentOrigin, rendered);
+    const resume = await pressApprove(page, agentOrigin, rendered.card, 'The drill\'s continuation');
+    expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
+    expectCoveredResume(resume, parked.identity.threadId, parked.interrupts, 'The drill\'s continuation');
+    const resumeIdentity = protocolIdentityOf(resume.stream, 'The drill\'s continuation');
 
-    // The stop goes out immediately after the 202, on the task observed while the run was
-    // parked — no re-listing, so the stop cannot lose a race with discovery.
+    // The stop goes out immediately after the continuation is accepted, on the task observed
+    // while the run was parked — no re-listing, so the stop cannot lose a race with discovery.
     await stopAgentTask(ecs, observation, stopReason);
     const stopped = await waitForStoppedAgentTask(ecs, observation, stopReason, {
       timeout: AGENT_TASK_STOPPED_WAIT_MS,
@@ -826,24 +1350,31 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     expect(stopped.stoppedReason ?? '', 'the stopped task carries the drill\'s own reason').toContain(stopReason);
 
     // From the stop, the legitimate recovery is the first eligible sweep after lease expiry: at
-    // most 60 s of remaining lease + 15 s to the next pass + one drive, asserted at 180 s. A run
-    // that settles with no `run_recovered` fact means the drive finished before the stop landed;
+    // most 60 s of remaining lease + 15 s to the next pass + one drive, asserted at 180 s. The
+    // sweep's claim is observable on the wire because every invocation's protocol run id is
+    // `${durableRunId}#${attempt}` and the claim bumps the attempt (`chat.runs.attempt` is bumped
+    // by every invocation, so a re-driven run opens a terminator at a higher attempt). A run that
+    // settles without a higher-attempt invoke means the drive finished before the stop landed;
     // the poll throws that named "kill window was missed" failure at its first observation, with
     // the task's stop evidence attached, instead of waiting out the bound.
     const settled = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId, async (candidate) => {
-      const recovered = runRecoveredFacts(candidate);
+      const scan = scanInvocations(candidate.runId, wireEventsOf(candidate));
+      const recovered = scan.closed.filter((invocation) => invocation.attempt > resumeIdentity.attempt);
+      const stillOpen = scan.open.filter((invocation) => invocation.attempt > resumeIdentity.attempt);
       if (recovered.length > 1) {
         await captureGenerations();
         throw new AgentWaitFailure(
-          `The killed run ${rendered.runId} carries ${recovered.length} run_recovered facts; exactly one recovery is expected`,
+          `The killed run ${rendered.runId} carries ${recovered.length} recovered invocations (attempts `
+          + `${recovered.map((invocation) => invocation.attempt).join(', ')}); exactly one recovery is expected`,
         );
       }
-      if (recovered.length === 1 && (candidate.terminal || candidate.status === 'awaiting_grant')) return true;
-      if (candidate.terminal || (candidate.status !== 'running' && candidate.status !== 'waiting_children')) {
+      if (recovered.length === 1 && stillOpen.length === 0) return true;
+      if (candidate.terminal) {
         await captureGenerations();
+        const lastAttempt = scan.closed[scan.closed.length - 1]?.attempt ?? 'unread';
         throw new AgentWaitFailure(
-          `The kill window was missed: the run settled ${candidate.status} before the stop produced a recovery. `
-          + await missedKillWindowEvidence(ecs),
+          `The kill window was missed: the run settled ${candidate.status} at attempt ${lastAttempt} `
+          + 'before the stop produced a recovery. ' + await missedKillWindowEvidence(ecs),
         );
       }
       return false;
@@ -855,21 +1386,21 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     // The settled run can own the effect, and the assertions below — including the replacement
     // check and the wake path — must not leave it unregistered on a red result.
     await captureGenerations();
-    const recovered = runRecoveredFacts(settled);
-    expect(recovered, 'the recovery scan claims the expired lease exactly once').toHaveLength(1);
-    expect(['running', 'waiting_children'], 'the claimed lease held a live run, so the stop landed inside it')
-      .toContain(recovered[0].previousStatus);
-    // The requirement's status class is exactly "terminal or `awaiting_grant`": every settled
-    // status is written by one statement that clears the lease in the same row, so this is also
-    // the proof that no lease lingers. It is deliberately not narrowed to a success status — the
-    // recovery claim is carried by the single `run_recovered` fact above, this released lease and
-    // the unchanged one effect below, not by the run's choice of terminal outcome.
-    expect(settled.status === 'awaiting_grant' || settled.terminal, 'the settled run holds no lease')
-      .toBe(true);
+    const settledScan = scanInvocations(rendered.runId, wireEventsOf(settled));
+    const recoveredRuns = settledScan.closed.filter((invocation) => invocation.attempt > resumeIdentity.attempt);
+    expect(recoveredRuns, 'the recovery scan claims the expired lease exactly once').toHaveLength(1);
+    const recovered = recoveredRuns[0];
+    const recoveredTerminator = recovered.terminator;
+    expect(recovered.attempt, 'one recovery claim bumps the durable attempt exactly once')
+      .toBe(resumeIdentity.attempt + 1);
+    // No invocation that closed may leave a subagent open at its terminator. The killed
+    // invocation is deliberately out of scope: it answered nobody, which is the fault the drill
+    // injects and the recovery scan exists to heal.
+    expectSubagentProjection(settledScan.closed, 'The recovered run');
 
     // The fault was a task death the service healed from, not the agent being taken out of
     // service: ECS must run a replacement task. This is checked before any wake, because the
-    // wake's re-post needs the replacement task serving the service.
+    // wake's run input needs the replacement task serving the service.
     const replacement = await waitForReplacementAgentTask(ecs, observation.taskArn, {
       timeout: AGENT_TASK_REPLACEMENT_WAIT_MS,
       description: 'The agent service must show a replacement RUNNING task',
@@ -879,36 +1410,42 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
 
     // One effect, unchanged across the recovery: the Service's own reads are the system of
     // record, not the agent's receipts or a frame count. The effect may not exist yet: the
-    // corrected window allows the kill to land before the tool call, and a no-token recovered
-    // drive parks `awaiting_grant` before dispatch, so the wake below executes the first effect.
-    // Either outcome reads and captures every observed row before asserting, so a red result is
-    // still disposable.
-    if (settled.status === 'awaiting_grant') {
-      // A run that parks for a fresh user token is woken by re-posting the same client request
-      // id, and the wake re-targets the non-committed receipt under the new run token, so the
-      // attempt still executes exactly one effect.
-      if (!turn.clientRequestId) {
-        throw new AgentTaskRefusal(
-          'The recovered run parked awaiting_grant but the attempt did not capture the client request id the Client '
-          + 'sent, so the run cannot be woken through its own replay path',
-        );
-      }
-      const clientRequestId = turn.clientRequestId;
+    // corrected window allows the kill to land before the tool call, and the sweeper holds no
+    // user token, so a recovered drive that needs the Service parks `awaiting_grant` through the
+    // one ingress ADR-0045 §5 keeps: a covered `resume[]` on the same thread. Either outcome
+    // reads and captures every observed row before asserting, so a red result is still
+    // disposable.
+    const recoveredInterrupts = recoveredTerminator.type === 'RUN_FINISHED'
+      ? interruptsOf(recoveredTerminator)
+      : [];
+    if (recoveredInterrupts.length > 0) {
+      // A run that parks for a fresh user token is woken by a new protocol run on the same
+      // thread whose `resume[]` answers the authorization interrupt, and the wake re-targets the
+      // non-committed receipt under the new run token, so the attempt still executes one effect.
+      expect(outcomeTypeOf(recoveredTerminator), 'a recovered park closes its protocol run with the interrupt outcome')
+        .toBe('interrupt');
+      const grants = recoveredInterrupts.filter((interrupt) => interrupt.reason === AUTHORIZATION_INTERRUPT_REASON);
+      expect(grants, 'a token-less recovery parks on the authorization interrupt, not on a fresh approval')
+        .toHaveLength(recoveredInterrupts.length);
       // The wake can commit the first effect before any of its assertions run, so the attempt's
       // rows are registered when the wake returns and again if it fails; the status assertion
       // follows the capture.
       const advanced = await (async () => {
         try {
-          const wakeStatus = await replayChatTurn(page.request, serviceUrl, headers, {
-            id: clientRequestId,
-            ...(turn.conversationId === undefined ? {} : { conversationId: turn.conversationId }),
+          const wakeStatus = await postRunAgentInput(page.request, serviceUrl, headers, {
+            threadId: parked.identity.threadId,
             messages: [{ role: 'user', content: TRY_ON_SENTENCE }],
+            resume: grants.map((interrupt) => ({
+              interruptId: interrupt.id,
+              status: 'resolved',
+              payload: {},
+            })),
           }, AGENT_RUN_TERMINAL_WAIT_MS);
-          expect(wakeStatus, 'the wake must be accepted as the run\'s own replay stream').toBe(200);
+          expect(wakeStatus, 'the wake must be accepted as a new protocol run on the same thread').toBe(200);
           return await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
             (candidate) => candidate.terminal, {
               timeout: GRANT_WAKE_WAIT_MS,
-              description: 'The parked run must advance after the wake re-posts its turn',
+              description: 'The parked run must advance after the wake resumes its grant interrupt',
             });
         } finally {
           await captureGenerations();
@@ -941,7 +1478,7 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
   });
 });
 
-test.describe('Stylist chat survives a refused tool call with no effect @regression @full-stack', () => {
+test.describe('Stylist chat records a refused tool call with no effect @regression @full-stack', () => {
   // One VTO-capable turn and one approval per attempt; no automatic retry.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
@@ -965,22 +1502,26 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
     const outfit = await saveOneOutfit(page, serviceJson, garment);
     captured.push({ kind: 'outfit', id: outfit.id });
 
+    await openStylist(page);
     // Every chat response of this attempt is recorded, so "no 5xx" is asserted over the whole
     // scene rather than over the one step that happens to be checked. The recorder is scoped to
     // the agent's own `/chat` paths on the shared origin, so an unrelated Service read on that
     // same origin cannot make the assertion red.
-    const agentResponses: { method: string; path: string; status: number }[] = [];
-    const recordAgentResponse = (response: Response) => {
-      const url = new URL(response.url());
-      if (url.origin !== agentOrigin) return;
-      if (url.pathname !== '/chat' && !url.pathname.startsWith('/chat/')) return;
-      agentResponses.push({ method: response.request().method(), path: url.pathname, status: response.status() });
-    };
-    page.on('response', recordAgentResponse);
+    const traffic = recordAgentTraffic(page, agentOrigin);
     try {
-      await openStylist(page);
-      const turn = await sendTryOnTurn(page, agentOrigin);
-      expect(turn.chatStatus, 'the chat turn must be accepted as a stream').toBe(200);
+      const park = await chatTurnFrom(
+        page,
+        agentOrigin,
+        async () => {
+          await page.getByLabel('Chat message').fill(TRY_ON_SENTENCE);
+          assertE2EExecution();
+          await page.getByRole('button', { name: 'Send', exact: true }).click();
+        },
+        'The refused scene\'s chat turn',
+      );
+      expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(park.stream, 'The refused scene\'s parked protocol run');
+      const parked = expectInterruptingPark(park.stream, 'The refused scene\'s parked protocol run');
 
       const rendered = await readRenderedApproval(page, serviceUrl, headers);
 
@@ -1001,61 +1542,72 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
         .toEqual([garment.id]);
       expect(outfitBeforeDecision.generationCount, 'the outfit has no generation before the decision').toBe(0);
 
-      await approveOnce(page, agentOrigin, rendered);
+      const resume = await pressApprove(page, agentOrigin, rendered.card, 'The refused scene\'s continuation');
+      expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(resume.stream, 'The refused scene\'s continuation protocol run');
+      expectCoveredResume(resume, parked.identity.threadId, parked.interrupts, 'The refused scene\'s continuation');
 
       // The refusal is observed within 15 s of the decision: a 4xx short-circuits the agent's
-      // retry, so no retry window is asserted.
-      await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
-        (candidate) => runEventsOfKind(candidate, 'tool-output-error').length === 1, {
+      // retry, so no retry window is asserted. On the AG-UI wire a tool error is a
+      // `TOOL_CALL_RESULT` whose bounded content carries `{"error":"…"}` — there is no separate
+      // tool-error event and no `RUN_ERROR`.
+      const refused = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => wireEventsOf(candidate).filter((event) => toolResultErrorOf(event) !== undefined).length === 1, {
           timeout: AGENT_TOOL_FAILURE_WAIT_MS,
-          description: 'The refused tool call must be recorded as a tool error on the run\'s own stream',
+          description: 'The refused tool call must be recorded as one tool result on the run\'s own stream',
         });
 
-      const run = await waitForAgentRunTerminal(page.request, serviceUrl, headers, rendered.runId, {
-        timeout: AGENT_RUN_TERMINAL_WAIT_MS,
-        description: 'The run with a refused tool call must reach a terminal status',
-      });
-      // Capture any observed generation row before a stream assertion can throw, for the same
+      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The run with a refused tool call must reach a terminal status with its terminator committed',
+        });
+      // Capture any observed generation row before a wire assertion can throw, for the same
       // reason as the approval scene: a red result must still be disposed of by the teardown.
       // The arrangement expects none.
       const generations = await listGenerations(page, serviceUrl, headers);
       for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
       expect(run.status, 'a refused tool call ends the run as a recorded tool failure, not as a failure')
         .toBe('succeeded_with_tool_errors');
-      expect(runEventsOfKind(run, 'tool-output-error'), 'the stream carries exactly one tool error').toHaveLength(1);
+
+      const terminalEvents = wireEventsOf(run);
+      const terminalRuns = protocolRunsOf(rendered.runId, terminalEvents);
+      expect(terminalRuns, 'one park and one continuation are exactly two protocol runs').toHaveLength(2);
+      expect(
+        terminalRuns.map((candidate) => statusOfTerminator(candidate.terminator)),
+        'the refusal scene publishes its park and then its terminal tool-error status',
+      ).toEqual(['waiting_approval', 'succeeded_with_tool_errors']);
+      expect(
+        terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
+        'the refused tool call is not rendered as a failed stream',
+      ).toHaveLength(0);
+      expectSubagentProjection(terminalRuns, 'The refused run');
+
       // The tool error must be the deployed Service's own answer, not the Agent's own pre-flight
       // path: the outfit is resolved at dispatch time, so nothing resolved would surface as
       // `no_saved_outfit` and never reach the Service. `ServiceCallError` builds the Service's
       // answer as exactly `the Service answered <status>`, so that shape is what proves the
       // refusal came from a tool call the deployed Service answered.
-      const toolErrorTexts = runErrorTextsOfKind(run, 'tool-output-error');
-      expect(toolErrorTexts, 'the one tool error carries the text the Agent wrote for it').toHaveLength(1);
-      expect(toolErrorTexts[0], 'the tool error is the deployed Service\'s own refusal')
-        .toMatch(/^the Service answered 4\d{2}$/);
-      expect(toolErrorTexts[0], 'the refusal is not the Agent\'s no-saved-outfit answer, which never reaches the Service')
+      const refusalEvents = wireEventsOf(refused).filter((event) => toolResultErrorOf(event) !== undefined);
+      expect(refusalEvents, 'the stream carries exactly one refused tool result').toHaveLength(1);
+      const toolError = toolResultErrorOf(refusalEvents[0]) ?? '';
+      expect(toolError, 'the tool error is the deployed Service\'s own refusal').toMatch(/^the Service answered 4\d{2}$/);
+      expect(toolError, 'the refusal is not the Agent\'s no-saved-outfit answer, which never reaches the Service')
         .not.toContain('no saved outfit');
-      // The approval interrupts the stream, so the refused run's event page also carries two
-      // `finish` frames: the park's `waiting_approval`, then the resumed tail's terminal
-      // `succeeded_with_tool_errors`. As in the approval scene the terminal row is written before
-      // the bridge appends its `finish` chunk, so the statuses are read through a bounded poll.
-      const finished = await waitForRunFinishStatuses(
-        page.request,
-        serviceUrl,
-        headers,
-        rendered.runId,
-        ['waiting_approval', 'succeeded_with_tool_errors'],
-        { description: 'The refused stream must publish its park and terminal finish frames' },
-      );
-      expect(runEventsOfKind(finished, 'error'), 'the refused tool call is not rendered as a failed stream').toHaveLength(0);
+      const refusalCallId = textOf(refusalEvents[0].payload.toolCallId);
+      expect(refusalCallId, 'the refused result names the tool call it belongs to').toBeTruthy();
+      expect(
+        toolCallIdsOf(wireEventsOf(refused), 'TOOL_CALL_RESULT'),
+        'the run carries one tool result, and it is the refused call',
+      ).toEqual([refusalCallId]);
 
-      // The Client's own surface: the tool card of the same call shows the failure, and no
-      // danger banner claims the reply failed.
-      const toolCard = page.locator('[data-tool-call-id]');
+      // The Client's own surface: the tool card of the same call carries the Service's refusal,
+      // and no danger banner claims the reply failed.
+      const toolCard = page.locator(`[data-tool-call-id="${refusalCallId}"]`);
       await expect(toolCard, 'the tool call renders one card').toHaveCount(1);
-      await expect(toolCard).toContainText('start_vto');
-      await expect(toolCard).toContainText(TOOL_FAILURE_LABEL);
-      expect(await toolCard.getAttribute('data-tool-call-id'), 'the card is the tool call the stream failed')
-        .toBe(runToolCallIdsOfKind(run, 'tool-output-error')[0]);
+      await expect(toolCard).toContainText(APPROVAL_TOOL);
+      await expect(toolCard, 'the card carries the Service\'s refusal text').toContainText(toolError);
       await expect(page.getByRole('alert'), 'no danger banner stands in for the recorded tool failure').toHaveCount(0);
 
       // No effect: the attempt's read shows no generation row, no credit movement and no row on
@@ -1068,20 +1620,26 @@ test.describe('Stylist chat survives a refused tool call with no effect @regress
       expect(outfitAfter.generationCount, 'the refusal writes no generation row for the outfit').toBe(0);
 
       // Every chat write and read of the attempt answered 2xx, and the three agent calls the
-      // scene depends on happened exactly the way the design states them.
-      const nonSuccess = agentResponses.filter((entry) => entry.status < 200 || entry.status >= 300);
+      // scene depends on happened exactly the way the design states them: one turn, one
+      // continuation carrying `resume[]`, and at least one journal read.
+      const nonSuccess = traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300);
       expect(nonSuccess, 'every chat response of the attempt must be 2xx').toEqual([]);
-      expect(agentResponses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
-        'one chat turn, accepted as a stream').toHaveLength(1);
-      expect(agentResponses.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
-        'one decision, accepted exactly once').toHaveLength(1);
-      expect(agentResponses.filter((entry) => entry.method === 'GET' && entry.path.startsWith('/chat/runs/')).length,
+      expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
+        'one turn and one continuation, both accepted as a stream').toHaveLength(2);
+      expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
+        'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
+      expect(traffic.responses.filter((entry) => entry.method === 'GET' && entry.path.startsWith('/chat/runs/')).length,
         'the Client re-reads the run it decided').toBeGreaterThanOrEqual(1);
-    } finally {
-      page.off('response', recordAgentResponse);
-    }
 
-    // The product assertion stands on its own; teardown runs separately in afterEach.
-    productResult = 'passed';
+      // The deleted route answers 404 in this scene too: the ingress a refusal scene must not
+      // depend on is gone for every scenario, not only the one that asserts it first.
+      const deleted = await postDeletedApprovalDecision(page.request, serviceUrl, headers, rendered.approvalId);
+      expect(deleted.status, 'POST /chat/approvals/{id} must not exist').toBe(404);
+
+      // The product assertion stands on its own; teardown runs separately in afterEach.
+      productResult = 'passed';
+    } finally {
+      traffic.stop();
+    }
   });
 });
