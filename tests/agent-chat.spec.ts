@@ -1705,17 +1705,19 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
       expect(outfitAfter.generationCount, 'the refusal writes no generation row for the outfit').toBe(0);
 
-      // Every chat write and read of the attempt answered 2xx, and the three agent calls the
-      // scene depends on happened exactly the way the design states them: one turn, one
-      // continuation carrying `resume[]`, and at least one journal read.
+      // Every chat write and read of the attempt answered 2xx, and the two agent calls the scene
+      // depends on happened exactly the way the design states them: one turn, and one continuation
+      // carrying `resume[]`.
       const nonSuccess = traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300);
       expect(nonSuccess, 'every chat response of the attempt must be 2xx').toEqual([]);
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
         'one turn and one continuation, both accepted as a stream').toHaveLength(2);
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
         'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
-      expect(traffic.responses.filter((entry) => entry.method === 'GET' && entry.path.startsWith('/chat/runs/')).length,
-        'the Client re-reads the run it decided').toBeGreaterThanOrEqual(1);
+      // No journal read is expected after this decision. The scene decides on a live park, so the
+      // Client submits `resume[]` through the runtime and applies the continuation stream; a
+      // journal read is the reconnect and cold-rebuild behaviour (`stylist_chat_frontend.md` §4.2
+      // ApprovalCard and §6.1 warm reattach and cold rebuild), not a post-decision one.
 
       // The deleted route answers 404 in this scene too: the ingress a refusal scene must not
       // depend on is gone for every scenario, not only the one that asserts it first.
