@@ -110,9 +110,11 @@ import {
  *    then requires the Client's continuation to be a `RunAgentInput` whose `resume[]` covers
  *    that id on the same `threadId`; the deleted `POST /chat/approvals/{id}` is proved absent by
  *    a direct read that must answer `404`, and the page is proved never to post to it.
- * 3. *One `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair* — the approval scene's journal page must
- *    carry a balanced subagent triple for one `subagentRunId` (the durable `chat.child_runs.id`)
- *    and no subagent may be left open at any protocol run's terminator.
+ * 3. *One `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair* — the approval scene sends one wardrobe
+ *    question, whose journal page must carry a balanced subagent triple for one `subagentRunId`
+ *    (the durable `chat.child_runs.id`). The scene's try-on runs carry none: the planner answers
+ *    a try-on sentence with `start_vto` and dispatches no specialist, so no invocation may be
+ *    open at any protocol run's terminator and no subagent fact may appear in a try-on journal.
  * 4. *A keepalive inside the 60 s idle windows* — the approval scene holds the parked run's
  *    journal open as an SSE tail and requires a `: anywear-keepalive` comment inside the window.
  * 5. *A warm reattach by `metadata.anywear.seq`* — the approval scene reconnects at the position
@@ -150,6 +152,18 @@ const uploadFixture = fileURLToPath(new URL('./fixtures/dummy.png', import.meta.
  * scenario naming it rather than turn into a skip.
  */
 const TRY_ON_SENTENCE = 'Please try on the outfit I saved.';
+
+/**
+ * The wardrobe question the planner routes to the declared specialist.
+ *
+ * The same regex decides this: the try-on alternatives above are tested first, and a sentence
+ * that matches none of them but matches `/衣柜|穿什么|搭配|推荐|outfit|wardrobe|wear/` becomes
+ * `{kind: 'specialists'}` for every registered name, which is the one branch that dispatches a
+ * child and so the one run that carries a `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair. This
+ * sentence matches the specialist branch through `wear` and contains no try-on alternative, so
+ * it dispatches `wardrobe_scout` instead of `start_vto`.
+ */
+const WARDROBE_QUESTION = 'What should I wear for a rainy date?';
 
 /** The specialist the supervisor's fixed registry declares, and the child run it projects. */
 const WARDROBE_SCOUT = 'wardrobe_scout';
@@ -750,6 +764,10 @@ function expectCoveredResume(
  * terminator. Only closed invocations are in scope, because a killed invocation has no
  * terminator to be open at — which is exactly why the recovery scene asserts this over the
  * invocations that did close.
+ *
+ * This is asserted on the approval scene's wardrobe question, the file's one real specialist
+ * invocation; a try-on run dispatches no specialist, so `expectNoSubagentProjection` is its
+ * truthful counterpart.
  */
 function expectSubagentProjection(runs: readonly ProtocolRun[], description: string): void {
   const events = runs.flatMap((run) => run.events);
@@ -771,6 +789,25 @@ function expectSubagentProjection(runs: readonly ProtocolRun[], description: str
       `${description}: no subagent may be left open at the terminator of ${run.runId}`,
     ).toEqual([]);
   }
+}
+
+/**
+ * Assert proof 3's negative half: a run that dispatches no specialist carries no subagent fact.
+ *
+ * `createRegistryPlanner` (`AnyWear-Agent` `src/graph/types.ts`) answers a try-on sentence with
+ * `{kind: 'start_vto'}` before its wardrobe/outfit branch is reached, so a try-on run registers
+ * no `chat.child_runs` row and the bridge projects no `SUBAGENT_*` event into its journal. This
+ * is the truthful assertion for those runs: a pair asserted there would be a claim the planner
+ * never makes. The pair is proved on the wardrobe turn instead, which is a real specialist
+ * invocation.
+ */
+function expectNoSubagentProjection(runs: readonly ProtocolRun[], description: string): void {
+  const facts = subagentFactsOf(runs.flatMap((run) => run.events));
+  expect(
+    facts,
+    `${description}: a try-on run dispatches no specialist — the planner answers a try-on sentence with start_vto — `
+    + 'so it carries no SUBAGENT_STARTED/SUBAGENT_FINISHED pair and no subagent fact at all',
+  ).toHaveLength(0);
 }
 
 /**
@@ -1058,6 +1095,41 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
+      // ---- The specialist: one wardrobe question, one balanced subagent pair. --------------
+      // The park below is a try-on run, and `createRegistryPlanner` answers a try-on sentence
+      // with `{kind: 'start_vto'}` before it ever reaches its wardrobe/outfit branch, so that
+      // run dispatches no specialist and carries no `SUBAGENT_*` fact. This turn is the scene's
+      // one real specialist invocation, and it is where proof 3 is asserted rather than claimed
+      // of a try-on run.
+      const wardrobe = await chatTurnFrom(
+        page,
+        agentOrigin,
+        async () => {
+          await page.getByLabel('Chat message').fill(WARDROBE_QUESTION);
+          // The guard also precedes this chat turn: no agent run starts outside the protected
+          // main Beta dispatch. It runs before the response waiter exists, so a refusal cannot
+          // leave a waiter behind.
+          assertE2EExecution();
+          await page.getByRole('button', { name: 'Send', exact: true }).click();
+        },
+        'The wardrobe turn the attempt sent',
+      );
+      expect(wardrobe.status, 'the wardrobe turn must be accepted as a stream').toBe(200);
+      // The stream's own `RUN_STARTED` names the durable run whose journal proves the pair, so
+      // the read below addresses the run this turn created rather than a second one.
+      const wardrobeIdentity = protocolIdentityOf(wardrobe.stream, 'The wardrobe protocol run');
+      const wardrobePage = await waitForAgentRunPage(page.request, serviceUrl, headers, wardrobeIdentity.durableRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0, {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The wardrobe run must reach its terminal status',
+        });
+      const wardrobeEvents = wireEventsOf(wardrobePage);
+      const wardrobeRuns = protocolRunsOf(wardrobeIdentity.durableRunId, wardrobeEvents);
+      expect(wardrobeRuns, 'the wardrobe turn holds exactly one protocol run').toHaveLength(1);
+      // Proof 3: the one real specialist invocation projects one `SUBAGENT_STARTED`/`_FINISHED`
+      // pair, and the child run it names is the durable `chat.child_runs.id`.
+      expectSubagentProjection(wardrobeRuns, 'The wardrobe protocol run');
+
       // ---- The park: one protocol run, closed by an interrupting finish. --------------------
       const park = await chatTurnFrom(
         page,
@@ -1110,9 +1182,10 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         parkedEvents.map((event) => event.seq),
         'every event carries its own journal position in metadata.anywear.seq',
       ).toEqual(park.stream.events.map((event) => event.seq));
-      // Proof 3: one specialist invocation, one balanced `SUBAGENT_STARTED`/`_FINISHED` pair,
-      // and no subagent open at the protocol run's terminator.
-      expectSubagentProjection(parkedRuns, 'The parked protocol run');
+      // Proof 3, on this try-on run: it dispatches no specialist, so its journal carries no
+      // subagent fact and no subagent can be open at its terminator. The pair is proved on the
+      // wardrobe turn above, which is the scene's one specialist invocation.
+      expectNoSubagentProjection(parkedRuns, 'The try-on protocol run');
 
       // ---- The journal's transport: keepalive and warm reattach. --------------------------
       // Proof 4: the stream is still open while the run is parked, and the bridge must keep it
@@ -1233,9 +1306,10 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
         'a succeeded run carries no RUN_ERROR frame',
       ).toHaveLength(0);
-      // Proof 3, over the whole run: the resumed invocation may re-project the same child, and
-      // no invocation may leave it open at its terminator.
-      expectSubagentProjection(terminalRuns, 'The terminal run');
+      // Proof 3, over the whole try-on run: neither the parked nor the resumed invocation
+      // dispatched a specialist, so neither carries a subagent fact. The pair is proved on the
+      // wardrobe turn, before the park.
+      expectNoSubagentProjection(terminalRuns, 'The try-on run');
       // Proof 2c: nothing ever posted to the deleted decision route, and it answers 404.
       expect(
         traffic.requests.filter((request) => request.method === 'POST' && request.path.startsWith('/chat/approvals/')),
@@ -1393,10 +1467,11 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     const recoveredTerminator = recovered.terminator;
     expect(recovered.attempt, 'one recovery claim bumps the durable attempt exactly once')
       .toBe(resumeIdentity.attempt + 1);
-    // No invocation that closed may leave a subagent open at its terminator. The killed
-    // invocation is deliberately out of scope: it answered nobody, which is the fault the drill
-    // injects and the recovery scan exists to heal.
-    expectSubagentProjection(settledScan.closed, 'The recovered run');
+    // This drill sends a try-on sentence too, so no invocation that closed dispatched a
+    // specialist and none may carry a subagent fact. The killed invocation is deliberately out of
+    // scope: it answered nobody, which is the fault the drill injects and the recovery scan exists
+    // to heal. The pair itself is proved on the approval scene's wardrobe turn.
+    expectNoSubagentProjection(settledScan.closed, 'The recovered try-on run');
 
     // The fault was a task death the service healed from, not the agent being taken out of
     // service: ECS must run a replacement task. This is checked before any wake, because the
@@ -1582,7 +1657,10 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
         'the refused tool call is not rendered as a failed stream',
       ).toHaveLength(0);
-      expectSubagentProjection(terminalRuns, 'The refused run');
+      // The refused scene sends a try-on sentence as well, so its park and its continuation
+      // dispatch no specialist and carry no subagent fact. The pair is proved on the approval
+      // scene's wardrobe turn, not here.
+      expectNoSubagentProjection(terminalRuns, 'The refused try-on run');
 
       // The tool error must be the deployed Service's own answer, not the Agent's own pre-flight
       // path: the outfit is resolved at dispatch time, so nothing resolved would surface as
