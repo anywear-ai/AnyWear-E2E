@@ -1220,6 +1220,14 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         () => traffic.requests.slice(beforeReload).filter(journalRead).length,
         { timeout: REBUILD_READ_WAIT_MS, intervals: [250, 500, 1_000] },
       ).toBeGreaterThanOrEqual(1);
+      // The approvals read is issued after the journal stream completes, so this snapshot must
+      // wait for that request: the journal request appears first, and slicing on that signal
+      // alone reads the traffic before the reconcile is issued.
+      await expect.poll(
+        () => traffic.requests.slice(beforeReload)
+          .filter((request) => request.method === 'GET' && request.path === '/chat/approvals').length,
+        { timeout: REBUILD_READ_WAIT_MS, intervals: [250, 500, 1_000] },
+      ).toBeGreaterThanOrEqual(1);
       const rebuildTraffic = traffic.requests.slice(beforeReload);
       // Proof 6a: the rebuild restarts the journal from zero, because no transcript is
       // persisted locally, and reconciles the pending approvals for its resume coverage.
