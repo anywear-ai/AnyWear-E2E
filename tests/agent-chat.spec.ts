@@ -28,6 +28,7 @@ import {
   AGENT_RUN_TERMINAL_WAIT_MS,
   AGENT_TOOL_FAILURE_WAIT_MS,
   APPROVAL_INTERRUPT_REASON,
+  APPROVAL_RESPONSE_SCHEMA,
   AUTHORIZATION_INTERRUPT_REASON,
   AgentWaitFailure,
   AgentWireFailure,
@@ -85,8 +86,10 @@ import {
  * Three deployed scenes prove the claims the gate makes about the stylist chat surface: one
  * approval executes exactly one effect, an agent task killed mid-run recovers with no second
  * effect, and a tool call the deployed Service refuses ends the run as a recorded tool failure
- * with no effect. They drive the deployed Client (`/stylist`, the `Approval needed` interrupt
- * card) and observe the deployed agent through its own public reads (`GET /chat/health`,
+ * with no effect. They drive the deployed Client (`/stylist`: the official assistant-ui `Thread`
+ * with its `Message input`/`Send message` composer, and the official `ToolFallback` approval
+ * gate with its `Allow`/`Deny` controls and, once the continuation settles, its `Used tool`
+ * result) and observe the deployed agent through its own public reads (`GET /chat/health`,
  * `GET /chat/runs/{id}/events`, `GET /chat/approvals`) plus the Service's own system of record
  * (`GET /vto/generations`, `GET /outfits`, `GET /users/me`). No CloudWatch grant, no ledger and
  * no committed revision file is involved: the evidence is the gate run and these reads.
@@ -168,10 +171,28 @@ const WARDROBE_QUESTION = 'What should I wear for a rainy date?';
 /** The specialist the supervisor's fixed registry declares, and the child run it projects. */
 const WARDROBE_SCOUT = 'wardrobe_scout';
 
-/** The interrupt card's own words (`AnyWear-Client/src/components/stylist/ApprovalCard.tsx`). */
-const APPROVAL_HEADING = 'Approval needed';
+/**
+ * The official assistant-ui labels and slots the scenes drive.
+ *
+ * The official `Thread` composer is `Message input` / `Send message`; the official
+ * `ToolFallback` owns the Path A approval gate with its `Allow`/`Deny` controls and the
+ * completed `Used tool` state. The transient `Allowed` receipt is not asserted here: the
+ * official runtime replaces it once the resumed run starts (T1/D24), and Client tests
+ * cover that transition deterministically. Those slots carry no application test hook,
+ * so a gate is bound by the wire interrupt id and `GET /chat/approvals` — never by a
+ * product attribute.
+ */
+const MESSAGE_INPUT_LABEL = 'Message input';
+const SEND_MESSAGE_LABEL = 'Send message';
 const APPROVAL_TOOL = 'start_vto';
-const APPROVED_SETTLED = 'Approved, waiting for the result';
+const APPROVAL_PROMPT = `approval required for ${APPROVAL_TOOL}`;
+const ALLOW_LABEL = 'Allow';
+const DENY_LABEL = 'Deny';
+const TOOL_FALLBACK_ROOT = '[data-slot="tool-fallback-root"]';
+const TOOL_FALLBACK_TRIGGER_LABEL = '[data-slot="tool-fallback-trigger-label"]';
+const TOOL_FALLBACK_APPROVAL = '[data-slot="tool-fallback-approval"]';
+const TOOL_FALLBACK_RESULT = '[data-slot="tool-fallback-result"]';
+const ASSISTANT_MESSAGE = '[data-slot="aui_assistant-message-root"][data-role="assistant"]';
 
 /**
  * The scene budgets; the waits inside each scene are narrower.
@@ -423,6 +444,16 @@ async function saveOneOutfit(
   return outfit;
 }
 
+/** The official Thread composer's textarea: `Message input` (`thread.aui.tsx`). */
+function messageInput(page: Page): Locator {
+  return page.getByRole('textbox', { name: MESSAGE_INPUT_LABEL, exact: true });
+}
+
+/** The official Thread composer's send control: `Send message` (`thread.aui.tsx`). */
+function sendMessage(page: Page): Locator {
+  return page.getByRole('button', { name: SEND_MESSAGE_LABEL, exact: true });
+}
+
 /**
  * Open the chat surface the release candidate ships: the top row's `Ask Stylist` entry.
  *
@@ -435,7 +466,7 @@ async function openStylist(page: Page): Promise<void> {
   await expect(entry).toBeVisible();
   await entry.click();
   await expect(page).toHaveURL((url) => url.pathname === '/stylist');
-  await expect(page.getByLabel('Chat message')).toBeVisible();
+  await expect(messageInput(page)).toBeVisible();
 }
 
 /** One request the deployed page made to the agent origin. */
@@ -638,7 +669,10 @@ interface ParkedStream {
  *
  * A park is not a dropped stream: the protocol run ends with `RUN_FINISHED`, and its outcome is
  * the interrupt whose `interrupts[]` names each open approval by the **public** id that
- * `GET /chat/approvals` returns and that `resume[]` must answer (ADR-0045 §4/§5).
+ * `GET /chat/approvals` returns and that `resume[]` must answer (ADR-0045 §4/§5). Path A makes
+ * each gate the AG-UI `tool_call` gate: a unique public id, a non-empty unique `toolCallId`
+ * bound to a `TOOL_CALL_START`/`TOOL_CALL_END` the run rendered, the tool's prompt, an ISO
+ * expiry and the one shared S1 `responseSchema` the official seam answers.
  */
 function expectInterruptingPark(stream: ChatStream, description: string): ParkedStream {
   const identity = protocolIdentityOf(stream, description);
@@ -647,80 +681,127 @@ function expectInterruptingPark(stream: ChatStream, description: string): Parked
   expect(outcomeTypeOf(terminator), `${description}: the finish outcome is the interrupt, not a success`).toBe('interrupt');
   const interrupts = interruptsOf(terminator);
   expect(interrupts.length, `${description}: the interrupting finish names at least one open interrupt`).toBeGreaterThanOrEqual(1);
+  const approvalIds = interrupts.map((interrupt) => interrupt.id);
+  expect(new Set(approvalIds).size, `${description}: every gate in the batch names its own public approval id`)
+    .toBe(approvalIds.length);
+
+  const startedCalls = toolCallIdsOf(stream.events, 'TOOL_CALL_START');
+  const endedCalls = toolCallIdsOf(stream.events, 'TOOL_CALL_END');
+  const toolCallIds: string[] = [];
   for (const interrupt of interrupts) {
-    expect(interrupt.reason, `${description}: an approval park states the approval reason`).toBe(APPROVAL_INTERRUPT_REASON);
-    expect(interrupt.toolCallId, `${description}: the interrupt names the tool call it belongs to`).toBeTruthy();
+    expect(interrupt.reason, `${description}: an approval park uses the AG-UI tool_call reason`).toBe(APPROVAL_INTERRUPT_REASON);
+    const toolCallId = interrupt.toolCallId;
+    if (toolCallId === null || toolCallId === '') {
+      throw new AgentWireFailure(`${description}: an approval gate names no toolCallId, so no rendered call can own it`);
+    }
+    toolCallIds.push(toolCallId);
+    expect(interrupt.message, `${description}: the gate states the prompt for the tool it gates`).toBe(APPROVAL_PROMPT);
+    expect(interrupt.responseSchema, `${description}: the gate publishes the seam-safe S1 response schema`)
+      .toEqual(APPROVAL_RESPONSE_SCHEMA);
     expect(
       Number.isFinite(interrupt.expiresAt === null ? Number.NaN : Date.parse(interrupt.expiresAt)),
-      `${description}: the interrupt states an ISO expiry the client can count down`,
+      `${description}: the interrupt states an ISO expiry the official runtime checks`,
     ).toBe(true);
+    expect(startedCalls, `${description}: the gate is bound to a TOOL_CALL_START the run rendered`).toContain(toolCallId);
+    expect(endedCalls, `${description}: the gate is bound to a TOOL_CALL_END the run rendered`).toContain(toolCallId);
   }
+  expect(new Set(toolCallIds).size, `${description}: every gate in the batch names a unique rendered tool call`)
+    .toBe(toolCallIds.length);
   return { identity, interrupts };
 }
 
-/** The approval card the stream rendered, and the run its approval row names. */
+/**
+ * The tool-call ids a parked `MESSAGES_SNAPSHOT` carries (D25).
+ *
+ * The snapshot is the only transcript copy a rebuilt Client paints from, so a gated call must
+ * be present there in AG-UI's own `toolCalls[].id` shape for the official `ToolFallback` to
+ * bind the gate and offer it again after a reload. The Agent writes no assistant-ui metadata.
+ */
+function snapshotToolCallIdsOf(events: readonly AguiEvent[]): string[] {
+  const ids: string[] = [];
+  for (const message of snapshotMessagesOf(events)) {
+    if (typeof message !== 'object' || message === null) continue;
+    const toolCalls = (message as { toolCalls?: unknown }).toolCalls;
+    if (!Array.isArray(toolCalls)) continue;
+    for (const call of toolCalls) {
+      if (typeof call !== 'object' || call === null) continue;
+      const id = textOf((call as { id?: unknown }).id);
+      if (id !== undefined) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+/** The official approval gate the stream rendered, and the run its approvals row names. */
 interface RenderedApproval {
-  readonly card: Locator;
+  readonly gate: Locator;
   readonly approvalId: string;
   readonly runId: string;
 }
 
 /**
- * Assert the interrupt card the stream rendered, then resolve the run behind it.
+ * Assert the official `ToolFallback` approval gate the stream rendered, then resolve the
+ * approval row behind the public interrupt id the stream already named.
  *
- * The card comes from the interrupting `RUN_FINISHED`'s `interrupts[]`, and its
- * `data-approval-id` is the public id its decision is addressed to. `GET /chat/approvals` is
- * the owner-facing read that names the run behind that approval, so the run id comes from there
- * and its `tool_name` must be the tool the park named. A card whose id is not listed fails by
- * name: the decision would be unaddressable and the journal read impossible.
+ * A Path A interrupt carries no product DOM hook: the gate is the official
+ * `[data-slot="tool-fallback-approval"]` inside the one rendered `tool-fallback-root`,
+ * showing the interrupt's prompt with `Allow`/`Deny`. Its identity is the `RUN_FINISHED`
+ * interrupt id, which `GET /chat/approvals` must still list (pending-only) with the run the
+ * stream parked and the tool the gate prompts for. An id that is not listed fails by name:
+ * the decision would be unaddressable and the journal read impossible.
  */
 async function readRenderedApproval(
   page: Page,
   serviceUrl: string,
   headers: Record<string, string>,
+  interrupts: readonly WireInterrupt[],
 ): Promise<RenderedApproval> {
-  const card = page.locator('[data-approval-id]');
-  await expect(card, 'the stream must render exactly one interrupt card').toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
-  await expect(card).toContainText(APPROVAL_HEADING);
-  await expect(card).toContainText(APPROVAL_TOOL);
-  await expect(card.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
-  await expect(card.getByRole('button', { name: 'Deny', exact: true })).toBeEnabled();
-  const approvalId = await card.getAttribute('data-approval-id');
-  if (approvalId === null || approvalId === '') {
-    throw new AgentWaitFailure('The rendered approval card carries no data-approval-id, so no decision is addressable');
-  }
-  const approval = await waitForPendingApproval(page.request, serviceUrl, headers, approvalId, {
+  expect(interrupts, 'the scenario renders one approval gate').toHaveLength(1);
+  const [interrupt] = interrupts;
+  const tool = page.locator(TOOL_FALLBACK_ROOT);
+  await expect(tool, 'the parked tool call must render one official ToolFallback')
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  await expect(tool.locator(TOOL_FALLBACK_TRIGGER_LABEL)).toContainText(APPROVAL_TOOL);
+  const gate = tool.locator(TOOL_FALLBACK_APPROVAL);
+  await expect(gate, 'the official ToolFallback must render one approval gate')
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  await expect(gate).toBeVisible();
+  await expect(gate, 'the gate must state the prompt the interrupt carried').toContainText(APPROVAL_PROMPT);
+  await expect(gate.getByRole('button', { name: ALLOW_LABEL, exact: true })).toBeEnabled();
+  await expect(gate.getByRole('button', { name: DENY_LABEL, exact: true })).toBeEnabled();
+  // The official components expose no product test hook; the wire ids are the binding.
+  await expect(page.locator('[data-approval-id], [data-tool-call-id], [data-message-role]')).toHaveCount(0);
+  const approval = await waitForPendingApproval(page.request, serviceUrl, headers, interrupt.id, {
     timeout: AGENT_APPROVAL_ROW_WAIT_MS,
     description: 'The approval the Agent rendered must be listed by the deployed approvals read',
   });
-  expect(approval.toolName, 'the listed approval must be the tool the card named').toBe(APPROVAL_TOOL);
-  return { card, approvalId, runId: approval.runId };
+  expect(approval.toolName, 'the listed approval must be the tool the official gate prompts for').toBe(APPROVAL_TOOL);
+  return { gate, approvalId: interrupt.id, runId: approval.runId };
 }
 
 /**
- * Press `Approve` on one card and read the continuation it dispatched.
+ * Press `Allow` on the official gate and read the continuation it dispatched.
  *
- * The Client sends one covered `resume[]` per press and never retries, and it settles the card
- * on `Approved, waiting for the result` as soon as the decision is recorded — which is what
- * makes the settled sentence the Client's own report that the press was taken.
+ * The official runtime sends one covered `resume[]` for the whole batch after every gate is
+ * answered and never retries. Its settled `Allowed` receipt is transient: the runtime no longer
+ * displays it once the resumed run starts (T1/D24), so this file does not require it. The
+ * wire resume is asserted by the caller, and the final tool result / `Used tool` state of the
+ * official `ToolFallback` is what remains visible after the continuation settles.
  */
-async function pressApprove(
+async function pressAllow(
   page: Page,
   agentOrigin: string,
-  card: Locator,
+  gate: Locator,
   description: string,
 ): Promise<ChatTurn> {
-  const turn = await chatTurnFrom(
+  return chatTurnFrom(
     page,
     agentOrigin,
     async () => {
-      await card.getByRole('button', { name: 'Approve', exact: true }).click();
+      await gate.getByRole('button', { name: ALLOW_LABEL, exact: true }).click();
     },
     description,
   );
-  await expect(card, 'the card must settle on the decision it sent')
-    .toContainText(APPROVED_SETTLED, { timeout: AGENT_DECISION_WAIT_MS });
-  return turn;
 }
 
 /**
@@ -728,7 +809,11 @@ async function pressApprove(
  *
  * ADR-0045 §5 makes `RunAgentInput.resume[]` the only public decision ingress and requires every
  * open interrupt to be answered by `interruptId`. So the continuation must name the parked
- * run's own `threadId`, and its `resume[]` must cover exactly the ids the park named.
+ * run's own `threadId`, and its one `resume[]` must cover exactly the ids the park named in the
+ * batch. A Path A approval answer is `status: "resolved"` with the S1
+ * `{approved: boolean, reason?: string}` payload; a denial is resolved with `approved: false`,
+ * never `cancelled`. A cancellation carries no approval payload and is a different act
+ * (abandonment), so it fails here.
  */
 function expectCoveredResume(
   turn: ChatTurn,
@@ -748,11 +833,40 @@ function expectCoveredResume(
   }
   const answered = resume.map((entry) => entry.interruptId).sort();
   const open = interrupts.map((interrupt) => interrupt.id).sort();
-  expect(answered, `${description}: the resume must answer every open interrupt by its public id`).toEqual(open);
+  expect(answered, `${description}: one resume must answer every open interrupt in the batch by its public id`).toEqual(open);
   for (const entry of resume) {
-    expect(['resolved', 'cancelled'], `${description}: a resume entry states resolved or cancelled`).toContain(entry.status);
+    expect(entry.status, `${description}: an approval answer is resolved, never cancelled`).toBe('resolved');
+    const payload = entry.payload;
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+      throw new AgentWireFailure(`${description}: the approval answer carries no S1 payload object`);
+    }
+    const record = payload as Record<string, unknown>;
+    expect(
+      Object.keys(record).every((key) => key === 'approved' || key === 'reason'),
+      `${description}: the approval payload only carries the S1 fields (approved, optional reason)`,
+    ).toBe(true);
+    expect(typeof record.approved, `${description}: the approval payload carries the S1 approved boolean`).toBe('boolean');
+    if (record.reason !== undefined) {
+      expect(typeof record.reason, `${description}: the optional approval reason is a string`).toBe('string');
+    }
   }
   return resume;
+}
+
+/**
+ * Assert the answer one `Allow` press dispatched for the single gate this file's deployed
+ * scenes render: one resolved entry carrying exactly S1's `{approved: true}`.
+ */
+function expectAllowResume(
+  turn: ChatTurn,
+  threadId: string,
+  interrupts: readonly WireInterrupt[],
+  description: string,
+): readonly { readonly interruptId: string; readonly status: string; readonly payload?: unknown }[] {
+  const answered = expectCoveredResume(turn, threadId, interrupts, description);
+  expect(answered, `${description}: one Allow press answers the single parked gate`).toHaveLength(1);
+  expect(answered[0].payload, `${description}: Allow sends the S1 approved:true payload`).toEqual({ approved: true });
+  return answered;
 }
 
 /**
@@ -878,7 +992,7 @@ async function expectWarmReattach(
  * Archive one wardrobe item through the deployed Service and read the archive back.
  *
  * The refused-tool-call scene arranges the degradation this way: the approved outfit's only
- * member becomes unavailable between the card and the decision, so the approved `start_vto`
+ * member becomes unavailable between the gate and the decision, so the approved `start_vto`
  * dispatch meets the Service's own typed refusal before any credit is charged. The read-back is
  * the guard that the refusal was caused by the arrangement and not by a malformed request.
  */
@@ -1105,12 +1219,12 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         page,
         agentOrigin,
         async () => {
-          await page.getByLabel('Chat message').fill(WARDROBE_QUESTION);
+          await messageInput(page).fill(WARDROBE_QUESTION);
           // The guard also precedes this chat turn: no agent run starts outside the protected
           // main Beta dispatch. It runs before the response waiter exists, so a refusal cannot
           // leave a waiter behind.
           assertE2EExecution();
-          await page.getByRole('button', { name: 'Send', exact: true }).click();
+          await sendMessage(page).click();
         },
         'The wardrobe turn the attempt sent',
       );
@@ -1135,12 +1249,12 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         page,
         agentOrigin,
         async () => {
-          await page.getByLabel('Chat message').fill(TRY_ON_SENTENCE);
+          await messageInput(page).fill(TRY_ON_SENTENCE);
           // The attempt's first paid-capable step: the guard refuses a write outside the
           // protected main Beta dispatch before the turn that can spend a credit is sent. It
           // runs before the response waiter exists, so a refusal cannot leave a waiter behind.
           assertE2EExecution();
-          await page.getByRole('button', { name: 'Send', exact: true }).click();
+          await sendMessage(page).click();
         },
         'The chat turn the attempt sent',
       );
@@ -1154,10 +1268,9 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       const interrupt = parked.interrupts[0];
       expect(parked.interrupts, 'the park names exactly one open approval').toHaveLength(1);
 
-      const rendered = await readRenderedApproval(page, serviceUrl, headers);
-      // The card the stream rendered is the interrupt the wire named: one identity, not two.
-      expect(rendered.approvalId, 'the card is keyed by the public interrupt id the wire carried')
-        .toBe(interrupt.id);
+      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+      // The approvals row the wire interrupt id named is the run the stream parked: one
+      // identity, carried by the wire and the pending-only read, not by a product DOM hook.
       expect(rendered.runId, 'the approvals row names the run the stream started')
         .toBe(parked.identity.durableRunId);
 
@@ -1186,6 +1299,11 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // subagent fact and no subagent can be open at its terminator. The pair is proved on the
       // wardrobe turn above, which is the scene's one specialist invocation.
       expectNoSubagentProjection(parkedRuns, 'The try-on protocol run');
+      // D25: the parked snapshot carries the gated call, protocol-faithful, so the Client can
+      // paint the official gate from it again after the reload below (no UI metadata is stored
+      // by the Agent; the Client attaches that on its local copy).
+      expect(snapshotToolCallIdsOf(parkedEvents), 'the parked snapshot carries the gated tool call')
+        .toEqual(parked.interrupts.map((gate) => gate.toolCallId));
 
       // ---- The journal's transport: keepalive and warm reattach. --------------------------
       // Proof 4: the stream is still open while the run is parked, and the bridge must keep it
@@ -1213,7 +1331,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // ---- The cold rebuild: `after_seq=0` plus the approvals read, then a covered resume. --
       const beforeReload = traffic.requests.length;
       await page.reload();
-      await expect(page.getByLabel('Chat message')).toBeVisible();
+      await expect(messageInput(page)).toBeVisible();
       const journalRead = (request: AgentRequest) => request.method === 'GET'
         && request.path === `/chat/runs/${rendered.runId}/events`;
       await expect.poll(
@@ -1239,46 +1357,46 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         rebuildTraffic.filter((request) => request.method === 'GET' && request.path === '/chat/approvals').length,
         'the cold rebuild reconciles the pending approvals read',
       ).toBeGreaterThanOrEqual(1);
-      // Proof 6b: the parked run is repainted, and its interrupt card is offered again — the
-      // surface asks the same question because the journal is the only copy of the answer.
-      const rebuiltCard = page.locator(`[data-approval-id="${rendered.approvalId}"]`);
-      await expect(rebuiltCard, 'the cold rebuild must repaint the parked run\'s interrupt card')
+      // Proof 6b: the parked run is repainted, and its official ToolFallback gate is offered
+      // again — the surface asks the same question because the journal is the only copy of the
+      // answer. The rebuilt gate carries no data attribute: its identity is still the wire
+      // interrupt id, which the outbound resume below must name.
+      const rebuiltTool = page.locator(TOOL_FALLBACK_ROOT);
+      await expect(rebuiltTool, 'the cold rebuild must repaint the parked tool call through the official ToolFallback')
         .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
-      await expect(rebuiltCard).toContainText(APPROVAL_HEADING);
-      await expect(rebuiltCard.getByRole('button', { name: 'Approve', exact: true })).toBeEnabled();
-      await expect(rebuiltCard.getByRole('button', { name: 'Deny', exact: true })).toBeEnabled();
-      // No duplicated part: the rebuilt transcript renders no more message parts than the
+      await expect(rebuiltTool.locator(TOOL_FALLBACK_TRIGGER_LABEL)).toContainText(APPROVAL_TOOL);
+      const rebuiltGate = rebuiltTool.locator(TOOL_FALLBACK_APPROVAL);
+      await expect(rebuiltGate, 'the cold rebuild must repaint the official approval gate').toHaveCount(1);
+      await expect(rebuiltGate).toContainText(APPROVAL_PROMPT);
+      await expect(rebuiltGate.getByRole('button', { name: ALLOW_LABEL, exact: true })).toBeEnabled();
+      await expect(rebuiltGate.getByRole('button', { name: DENY_LABEL, exact: true })).toBeEnabled();
+      // No duplicated part: the rebuilt transcript renders no more assistant messages than the
       // journal's own message snapshot carries. A repaint that applied the stream twice would
       // render twice as many.
       const snapshot = snapshotMessagesOf(parkedEvents);
       expect(
-        await page.locator('[data-message-role="assistant"]').count(),
-        'the repainted transcript renders no more message parts than the journal snapshot carries',
+        await page.locator(ASSISTANT_MESSAGE).count(),
+        'the repainted transcript renders no more assistant messages than the journal snapshot carries',
       ).toBeLessThanOrEqual(snapshot.length);
 
       // ---- The continuation: one covered `resume[]` on the same thread. --------------------
-      // Proof 2b: the rebuilt card's press is a covered `RunAgentInput.resume[]` on the parked
-      // run's own `threadId`, and the old decision route is never used.
-      const resume = await pressApprove(
+      // Proof 2b: the rebuilt gate's Allow press is a covered `RunAgentInput.resume[]` on the
+      // parked run's own `threadId`, and the old decision route is never used.
+      const resume = await pressAllow(
         page,
         agentOrigin,
-        rebuiltCard,
-        'The continuation the rebuilt card dispatched',
+        rebuiltGate,
+        'The continuation the rebuilt gate dispatched',
       );
       expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(resume.stream, 'The continuation protocol run');
-      const answered = expectCoveredResume(
+      const [answer] = expectAllowResume(
         resume,
         parked.identity.threadId,
         parked.interrupts,
         'The continuation',
       );
-      expect(answered, 'the one open approval is answered by one resolved entry').toHaveLength(1);
-      const [answer] = answered;
-      expect(answer.interruptId, 'the resume answers the interrupt the card was keyed by').toBe(interrupt.id);
-      expect(answer.status, 'an approval press resumes the interrupt as resolved').toBe('resolved');
-      expect(answer.payload, 'the approval answer carries the decision its responseSchema publishes')
-        .toEqual({ decision: 'approve' });
+      expect(answer.interruptId, 'the resume answers the interrupt the wire named, without a DOM hook').toBe(interrupt.id);
       const continuedIdentity = protocolIdentityOf(resume.stream, 'The continuation protocol run');
       expect(continuedIdentity.threadId, 'the continuation reuses the parked run\'s thread').toBe(parked.identity.threadId);
       expect(continuedIdentity.durableRunId, 'the continuation continues the same durable run').toBe(rendered.runId);
@@ -1288,6 +1406,33 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       expect(continuedTerminator.type, 'an approved continuation closes its protocol run with a terminator')
         .toBe('RUN_FINISHED');
       expect(outcomeTypeOf(continuedTerminator), 'a continued run that finishes states the success outcome').toBe('success');
+      // The resumed run is no longer action-pending, so the official DefaultToolGroup collapses
+      // and its panel — including the ToolFallback — unmounts. Reopen that group through its
+      // own trigger, scoped to the assistant message that owns the gated call, then open the
+      // ToolFallback through its trigger before asserting the completed call and its result.
+      const approvalMessage = page.locator(ASSISTANT_MESSAGE).filter({
+        has: page.locator('[data-slot="tool-group-root"]'),
+      });
+      await expect(approvalMessage, 'the assistant message owning the gated call carries its tool group')
+        .toHaveCount(1, { timeout: AGENT_DECISION_WAIT_MS });
+      const usedGroup = approvalMessage.locator('[data-slot="tool-group-root"]');
+      await expect(usedGroup).toHaveCount(1);
+      const usedGroupTrigger = usedGroup.locator('[data-slot="tool-group-trigger"]');
+      await expect(usedGroupTrigger).toContainText('1 tool call');
+      if (await usedGroupTrigger.getAttribute('aria-expanded') !== 'true') {
+        await usedGroupTrigger.click();
+      }
+      const usedToolCall = usedGroup.locator(TOOL_FALLBACK_ROOT);
+      await expect(usedToolCall, 'the reopened official ToolFallback shows the completed call')
+        .toHaveCount(1, { timeout: AGENT_DECISION_WAIT_MS });
+      const usedToolTrigger = usedToolCall.locator(TOOL_FALLBACK_TRIGGER_LABEL);
+      await expect(usedToolTrigger, 'the completed tool call states the official Used tool label')
+        .toContainText('Used tool');
+      await expect(usedToolTrigger).toContainText(APPROVAL_TOOL);
+      const usedFallbackTrigger = usedToolCall.locator('[data-slot="tool-fallback-trigger"]');
+      if (await usedFallbackTrigger.getAttribute('aria-expanded') !== 'true') {
+        await usedFallbackTrigger.click();
+      }
 
       // ---- The terminal run, and the effect it produced. ----------------------------------
       const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
@@ -1314,6 +1459,23 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
         'a succeeded run carries no RUN_ERROR frame',
       ).toHaveLength(0);
+      // The approved call's own result is the generation handle the Agent recorded; the
+      // reopened official ToolFallback must render that result, not just its label.
+      const approvedResults = terminalEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
+      ));
+      expect(approvedResults, 'the approved call records exactly one tool result').toHaveLength(1);
+      expect(toolResultErrorOf(approvedResults[0]), 'the approved tool result is not an error').toBeUndefined();
+      const approvedContent = approvedResults[0].payload.content;
+      if (typeof approvedContent !== 'string') {
+        throw new AgentWireFailure('the approved tool result carries no JSON content string');
+      }
+      const approvedValue = JSON.parse(approvedContent) as { generationId?: unknown };
+      expect(typeof approvedValue.generationId, 'the approved tool result names the generation it created').toBe('string');
+      const approvedGenerationId = approvedValue.generationId as string;
+      expect(approvedGenerationId, 'the approved tool result states a non-empty generation handle').not.toBe('');
+      await expect(usedToolCall.locator(TOOL_FALLBACK_RESULT), 'the reopened fallback carries the approved result')
+        .toContainText(approvedGenerationId, { timeout: AGENT_DECISION_WAIT_MS });
       // Proof 3, over the whole try-on run: neither the parked nor the resumed invocation
       // dispatched a specialist, so neither carries a subagent fact. The pair is proved on the
       // wardrobe turn, before the park.
@@ -1395,9 +1557,9 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
       page,
       agentOrigin,
       async () => {
-        await page.getByLabel('Chat message').fill(TRY_ON_SENTENCE);
+        await messageInput(page).fill(TRY_ON_SENTENCE);
         assertE2EExecution();
-        await page.getByRole('button', { name: 'Send', exact: true }).click();
+        await sendMessage(page).click();
       },
       'The chat turn the drill sent',
     );
@@ -1405,7 +1567,7 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     expectWellFormedAguiStream(park.stream, 'The drill\'s parked protocol run');
     const parked = expectInterruptingPark(park.stream, 'The drill\'s parked protocol run');
 
-    const rendered = await readRenderedApproval(page, serviceUrl, headers);
+    const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
 
     // The task is observed while the run is parked, before the decision: discovery must not sit
     // inside the kill window, or the resumed drive can finish before the stop lands.
@@ -1414,9 +1576,9 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     expect(observation.lastStatus).toBe('RUNNING');
     expect(observation.startedAt).toBeTruthy();
 
-    const resume = await pressApprove(page, agentOrigin, rendered.card, 'The drill\'s continuation');
+    const resume = await pressAllow(page, agentOrigin, rendered.gate, 'The drill\'s continuation');
     expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
-    expectCoveredResume(resume, parked.identity.threadId, parked.interrupts, 'The drill\'s continuation');
+    expectAllowResume(resume, parked.identity.threadId, parked.interrupts, 'The drill\'s continuation');
     const resumeIdentity = protocolIdentityOf(resume.stream, 'The drill\'s continuation');
 
     // The stop goes out immediately after the continuation is accepted, on the task observed
@@ -1567,7 +1729,7 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
   useAgentChatAttempt();
 
   test('records a refused tool call with no effect', async ({ page }) => {
-    // The bound covers the approval card, the arrangement, the decision, the refusal, the run's
+    // The bound covers the approval gate, the arrangement, the decision, the refusal, the run's
     // terminal status and the teardown. The refusal is a 4xx that the agent does not retry, so
     // no retry window is asserted.
     test.setTimeout(SCENE_REFUSED_TIMEOUT_MS);
@@ -1596,9 +1758,9 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         page,
         agentOrigin,
         async () => {
-          await page.getByLabel('Chat message').fill(TRY_ON_SENTENCE);
+          await messageInput(page).fill(TRY_ON_SENTENCE);
           assertE2EExecution();
-          await page.getByRole('button', { name: 'Send', exact: true }).click();
+          await sendMessage(page).click();
         },
         'The refused scene\'s chat turn',
       );
@@ -1606,9 +1768,9 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       expectWellFormedAguiStream(park.stream, 'The refused scene\'s parked protocol run');
       const parked = expectInterruptingPark(park.stream, 'The refused scene\'s parked protocol run');
 
-      const rendered = await readRenderedApproval(page, serviceUrl, headers);
+      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
 
-      // The arrangement, between the card and the decision: archive the approved outfit's only
+      // The arrangement, between the gate and the decision: archive the approved outfit's only
       // available member and read the archive back. The agent resolves the outfit at **dispatch
       // time** — after the approval, through `GET /outfits` and then `{outfit_id}` — so the
       // approved call meets an outfit with no available member and the Service's own Mode A path
@@ -1625,10 +1787,10 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         .toEqual([garment.id]);
       expect(outfitBeforeDecision.generationCount, 'the outfit has no generation before the decision').toBe(0);
 
-      const resume = await pressApprove(page, agentOrigin, rendered.card, 'The refused scene\'s continuation');
+      const resume = await pressAllow(page, agentOrigin, rendered.gate, 'The refused scene\'s continuation');
       expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(resume.stream, 'The refused scene\'s continuation protocol run');
-      expectCoveredResume(resume, parked.identity.threadId, parked.interrupts, 'The refused scene\'s continuation');
+      expectAllowResume(resume, parked.identity.threadId, parked.interrupts, 'The refused scene\'s continuation');
 
       // The refusal is observed within 15 s of the decision: a 4xx short-circuits the agent's
       // retry, so no retry window is asserted. On the AG-UI wire a tool error is a
@@ -1688,12 +1850,35 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         'the run carries one tool result, and it is the refused call',
       ).toEqual([refusalCallId]);
 
-      // The Client's own surface: the tool card of the same call carries the Service's refusal,
-      // and no danger banner claims the reply failed.
-      const toolCard = page.locator(`[data-tool-call-id="${refusalCallId}"]`);
-      await expect(toolCard, 'the tool call renders one card').toHaveCount(1);
-      await expect(toolCard).toContainText(APPROVAL_TOOL);
-      await expect(toolCard, 'the card carries the Service\'s refusal text').toContainText(toolError);
+      // The Client's own official surface: the run renders exactly one tool call, the refused
+      // one, and its one official ToolFallback carries the Service's refusal text. There is no
+      // product DOM hook for the call id; the wire ids above are what bind the rendered call.
+      expect(
+        toolCallIdsOf(terminalEvents, 'TOOL_CALL_START'),
+        'the run renders exactly one tool call, the refused one',
+      ).toEqual([refusalCallId]);
+      const toolGroup = page.locator('[data-slot="tool-group-root"]');
+      await expect(toolGroup, 'the refused tool call renders in the official ToolGroup').toHaveCount(1);
+      const toolGroupTrigger = toolGroup.locator('[data-slot="tool-group-trigger"]');
+      await expect(toolGroupTrigger).toContainText('1 tool call');
+      // The official group is open while a gate waits on a decision and collapses once the
+      // decision settles; open it through its own trigger so the result is actually visible.
+      if (await toolGroupTrigger.getAttribute('aria-expanded') !== 'true') {
+        await toolGroupTrigger.click();
+      }
+      const toolCall = toolGroup.locator(TOOL_FALLBACK_ROOT);
+      await expect(toolCall, 'the refused tool call renders one official ToolFallback').toHaveCount(1);
+      const toolTrigger = toolCall.locator(TOOL_FALLBACK_TRIGGER_LABEL);
+      await expect(toolTrigger, 'the completed call states the official Used tool label').toContainText('Used tool');
+      await expect(toolTrigger).toContainText(APPROVAL_TOOL);
+      // Reopening the tool group remounts the official ToolFallback closed; open its own
+      // trigger before asserting the result it renders for the refused call.
+      const resultTrigger = toolCall.locator('[data-slot="tool-fallback-trigger"]');
+      if (await resultTrigger.getAttribute('aria-expanded') !== 'true') {
+        await resultTrigger.click();
+      }
+      await expect(toolCall.locator(TOOL_FALLBACK_RESULT), 'the rendered call carries the Service\'s refusal text')
+        .toContainText(toolError, { timeout: AGENT_DECISION_WAIT_MS });
       await expect(page.getByRole('alert'), 'no danger banner stands in for the recorded tool failure').toHaveCount(0);
 
       // No effect: the attempt's read shows no generation row, no credit movement and no row on
@@ -1716,8 +1901,8 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
       // No journal read is expected after this decision. The scene decides on a live park, so the
       // Client submits `resume[]` through the runtime and applies the continuation stream; a
-      // journal read is the reconnect and cold-rebuild behaviour (`stylist_chat_frontend.md` §4.2
-      // ApprovalCard and §6.1 warm reattach and cold rebuild), not a post-decision one.
+      // journal read is the reconnect and cold-rebuild behaviour (`stylist_chat_frontend.md`
+      // §6.1 warm reattach and cold rebuild), not a post-decision one.
 
       // The deleted route answers 404 in this scene too: the ingress a refusal scene must not
       // depend on is gone for every scenario, not only the one that asserts it first.
