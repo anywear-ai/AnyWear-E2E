@@ -212,7 +212,7 @@ test('preflight publishes the reviewed cleanup pair for full and smoke only, and
   // name in the parsed entry, so a re-indent or a neighbouring step cannot move the answer, and the
   // three facts are existence checks on the shell that step declares.
   const publish = stepNamed(preflight,
-    'Verify the live deployed tuple, supported-Client floor and immutable Service release');
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release (full and smoke only)');
   assert.match(publish.run, /reviewed_service_commit=\$\(jq/);
   assert.match(publish.run, /reviewed_service_image_digest=\$\(jq/);
   assert.match(publish.run, />> "\$GITHUB_OUTPUT"/);

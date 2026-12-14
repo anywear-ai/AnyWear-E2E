@@ -216,7 +216,7 @@ test('[c2] the deployable unit exposes exactly two entries: one automatic check 
   assert.doesNotMatch(qualify, /\.infra-source/);
   assert.doesNotMatch(qualify, /infra-observation\.mjs/);
   assert.match(stepNamed(jobOf(workflow, 'preflight'),
-    'Verify the live deployed tuple, supported-Client floor and immutable Service release').run,
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release (full and smoke only)').run,
   /node scripts\/service-release\.mjs/);
   assert.match(stepNamed(jobOf(workflow, 'full'), 'Read the minimum supported Client floor').run,
     /minimum-supported-client\.json/);
@@ -344,7 +344,7 @@ test('[c2] the gate names and reads the agent half of the qualification pair', (
 
   // The credential-free live-tuple reads pass the triple through to the reader.
   for (const [job, name] of [
-    ['preflight', 'Verify the live deployed tuple, supported-Client floor and immutable Service release'],
+    ['preflight', 'Verify the live deployed tuple, supported-Client floor and immutable Service release (full and smoke only)'],
     ['full', 'Verify the live deployed tuple and the immutable Service release'],
   ]) {
     const step = stepNamed(jobOf(workflow, job), name);
@@ -384,7 +384,7 @@ test('[c2] the gate names and reads the agent half of the qualification pair', (
   // The preflight summary states the observed agent when the dispatch named one, and states that
   // none was named otherwise. The existing Client/Service/Image/Minimum Client/release lines stay.
   const summary = stepNamed(preflight,
-    'Verify the live deployed tuple, supported-Client floor and immutable Service release').run;
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release (full and smoke only)').run;
   const summaryStart = summary.indexOf('echo "### Live Beta tuple"');
   assert.ok(summaryStart >= 0, 'the preflight must publish the live tuple summary');
   const summaryBlock = summary.slice(summaryStart);
@@ -420,7 +420,7 @@ test('[c1] the gate chain keeps one credential job per operation and no ledger j
   // #180: the live tuple is verified in the credential-free preflight through the Service
   // App token, and the retired producer sources are gone.
   assert.match(stepNamed(preflight,
-    'Verify the live deployed tuple, supported-Client floor and immutable Service release').run,
+    'Verify the live deployed tuple, supported-Client floor and immutable Service release (full and smoke only)').run,
   /node scripts\/service-release\.mjs/);
   assert.equal(stepNamed(preflight, 'Generate Service artifact read token').with.repositories, 'AnyWear-Service');
   for (const token of ['check-compatibility', 'trusted-deployment-inputs', '.infra-source', 'steps.evidence-token']) {

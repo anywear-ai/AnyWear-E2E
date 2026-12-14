@@ -103,7 +103,7 @@ on:
         default: ''
         type: string
       worker_slot_offset:
-        description: First captured worker slot (each operation allocates two; choose unused slots)
+        description: 'Worker slot offset: only manual full and smoke runs allocate two worker slots starting at this offset; reconcile and the deploy-smoke, release-gate, deploy-gate and scheduled triggers require 0'
         required: false
         default: 0
         type: number
@@ -111,7 +111,7 @@ on:
         # #217: 7 is the ordinary lookback. 90 is the one recorded migration dispatch, which
         # reads the whole artifact retention and must precede the removals; only the reconcile
         # operation accepts it, and the preflight refuses any other value.
-        description: 'Reconcile lookback in whole days: 7 (ordinary) or 90 (one migration dispatch); only operation reconcile accepts it'
+        description: 'Reconcile lookback in whole days: 7 (ordinary) is accepted by every operation; 90 (migration dispatch) is accepted only by operation reconcile'
         required: false
         type: choice
         options: ['7', '90']
@@ -152,7 +152,7 @@ jobs:
   # the immutable Service release — through the read-only Service App token. Every
   # credential job `needs` it.
   preflight:
-    name: Verify the protected gate source and live tuple
+    name: Verify the protected gate source; live-tuple check only for full and smoke, cleanup-source check for reconcile
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -464,7 +464,7 @@ jobs:
           repositories: AnyWear-Service
           permission-contents: read
 
-      - name: Verify the live deployed tuple, supported-Client floor and immutable Service release
+      - name: Verify the live deployed tuple, supported-Client floor and immutable Service release (full and smoke only)
         id: live-identity
         env:
           SERVICE_ARTIFACT_READ_TOKEN: ${{ steps.service-artifact-token.outputs.token }}
