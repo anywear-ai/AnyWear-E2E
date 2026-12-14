@@ -44,11 +44,26 @@ import { isJsonContentType } from './service-json-response.mjs';
 /** The agent's route prefix on the shared origin; the whole surface is under it. */
 export const AGENT_CHAT_PREFIX = '/chat';
 
-/** The one interrupt reason an approval park carries on the wire (`AnyWear-Agent` `src/agui/events.ts`). */
-export const APPROVAL_INTERRUPT_REASON = 'anywear:approval_required';
+/** The AG-UI tool-approval gate reason a Path A approval park carries on the wire. */
+export const APPROVAL_INTERRUPT_REASON = 'tool_call';
 
 /** The one interrupt reason a credential park carries on the wire. */
 export const AUTHORIZATION_INTERRUPT_REASON = 'anywear:authorization_required';
+
+/**
+ * S1: the seam-answerable approval response schema the Path A gate publishes
+ * (`AnyWear-Agent` `src/agui/approval.ts`). It is the one schema the official
+ * assistant-ui tool-approval seam answers: `approved` is required and `reason`
+ * is an optional string. A bespoke schema would hide the whole gate batch.
+ */
+export const APPROVAL_RESPONSE_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: Object.freeze({
+    approved: Object.freeze({ type: 'boolean' }),
+    reason: Object.freeze({ type: 'string' }),
+  }),
+  required: Object.freeze(['approved']),
+});
 
 /** The transport keepalive comment's payload, without the leading `: `. */
 export const KEEPALIVE_COMMENT = 'anywear-keepalive';
@@ -131,7 +146,7 @@ export const AGENT_READ_TIMEOUT_MS = 30_000;
  * The per-scenario bounds, as the waits that enforce them.
  *
  * Each is a ceiling on the platform behaviour it outlasts, never a measurement of observed
- * latency: the approval card, the decision's dispatch, the run's terminal status, the
+ * latency: the official approval gate, the decision's dispatch, the run's terminal status, the
  * observation of a refused tool call, and the first eligible sweep after a killed lease
  * expires. A wait that reaches its ceiling fails by name with what it last observed.
  */
@@ -607,6 +622,8 @@ export interface WireInterrupt {
   readonly toolCallId: string | null;
   readonly expiresAt: string | null;
   readonly message: string | null;
+  /** The response schema the gate publishes; an approval gate must carry S1. */
+  readonly responseSchema: unknown;
 }
 
 /** The `outcome.type` a `RUN_FINISHED` states: `success` or `interrupt`. */
@@ -645,6 +662,7 @@ export function interruptsOf(event: AguiEvent): WireInterrupt[] {
       toolCallId: textOf(value.toolCallId) ?? null,
       expiresAt: textOf(value.expiresAt) ?? null,
       message: textOf(value.message) ?? null,
+      responseSchema: value.responseSchema,
     });
   }
   return interrupts;
@@ -1063,7 +1081,7 @@ export async function postDeletedApprovalDecision(
   const url = agentURLOf(serviceUrl, `/approvals/${encodeURIComponent(approvalId)}`);
   const response = await request.post(url, {
     headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
-    data: JSON.stringify({ decision: 'approve' }),
+    data: JSON.stringify({ approved: true }),
     timeout: AGENT_READ_TIMEOUT_MS,
   });
   return { status: response.status(), body: await agentJsonBody(response) };
@@ -1183,12 +1201,12 @@ export async function waitForAgentRunPage(
 }
 
 /**
- * Wait for the approval row the card rendered to appear in `GET /chat/approvals`.
+ * Wait for the approval row the official gate rendered to appear in `GET /chat/approvals`.
  *
  * The approvals read is the only owner-facing read that names the run behind an approval, so
  * the scenarios take the run id from here. A row that never appears is a named failure: the
- * card was rendered from the interrupting outcome, so its approval id must exist for the
- * decision to be addressable.
+ * gate is projected from the interrupting outcome whose public id must still be pending for
+ * the decision to be addressable.
  */
 export async function waitForPendingApproval(
   request: APIRequestContext,

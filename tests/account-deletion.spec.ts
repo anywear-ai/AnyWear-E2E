@@ -7,8 +7,8 @@ import { serviceOriginOf } from './support/service-json-response.mjs';
 /**
  * The self-service account deletion path (#27).
  *
- * The signed-in person reaches the Settings hub from the dashboard's own gear control,
- * opens the account information page, deletes the account through the destructive
+ * The signed-in person reaches the Settings hub from the official Sidebar's `Account settings`
+ * entry, opens the account information page, deletes the account through the destructive
  * confirmation dialog, and the session that issued the deletion is spent: the Client
  * lands on `/login` and the old bearer token no longer authorizes `GET /users/me`, which
  * answers 404 because the `users` row is gone.
@@ -53,8 +53,8 @@ test.describe('Self-service account deletion @regression @full-stack', () => {
     const authorization = (await signedInProfile).headers().authorization;
     if (!authorization) throw new Error('Sign-in did not capture the bearer session the deletion ends');
 
-    // The dashboard's gear control is the only entry to the hub. It is named
-    // `Account settings` because the desktop navigation already links `/settings` as
+    // The official shadcn Sidebar's footer carries the shell's account entry. It is named
+    // `Account settings` because the primary navigation already links `/settings` as
     // `Settings`, so a bare `Settings` name would be ambiguous. The hub's own
     // `Account information` entry is what opens the account page.
     await page.getByRole('link', { name: 'Account settings', exact: true }).click();
