@@ -88,11 +88,11 @@ import {
  * effect, and a tool call the deployed Service refuses ends the run as a recorded tool failure
  * with no effect. They drive the deployed Client (`/stylist`: the official assistant-ui `Thread`
  * with its `Message input`/`Send message` composer, and the official `ToolFallback` approval
- * gate with its `Allow`/`Deny` controls and `Allowed` receipt) and observe the deployed agent
- * through its own public reads (`GET /chat/health`, `GET /chat/runs/{id}/events`,
- * `GET /chat/approvals`) plus the Service's own system of record (`GET /vto/generations`,
- * `GET /outfits`, `GET /users/me`). No CloudWatch grant, no ledger and no committed revision
- * file is involved: the evidence is the gate run and these reads.
+ * gate with its `Allow`/`Deny` controls and, once the continuation settles, its `Used tool`
+ * result) and observe the deployed agent through its own public reads (`GET /chat/health`,
+ * `GET /chat/runs/{id}/events`, `GET /chat/approvals`) plus the Service's own system of record
+ * (`GET /vto/generations`, `GET /outfits`, `GET /users/me`). No CloudWatch grant, no ledger and
+ * no committed revision file is involved: the evidence is the gate run and these reads.
  *
  * **What the wire is.** The agent emits AG-UI 1.0 events (`AnyWear-Meta` ADR-0045 §1): a
  * protocol run opens with `RUN_STARTED`, closes with `RUN_FINISHED` or `RUN_ERROR`, and carries
@@ -175,9 +175,12 @@ const WARDROBE_SCOUT = 'wardrobe_scout';
  * The official assistant-ui labels and slots the scenes drive.
  *
  * The official `Thread` composer is `Message input` / `Send message`; the official
- * `ToolFallback` owns the Path A approval gate, its `Allow`/`Deny` controls and the
- * `Allowed` receipt. Those slots carry no application test hook, so a gate is bound
- * by the wire interrupt id and `GET /chat/approvals` — never by a product attribute.
+ * `ToolFallback` owns the Path A approval gate with its `Allow`/`Deny` controls and the
+ * completed `Used tool` state. The transient `Allowed` receipt is not asserted here: the
+ * official runtime replaces it once the resumed run starts (T1/D24), and Client tests
+ * cover that transition deterministically. Those slots carry no application test hook,
+ * so a gate is bound by the wire interrupt id and `GET /chat/approvals` — never by a
+ * product attribute.
  */
 const MESSAGE_INPUT_LABEL = 'Message input';
 const SEND_MESSAGE_LABEL = 'Send message';
@@ -185,11 +188,9 @@ const APPROVAL_TOOL = 'start_vto';
 const APPROVAL_PROMPT = `approval required for ${APPROVAL_TOOL}`;
 const ALLOW_LABEL = 'Allow';
 const DENY_LABEL = 'Deny';
-const ALLOWED_RECEIPT = 'Allowed';
 const TOOL_FALLBACK_ROOT = '[data-slot="tool-fallback-root"]';
 const TOOL_FALLBACK_TRIGGER_LABEL = '[data-slot="tool-fallback-trigger-label"]';
 const TOOL_FALLBACK_APPROVAL = '[data-slot="tool-fallback-approval"]';
-const TOOL_FALLBACK_RECEIPT = '[data-slot="tool-fallback-approval-receipt"]';
 const TOOL_FALLBACK_RESULT = '[data-slot="tool-fallback-result"]';
 const ASSISTANT_MESSAGE = '[data-slot="aui_assistant-message-root"][data-role="assistant"]';
 
@@ -551,23 +552,23 @@ function requestBodyOf(response: Response): unknown {
 }
 
 /**
- * Perform one action that sends `POST /chat`, and return the accepted response.
+ * Perform one action that sends `POST /chat`, and read the stream the agent answered.
  *
  * The waiter is registered before the action, so the stream it captures is the one the action
  * caused and a second run can never satisfy it. A non-200 answer is a named failure carrying
  * the body the agent refused with, because a refused turn is a product or gate condition, never
- * a scene that silently observes nothing. The stream body is read separately, so a caller can
- * assert the UI the decision produced before it reads the continuation to its terminator.
+ * a scene that silently observes nothing.
  */
-async function chatResponseFrom(
+async function chatTurnFrom(
   page: Page,
   agentOrigin: string,
   action: () => Promise<void>,
   description: string,
-): Promise<Response> {
+): Promise<ChatTurn> {
   const accepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
   await action();
   const response = await accepted;
+  const requestBody = requestBodyOf(response);
   const status = response.status();
   if (status !== 200) {
     let refusal: string;
@@ -580,24 +581,8 @@ async function chatResponseFrom(
       `${description}: POST /chat answered HTTP ${status} instead of a stream (body ${refusal.slice(0, 400)})`,
     );
   }
-  return response;
-}
-
-/** The turn one accepted `POST /chat` response carries: its request body and its parsed stream. */
-async function chatTurnOf(response: Response, description: string): Promise<ChatTurn> {
-  const requestBody = requestBodyOf(response);
   const body = await readChatStreamBody(response, description);
-  return { status: response.status(), body, stream: chatStreamOf(body), requestBody };
-}
-
-/** Perform one action that sends `POST /chat`, read the stream it answered, and return the turn. */
-async function chatTurnFrom(
-  page: Page,
-  agentOrigin: string,
-  action: () => Promise<void>,
-  description: string,
-): Promise<ChatTurn> {
-  return chatTurnOf(await chatResponseFrom(page, agentOrigin, action, description), description);
+  return { status, body, stream: chatStreamOf(body), requestBody };
 }
 
 /** The protocol identity one stream's `RUN_STARTED` states. */
@@ -798,9 +783,10 @@ async function readRenderedApproval(
  * Press `Allow` on the official gate and read the continuation it dispatched.
  *
  * The official runtime sends one covered `resume[]` for the whole batch after every gate is
- * answered and never retries; it settles the gate on the official `Allowed` receipt as soon as
- * the decision is recorded — which is the UI's own report that the press was taken. The receipt
- * is asserted before the continuation stream is read, so it is observed in its settled state.
+ * answered and never retries. Its settled `Allowed` receipt is transient: the runtime no longer
+ * displays it once the resumed run starts (T1/D24), so this file does not require it. The
+ * wire resume is asserted by the caller, and the final tool result / `Used tool` state of the
+ * official `ToolFallback` is what remains visible after the continuation settles.
  */
 async function pressAllow(
   page: Page,
@@ -808,7 +794,7 @@ async function pressAllow(
   gate: Locator,
   description: string,
 ): Promise<ChatTurn> {
-  const response = await chatResponseFrom(
+  return chatTurnFrom(
     page,
     agentOrigin,
     async () => {
@@ -816,12 +802,6 @@ async function pressAllow(
     },
     description,
   );
-  const receipt = page.locator(TOOL_FALLBACK_RECEIPT);
-  await expect(receipt, 'the official gate must settle on its Allowed receipt')
-    .toHaveCount(1, { timeout: AGENT_DECISION_WAIT_MS });
-  await expect(receipt).toContainText(ALLOWED_RECEIPT);
-  await expect(receipt, 'the receipt records the allowed outcome').toHaveAttribute('data-outcome', 'allowed');
-  return chatTurnOf(response, description);
 }
 
 /**
