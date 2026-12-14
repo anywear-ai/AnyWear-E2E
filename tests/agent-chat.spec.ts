@@ -1406,12 +1406,33 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       expect(continuedTerminator.type, 'an approved continuation closes its protocol run with a terminator')
         .toBe('RUN_FINISHED');
       expect(outcomeTypeOf(continuedTerminator), 'a continued run that finishes states the success outcome').toBe('success');
-      // The official ToolFallback reports the completed call with its own `Used tool` label.
-      const usedTool = page.locator(TOOL_FALLBACK_ROOT).locator(TOOL_FALLBACK_TRIGGER_LABEL)
-        .filter({ hasText: 'Used tool' });
-      await expect(usedTool, 'the completed tool call states the official Used tool label')
+      // The resumed run is no longer action-pending, so the official DefaultToolGroup collapses
+      // and its panel — including the ToolFallback — unmounts. Reopen that group through its
+      // own trigger, scoped to the assistant message that owns the gated call, then open the
+      // ToolFallback through its trigger before asserting the completed call and its result.
+      const approvalMessage = page.locator(ASSISTANT_MESSAGE).filter({
+        has: page.locator('[data-slot="tool-group-root"]'),
+      });
+      await expect(approvalMessage, 'the assistant message owning the gated call carries its tool group')
         .toHaveCount(1, { timeout: AGENT_DECISION_WAIT_MS });
-      await expect(usedTool).toContainText(APPROVAL_TOOL);
+      const usedGroup = approvalMessage.locator('[data-slot="tool-group-root"]');
+      await expect(usedGroup).toHaveCount(1);
+      const usedGroupTrigger = usedGroup.locator('[data-slot="tool-group-trigger"]');
+      await expect(usedGroupTrigger).toContainText('1 tool call');
+      if (await usedGroupTrigger.getAttribute('aria-expanded') !== 'true') {
+        await usedGroupTrigger.click();
+      }
+      const usedToolCall = usedGroup.locator(TOOL_FALLBACK_ROOT);
+      await expect(usedToolCall, 'the reopened official ToolFallback shows the completed call')
+        .toHaveCount(1, { timeout: AGENT_DECISION_WAIT_MS });
+      const usedToolTrigger = usedToolCall.locator(TOOL_FALLBACK_TRIGGER_LABEL);
+      await expect(usedToolTrigger, 'the completed tool call states the official Used tool label')
+        .toContainText('Used tool');
+      await expect(usedToolTrigger).toContainText(APPROVAL_TOOL);
+      const usedFallbackTrigger = usedToolCall.locator('[data-slot="tool-fallback-trigger"]');
+      if (await usedFallbackTrigger.getAttribute('aria-expanded') !== 'true') {
+        await usedFallbackTrigger.click();
+      }
 
       // ---- The terminal run, and the effect it produced. ----------------------------------
       const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
@@ -1438,6 +1459,23 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
         'a succeeded run carries no RUN_ERROR frame',
       ).toHaveLength(0);
+      // The approved call's own result is the generation handle the Agent recorded; the
+      // reopened official ToolFallback must render that result, not just its label.
+      const approvedResults = terminalEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
+      ));
+      expect(approvedResults, 'the approved call records exactly one tool result').toHaveLength(1);
+      expect(toolResultErrorOf(approvedResults[0]), 'the approved tool result is not an error').toBeUndefined();
+      const approvedContent = approvedResults[0].payload.content;
+      if (typeof approvedContent !== 'string') {
+        throw new AgentWireFailure('the approved tool result carries no JSON content string');
+      }
+      const approvedValue = JSON.parse(approvedContent) as { generationId?: unknown };
+      expect(typeof approvedValue.generationId, 'the approved tool result names the generation it created').toBe('string');
+      const approvedGenerationId = approvedValue.generationId as string;
+      expect(approvedGenerationId, 'the approved tool result states a non-empty generation handle').not.toBe('');
+      await expect(usedToolCall.locator(TOOL_FALLBACK_RESULT), 'the reopened fallback carries the approved result')
+        .toContainText(approvedGenerationId, { timeout: AGENT_DECISION_WAIT_MS });
       // Proof 3, over the whole try-on run: neither the parked nor the resumed invocation
       // dispatched a specialist, so neither carries a subagent fact. The pair is proved on the
       // wardrobe turn, before the park.
@@ -1833,6 +1871,12 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       const toolTrigger = toolCall.locator(TOOL_FALLBACK_TRIGGER_LABEL);
       await expect(toolTrigger, 'the completed call states the official Used tool label').toContainText('Used tool');
       await expect(toolTrigger).toContainText(APPROVAL_TOOL);
+      // Reopening the tool group remounts the official ToolFallback closed; open its own
+      // trigger before asserting the result it renders for the refused call.
+      const resultTrigger = toolCall.locator('[data-slot="tool-fallback-trigger"]');
+      if (await resultTrigger.getAttribute('aria-expanded') !== 'true') {
+        await resultTrigger.click();
+      }
       await expect(toolCall.locator(TOOL_FALLBACK_RESULT), 'the rendered call carries the Service\'s refusal text')
         .toContainText(toolError, { timeout: AGENT_DECISION_WAIT_MS });
       await expect(page.getByRole('alert'), 'no danger banner stands in for the recorded tool failure').toHaveCount(0);
