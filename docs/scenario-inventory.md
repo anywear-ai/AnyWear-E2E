@@ -47,8 +47,8 @@ renders `agent=-`, and `trigger=manual` covers re-runs and diagnostics.
 Since [#226](https://github.com/git-malu/AnyWear/issues/226) the deploy chain's `full` uses
 `deploy-gate`. `release-gate` has two producers: a person dispatching the gate directly, which
 carries no `dispatched_by`, and `AnyWear-Infra`'s scheduled entry (`schedule.yml`), whose
-`hold` job dispatches it from inside the writer's held run with that run's URL. A `deploy-gate`
-run is named `Beta E2E gate: full · deploy-gate · service=<expected_service_commit> agent=<expected_agent_commit> · by <dispatched run URL>`.
+gate job (`hold` before #491's rename to `e2e-gate`) dispatches it from inside the writer's held
+run with that run's URL. A `deploy-gate` run is named `Beta E2E gate: full · deploy-gate · service=<expected_service_commit> agent=<expected_agent_commit> · by <dispatched run URL>`.
 `full` compares the expected Service commit, and the expected agent commit when the dispatch
 named the agent triple, with the live `/health` and `GET <agent_url>/chat/health` values,
 re-reads the same identities after the suite, and verifies the immutable Service release

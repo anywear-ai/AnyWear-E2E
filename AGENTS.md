@@ -153,14 +153,15 @@ Run install and build commands from this repository.
   `AnyWear-Infra` App token (`actions: read` only), lists the nonterminal `mutate.yml` and
   scheduled-entry runs across `requested`, `waiting`, `pending`, `queued` and `in_progress` in
   `scripts/writer-admission.mjs`, and refuses only when a successfully read list names a run
-  that is not this dispatch's `dispatched_by` while that run's hold job (`e2e-hold` for
-  `mutate.yml`, `hold` for the scheduled entry) is nonterminal. An unreadable list warns and
-  admits. The automated dispatches (`deploy-gate`, `deploy-smoke`, `scheduled`) run inside
-  the writer's held run and skip the read, so a queued writer cannot refuse them. Only
-  `schedule.yml`'s `release-gate` child names its own writer run and is admitted by that one
-  comparison; a hand dispatch (`manual`, and a direct `release-gate`) carries no
-  `dispatched_by` at all, so it can exempt nothing and is admitted only while no writer holds
-  the tuple; do not add a second exemption path.
+  that is not this dispatch's `dispatched_by` while that run's gate job is nonterminal. The
+  accepted gate-job names are `e2e-hold` or `e2e-gate` for `mutate.yml`, and `hold` or
+  `e2e-gate` for the scheduled entry: #491 Step A accepts both names until Gate C retires the
+  old ones. An unreadable list warns and admits. The automated dispatches (`deploy-gate`,
+  `deploy-smoke`, `scheduled`) run inside the writer's held run and skip the read, so a queued
+  writer cannot refuse them. Only `schedule.yml`'s `release-gate` child names its own writer
+  run and is admitted by that one comparison; a hand dispatch (`manual`, and a direct
+  `release-gate`) carries no `dispatched_by` at all, so it can exempt nothing and is admitted
+  only while no writer holds the tuple; do not add a second exemption path.
 - Attribution follows the creator, not the address (#217). Every protected credential step
   assumes `beta-e2e-qualification-role` with
   `role-session-name: e2e-${{ github.run_id }}-${{ github.run_attempt }}`, and

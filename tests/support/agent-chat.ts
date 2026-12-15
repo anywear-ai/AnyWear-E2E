@@ -7,9 +7,10 @@ import { isJsonContentType } from './service-json-response.mjs';
  *
  * The agent is a separate deployable (`AnyWear-Agent`) with its own ECS service and its own
  * database, but it is served by the **same** CloudFront origin as the Service: `/chat` and
- * `/chat/*` route to the agent target group. `AnyWear-Infra`'s `e2e-hold` already uses that
- * origin as `AGENT_URL`, so the suite needs no new environment variable — the agent origin is
- * the `E2E_SERVICE_URL` origin, and no workflow surface changes.
+ * `/chat/*` route to the agent target group. `AnyWear-Infra`'s gate job (`e2e-hold` before
+ * #491's rename to `e2e-gate`) already uses that origin as `AGENT_URL`, so the suite needs no
+ * new environment variable — the agent origin is the `E2E_SERVICE_URL` origin, and no workflow
+ * surface changes.
  *
  * What the wire is, and therefore what this module can read:
  *

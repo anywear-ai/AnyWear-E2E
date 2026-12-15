@@ -9,7 +9,7 @@ import { ghApi, repositoryReadEnvironment } from './github-read.mjs';
 // condition:
 //
 //   refuse only when a *successfully read* list of nonterminal Infra writer runs names a run
-//   that is not the run in this dispatch's `dispatched_by`, while that run's hold job is
+//   that is not the run in this dispatch's `dispatched_by`, while that run's gate job is
 //   nonterminal.
 //
 // Everything else admits, and an unreadable list records a warning and admits: an operator
@@ -22,9 +22,11 @@ import { ghApi, repositoryReadEnvironment } from './github-read.mjs';
 // the writer's held run.
 //
 // A dispatch that does reach the read and names its own writer run in `dispatched_by` is
-// admitted by the same one comparison, never by a second exemption path: `mutate.yml`'s
-// `e2e-hold` job holds its `full`, and the scheduled entry's `hold` job holds its `reconcile`.
-// That is why the rule needs no special case for a deploying run's parent.
+// admitted by the same one comparison, never by a second exemption path: `mutate.yml`'s gate
+// job holds its `full`, and the scheduled entry's gate job holds its `reconcile`. #491 Step A
+// accepts both gate-job names for each workflow — `e2e-hold` or `e2e-gate` for `mutate.yml`,
+// `hold` or `e2e-gate` for the scheduled entry — until Gate C retires the old names. That is
+// why the rule needs no special case for a deploying run's parent.
 //
 // The read is credential-free for AWS: it mints nothing itself, declares no environment and
 // makes no cloud call. Its only input is one App installation token narrowed to
@@ -46,19 +48,23 @@ export const NONTERMINAL_RUN_STATUSES = Object.freeze([
   'in_progress',
 ]);
 
-// The Infra hold-job contract (§7 of ADR-0033). A writer run holds the served tuple while one
-// of its hold jobs exists and that job has not reached `completed`. The job names are the only
+// The Infra gate-job contract (§7 of ADR-0033). A writer run holds the served tuple while one
+// of its gate jobs exists and that job has not reached `completed`. The job names are the only
 // per-workflow fact this read needs, and they are the reviewed contract with the other
-// repository's workflows.
+// repository's workflows. The constant keeps the `HOLD` name because it names the hold
+// invariant; its values are the accepted gate-job names.
 //
-// #358 renamed `mutate.yml`'s hold job to `e2e-hold` (in `AnyWear-Infra`'s step 4, after this
-// repository's rename). Both names held during that transition; only the current name is
-// accepted now, so a stale writer spelling can no longer mask a holder. The map stays a list of
-// accepted names per workflow because that is the shape the rule reads, and a future rename
-// repeats the same reader-compatibility move.
+// #358 renamed `mutate.yml`'s gate job from its retired spelling to `e2e-hold` through this
+// same reader-first move. #491 repeats it: Step A (this map) accepts the old and the new gate-job
+// name for both workflows — `e2e-hold` and `e2e-gate` for `mutate.yml`, `hold` and `e2e-gate`
+// for `schedule.yml` — so neither side of the Infra rename is invisible to this read. The Infra
+// rename (Step B) must not merge until Gate B passes and must merge after this change. Gate C
+// (the linked follow-up) retires the old names, pins `['e2e-gate']` for both workflows and adds
+// `e2e-hold` to the retired-literal guards. The map stays a list of accepted names per
+// workflow because that is the shape the rule reads and the shape the retirement shrinks.
 export const INFRA_WRITER_HOLD_JOBS = Object.freeze({
-  'mutate.yml': Object.freeze(['e2e-hold']),
-  'schedule.yml': Object.freeze(['hold']),
+  'mutate.yml': Object.freeze(['e2e-hold', 'e2e-gate']),
+  'schedule.yml': Object.freeze(['hold', 'e2e-gate']),
 });
 
 export const RUN_PAGE_SIZE = 100;
@@ -133,10 +139,11 @@ export function parseWriterJobs(bytes, run) {
   return payload.jobs;
 }
 
-// The hold rule itself: one of the workflow's accepted hold jobs exists and has not reached a
+// The hold rule itself: one of the workflow's accepted gate jobs exists and has not reached a
 // terminal state. A job the run never created, and a job that already completed, both stop
-// holding. `holdJobs` is one name or a list of accepted names, which is how the transition
-// admits both the current and the retired spelling of a renamed job.
+// holding. `holdJobs` is one name or a list of accepted names: since #491 Step A the list holds
+// the old and the new gate-job name, so a run whose job still carries either spelling holds the
+// tuple. Gate C shrinks each list back to `e2e-gate`.
 export function holdingJob(jobs, holdJobs) {
   if (!Array.isArray(jobs)) throw new Error('An AnyWear-Infra writer run job list must be a list');
   const accepted = Array.isArray(holdJobs) ? holdJobs : [holdJobs];
@@ -217,8 +224,9 @@ const USAGE = `Usage: node scripts/writer-admission.mjs [--dispatched-by <url>]
 
 Reads the nonterminal AnyWear-Infra writer runs (mutate.yml and the scheduled entry) across
 requested, waiting, pending, queued and in_progress, and admits this qualification unless one
-of them is a foreign run whose hold job (e2e-hold for mutate.yml, hold for the scheduled entry)
-is nonterminal. It fails open
+of them is a foreign run whose gate job is nonterminal. #491 Step A accepts both gate-job names
+for each writer workflow until Gate C retires the old ones: mutate.yml e2e-hold or e2e-gate,
+schedule.yml hold or e2e-gate. It fails open
 with a warning when a list or a run's job list cannot be read, and it refuses by naming the
 holding run and the queued alternative. It makes no AWS call, holds no environment and writes
 nothing.
