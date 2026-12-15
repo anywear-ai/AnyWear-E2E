@@ -45,9 +45,9 @@ function reader({ runs = {}, jobs = {}, unreadable = [] } = {}) {
 }
 
 // (a) The deploying run's own `full` is exempt by construction: its `dispatched_by` names the
-// Infra run that is holding it, so that run is never a foreign holder even while its hold job
+// Infra run that is holding it, so that run is never a foreign holder even while its gate job
 // is nonterminal.
-test('a self-dispatched writer run is admitted while its own hold job is nonterminal', async () => {
+test('a self-dispatched writer run is admitted while its own gate job is nonterminal', async () => {
   const parent = 101;
   const read = reader({
     runs: { [runsPath('mutate.yml', 'in_progress')]: runList(runEntry(parent)) },
@@ -64,9 +64,9 @@ test('a self-dispatched writer run is admitted while its own hold job is nonterm
   assert.equal(read.reads.includes(jobsPath(parent)), false, 'the parent run must not be read as a candidate holder');
 });
 
-// (b) A foreign nonterminal writer run whose hold job is nonterminal refuses, and the refusal
+// (b) A foreign nonterminal writer run whose gate job is nonterminal refuses, and the refusal
 // names it and points at the queued alternative.
-test('a foreign writer run with a nonterminal hold job refuses by name', async () => {
+test('a foreign writer run with a nonterminal gate job refuses by name', async () => {
   const holder = 202;
   const read = reader({
     runs: { [runsPath('mutate.yml', 'in_progress')]: runList(runEntry(holder)) },
@@ -88,9 +88,10 @@ test('a foreign writer run with a nonterminal hold job refuses by name', async (
   assert.match(result.refusal, /anywear-infra-runtime/);
 });
 
-// The scheduled entry's hold job is `hold`, not a `mutate.yml` name; the map is the Infra
-// contract and each workflow is judged by its own job names.
-test('the scheduled entry holds through its hold job', async () => {
+// The scheduled entry's gate job is `hold` (accepted alongside the new `e2e-gate` name), not a
+// `mutate.yml` name; the map is the Infra contract and each workflow is judged by its own job
+// names.
+test('the scheduled entry holds through its gate job', async () => {
   const holder = 203;
   const read = reader({
     runs: { [runsPath('schedule.yml', 'waiting')]: runList(runEntry(holder, 'schedule.yml')) },
@@ -103,47 +104,79 @@ test('the scheduled entry holds through its hold job', async () => {
   assert.ok(result.refusal.includes(runUrl(holder)));
 });
 
-// #358: `AnyWear-Infra` renamed `mutate.yml`'s hold job to `e2e-hold`. The retired spelling is
-// gone from the accepted set, so a run whose only hold job still carries the old name reports no
-// holder: a stale spelling can no longer mask a writer holding the tuple.
-test('only the current mutate.yml hold-job name holds', async () => {
+// #491 Step A: each writer workflow accepts both its old gate-job name and the new `e2e-gate`
+// name, so a run whose gate job still carries either spelling holds the tuple. The retired
+// `qualify-hold` spelling stays out of both accepted sets.
+test('both accepted mutate.yml gate-job names hold while nonterminal; qualify-hold does not', async () => {
   assert.deepEqual({ ...INFRA_WRITER_HOLD_JOBS }, {
-    'mutate.yml': ['e2e-hold'],
-    'schedule.yml': ['hold'],
+    'mutate.yml': ['e2e-hold', 'e2e-gate'],
+    'schedule.yml': ['hold', 'e2e-gate'],
   });
-  const holder = 204;
-  const read = reader({
-    runs: { [runsPath('mutate.yml', 'in_progress')]: runList(runEntry(holder)) },
-    jobs: { [jobsPath(holder)]: jobList({ name: 'e2e-hold', status: 'in_progress' }) },
-  });
-  const result = await evaluateWriterAdmission({ dispatchedBy: runUrl(101), run: read });
-  assert.equal(result.admitted, false, 'e2e-hold must hold');
-  assert.equal(result.holder.holdJob, 'e2e-hold');
-  assert.match(result.refusal, /its e2e-hold job is "in_progress"/);
+  for (const [index, name] of ['e2e-hold', 'e2e-gate'].entries()) {
+    const holder = 204 + index;
+    const read = reader({
+      runs: { [runsPath('mutate.yml', 'in_progress')]: runList(runEntry(holder)) },
+      jobs: { [jobsPath(holder)]: jobList({ name, status: 'in_progress' }) },
+    });
+    const result = await evaluateWriterAdmission({ dispatchedBy: runUrl(101), run: read });
+    assert.equal(result.admitted, false, `${name} must hold`);
+    assert.equal(result.holder.holdJob, name);
+    assert.match(result.refusal, new RegExp(`its ${name} job is "in_progress"`));
+  }
 
   // The retired name is not accepted, in any position.
   assert.equal(holdingJob([{ name: 'qualify-hold', status: 'in_progress' }], INFRA_WRITER_HOLD_JOBS['mutate.yml']), null,
     'the retired qualify-hold name must not hold');
   assert.equal(INFRA_WRITER_HOLD_JOBS['mutate.yml'].includes('qualify-hold'), false,
     'the retired qualify-hold name must be gone from the accepted set');
+  assert.equal(INFRA_WRITER_HOLD_JOBS['schedule.yml'].includes('qualify-hold'), false,
+    'the retired qualify-hold name must be gone from the schedule accepted set');
   const retiredRead = reader({
     runs: { [runsPath('mutate.yml', 'in_progress')]: runList(runEntry(205)) },
     jobs: { [jobsPath(205)]: jobList({ name: 'qualify-hold', status: 'in_progress' }) },
   });
   assert.equal((await evaluateWriterAdmission({ dispatchedBy: runUrl(101), run: retiredRead })).admitted, true,
-    'a retired-named hold job is not a holder');
+    'a retired-named gate job is not a holder');
 
-  // The current name only holds while it is nonterminal, and no other job name holds.
+  // Each accepted name only holds while it is nonterminal, and no other job name holds.
   assert.equal(holdingJob([{ name: 'e2e-hold', status: 'completed' }], INFRA_WRITER_HOLD_JOBS['mutate.yml']), null);
+  assert.equal(holdingJob([{ name: 'e2e-gate', status: 'completed' }], INFRA_WRITER_HOLD_JOBS['mutate.yml']), null);
   assert.equal(holdingJob([{ name: 'deploy', status: 'in_progress' }], INFRA_WRITER_HOLD_JOBS['mutate.yml']), null);
-  // The scheduled entry keeps its own name and is judged by its own list.
+  // The scheduled entry accepts its own old name and the new `e2e-gate`; a `mutate.yml`-only
+  // spelling is judged by its own list.
   assert.equal(holdingJob([{ name: 'hold', status: 'in_progress' }], INFRA_WRITER_HOLD_JOBS['schedule.yml']).name, 'hold');
+  assert.equal(holdingJob([{ name: 'e2e-gate', status: 'in_progress' }], INFRA_WRITER_HOLD_JOBS['schedule.yml']).name, 'e2e-gate');
   assert.equal(holdingJob([{ name: 'e2e-hold', status: 'in_progress' }], INFRA_WRITER_HOLD_JOBS['schedule.yml']), null);
 });
 
-// (c) A nonterminal writer run whose hold job already completed, or that never created one,
+// #491 Step A: both accepted gate-job names hold for both writer workflows, so a foreign
+// operator dispatch is refused whichever spelling the running Infra gate job carries.
+for (const [workflow, names] of [
+  ['mutate.yml', ['e2e-hold', 'e2e-gate']],
+  ['schedule.yml', ['hold', 'e2e-gate']],
+]) {
+  for (const name of names) {
+    test(`${workflow}'s accepted ${name} gate job holds a foreign operator dispatch`, async () => {
+      const holder = 808;
+      const read = reader({
+        runs: { [runsPath(workflow, 'in_progress')]: runList(runEntry(holder, workflow)) },
+        jobs: { [jobsPath(holder)]: jobList({ name, status: 'in_progress' }) },
+      });
+      const result = await evaluateWriterAdmission({ run: read });
+
+      assert.equal(result.admitted, false, `${workflow}'s ${name} gate job must hold`);
+      assert.equal(result.holder.url, runUrl(holder));
+      assert.equal(result.holder.workflow, workflow);
+      assert.equal(result.holder.holdJob, name);
+      assert.equal(result.holder.holdStatus, 'in_progress');
+      assert.match(result.refusal, new RegExp(`its ${name} job is "in_progress"`));
+    });
+  }
+}
+
+// (c) A nonterminal writer run whose gate job already completed, or that never created one,
 // does not hold.
-test('a nonterminal writer run whose hold job is terminal or absent admits', async () => {
+test('a nonterminal writer run whose gate job is terminal or absent admits', async () => {
   const terminal = 303;
   const absent = 304;
   const read = reader({
@@ -195,10 +228,11 @@ test('an unreadable run list or job list warns and admits', async () => {
 // writer workflows, one request per pair.
 test('the read queries exactly the five nonterminal statuses and both writer workflows', async () => {
   assert.deepEqual([...NONTERMINAL_RUN_STATUSES], ['requested', 'waiting', 'pending', 'queued', 'in_progress']);
-  // #358: `mutate.yml` accepts only its renamed hold job, `schedule.yml` keeps `hold`.
+  // #491 Step A: both workflows accept their old gate-job name and the new `e2e-gate` until
+  // Gate C retires the old names.
   assert.deepEqual({ ...INFRA_WRITER_HOLD_JOBS }, {
-    'mutate.yml': ['e2e-hold'],
-    'schedule.yml': ['hold'],
+    'mutate.yml': ['e2e-hold', 'e2e-gate'],
+    'schedule.yml': ['hold', 'e2e-gate'],
   });
 
   const read = reader();
@@ -233,7 +267,7 @@ test('a manual dispatch with no dispatched_by is admitted only when no foreign h
 
 test('a run naming an unknown workflow, another workflow or a mismatched URL is not a read', async () => {
   // The response must belong to the workflow that was queried: a run whose path names another
-  // workflow cannot be judged by this workflow's hold job.
+  // workflow cannot be judged by this workflow's gate job.
   assert.throws(() => parseWriterRuns(JSON.stringify({
     workflow_runs: [{ id: 11, html_url: runUrl(11), path: '.github/workflows/other.yml' }],
   }), 'mutate.yml'), /belongs to "\.github\/workflows\/other\.yml", not mutate\.yml/);

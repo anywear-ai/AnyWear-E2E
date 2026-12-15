@@ -11,9 +11,9 @@ name: Beta E2E gate
 # agent-free run are told apart by the name alone.
 #
 # The run name is a cross-repository read contract: `AnyWear-Infra`'s `e2e-admission.mjs`
-# filters its repository run list by the `Beta E2E gate: full` prefix, and its `e2e-hold` job
-# reads this run's URL back from its own dispatch. Keep the ` · ` separators and the four
-# segments exactly as they are.
+# filters its repository run list by the `Beta E2E gate: full` prefix, and its gate job
+# (`e2e-hold` before #491's rename, `e2e-gate` after) reads this run's URL back from its own
+# dispatch. Keep the ` · ` separators and the four segments exactly as they are.
 run-name: "Beta E2E gate: ${{ inputs.operation }} · ${{ inputs.trigger }} · service=${{ inputs.expected_service_commit || '-' }} agent=${{ inputs.expected_agent_commit || '-' }} · by ${{ inputs.dispatched_by || format('@{0}', github.actor) }}"
 
 # The E2E deployable unit's single manual entry: the gate. One protected dispatch surface
@@ -313,10 +313,11 @@ jobs:
               ;;
             deploy-gate)
               # #226: the deploy chain's gate names the Service commit it deployed. It is the
-              # `full` the Infra `e2e-hold` job dispatches, so a dispatch with any other
-              # operation, no expected commit or a displaced worker slot is a mistake refused
-              # here, before the reconcile job or the suite. #363: it is an automation dispatch,
-              # so it must name the dispatching Infra run's HTTPS URL.
+              # `full` the Infra gate job dispatches (`e2e-hold` before #491's rename to
+              # `e2e-gate`), so a dispatch with any other operation, no expected commit or a
+              # displaced worker slot is a mistake refused here, before the reconcile job or the
+              # suite. #363: it is an automation dispatch, so it must name the dispatching Infra
+              # run's HTTPS URL.
               # #416: the deploy chain reads the live agent before it dispatches, so this trigger
               # always names the pair. A `deploy-gate` without the triple is refused rather than
               # degraded to a Service-only run.
@@ -441,8 +442,9 @@ jobs:
           permission-actions: read
 
       # The admission reads the nonterminal Infra writer runs and refuses only when a
-      # successfully read list names a foreign run whose hold job (`e2e-hold` for `mutate.yml`,
-      # `hold` for the scheduled entry) is nonterminal. An unreadable list warns and admits, so
+      # successfully read list names a foreign run whose gate job is nonterminal (`mutate.yml`:
+      # `e2e-hold` or `e2e-gate`; the scheduled entry: `hold` or `e2e-gate` — #491 Step A accepts
+      # both names until Gate C retires the old ones). An unreadable list warns and admits, so
       # a failing writer cannot lock the operator out of diagnosing it.
       - name: Admit this gate only when no Infra writer holds the tuple
         if: inputs.trigger == 'manual' || inputs.trigger == 'release-gate'

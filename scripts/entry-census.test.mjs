@@ -62,9 +62,9 @@ const GATE_REPORT_PATH = 'test-results/beta-e2e-report.json';
 // a short-lived refusal stub for dispatches that still named it; step 5 of the issue deletes the
 // stub, so the retired name must not exist in the workflow directory at all.
 const RETIRED_ENTRY = 'beta-qualification.yml';
-// The retired dispatch trigger values and the retired Infra hold-job name. Step 5 of #358
+// The retired dispatch trigger values and the retired Infra gate-job name. Step 5 of #358
 // deletes them from the entry, the validator and the admission gate once `AnyWear-Infra`
-// dispatches the gate values and runs the renamed hold job.
+// dispatches the gate values and runs the renamed gate job.
 const RETIRED_TRIGGERS = Object.freeze(['deploy-qualify', 'release-qualify']);
 const RETIRED_HOLD_JOB = 'qualify-hold';
 
@@ -827,11 +827,11 @@ test('[c1] no workflow or shipped script carries a version ARN or a second reade
 
 test('[c2] the retired workflow file and the retired dispatch literals are gone', () => {
   // #358 step 5: the refusal stub, the two retired trigger spellings and the retired Infra
-  // hold-job name were the last transitional literals in this repository. They are deleted once
-  // `AnyWear-Infra` dispatches `deploy-gate`/`release-gate` and runs `e2e-hold`; the census keeps
-  // them deleted, because each one's failure mode is silent: an old-name dispatch would 404, an
-  // old trigger value would be refused at dispatch, and an old hold-job name would make a live
-  // writer invisible to the admission read.
+  // gate-job name were the last transitional literals in this repository. They are deleted once
+  // `AnyWear-Infra` dispatches `deploy-gate`/`release-gate` and runs its gate job; the census
+  // keeps them deleted, because each one's failure mode is silent: an old-name dispatch would
+  // 404, an old trigger value would be refused at dispatch, and an old gate-job name would make
+  // a live writer invisible to the admission read.
   assert.equal(existsSync(join(directory, RETIRED_ENTRY)), false,
     `${RETIRED_ENTRY} must not exist: the entry is beta-e2e.yml and the stub is deleted`);
   assert.deepEqual(entries.filter((name) => name.includes('beta-qualification')), [],
@@ -844,19 +844,20 @@ test('[c2] the retired workflow file and the retired dispatch literals are gone'
     }
   }
   for (const [name, source] of sources) {
-    assert.equal(source.includes(RETIRED_HOLD_JOB), false, `${name} must not name the retired Infra hold job ${RETIRED_HOLD_JOB}`);
+    assert.equal(source.includes(RETIRED_HOLD_JOB), false, `${name} must not name the retired Infra gate job ${RETIRED_HOLD_JOB}`);
   }
-  // The writer admission shipped script accepts the current name only.
+  // #491 Step A: the writer admission shipped script accepts both the old and the new gate-job
+  // name for each workflow until the Gate C cleanup retires the old names.
   const admission = readFileSync(join(repositoryRoot, 'scripts', 'writer-admission.mjs'), 'utf8');
   assert.equal(admission.includes(RETIRED_HOLD_JOB), false,
-    `scripts/writer-admission.mjs must not accept the retired hold job ${RETIRED_HOLD_JOB}`);
-  assert.match(admission, /'mutate\.yml': Object\.freeze\(\['e2e-hold'\]\)/);
-  assert.match(admission, /'schedule\.yml': Object\.freeze\(\['hold'\]\)/);
+    `scripts/writer-admission.mjs must not accept the retired gate job ${RETIRED_HOLD_JOB}`);
+  assert.match(admission, /'mutate\.yml': Object\.freeze\(\['e2e-hold', 'e2e-gate'\]\)/);
+  assert.match(admission, /'schedule\.yml': Object\.freeze\(\['hold', 'e2e-gate'\]\)/);
 });
 
 test('[c3] the docs carry no retired literal', () => {
   // #358 step 5 cleans the prose the way it cleaned the code. A doc that still describes the
-  // ledger, the retired trigger values, the retired hold-job name or the old entry file name
+  // ledger, the retired trigger values, the retired gate-job name or the old entry file name
   // sends a reader to a mechanism that no longer exists.
   const docs = ['AGENTS.md', 'README.md', 'docs/account-reconcile.md', 'docs/scenario-inventory.md'];
   // The one file allowed to name the retired lifecycle path: it documents the named exception

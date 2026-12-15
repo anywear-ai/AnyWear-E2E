@@ -209,11 +209,12 @@ dispatch
 (`trigger=manual`, all three operations, or `trigger=release-gate`) the preflight also
 performs the outbound writer admission (#344): it lists the nonterminal `AnyWear-Infra` writer
 runs (`mutate.yml` and the scheduled entry) through a read-only `AnyWear-Infra` App token and
-refuses only when a foreign run's hold job (`e2e-hold` or `hold`) is still nonterminal,
-failing open with a warning when a list cannot be read; only a `release-gate` gate that
-`AnyWear-Infra`'s scheduled entry dispatched names its own writer run in `dispatched_by` and is
-admitted by that one comparison, while a hand dispatch carries no value and so can exempt no
-holding writer. The automated dispatches
+refuses only when a foreign run's gate job (`e2e-hold` or `e2e-gate` for `mutate.yml`; `hold`
+or `e2e-gate` for the scheduled entry, the dual acceptance of #491 Step A until Gate C retires
+the old names) is still nonterminal, failing open with a warning when a list cannot be read;
+only a `release-gate` gate that `AnyWear-Infra`'s scheduled entry dispatched names its own
+writer run in `dispatched_by` and is admitted by that one comparison, while a hand dispatch
+carries no value and so can exempt no holding writer. The automated dispatches
 (`deploy-gate`, `deploy-smoke`, `scheduled`) are started by the writer inside its held run
 and skip the read, so they cannot be refused by a queued writer. Each run is named
 `Beta E2E gate: <operation> · <trigger> · service=<expected_service_commit or -> agent=<expected_agent_commit or -> · by <dispatched_by or @actor>`
