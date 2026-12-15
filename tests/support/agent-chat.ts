@@ -1,5 +1,5 @@
 import { expect } from '@playwright/test';
-import type { APIRequestContext, APIResponse, Response } from '@playwright/test';
+import type { APIRequestContext, APIResponse, Page, Response } from '@playwright/test';
 import { isJsonContentType } from './service-json-response.mjs';
 
 /**
@@ -462,12 +462,14 @@ export function durableRunIdOfRunId(runId: string): string | undefined {
 }
 
 /**
- * The assistant messages the run's last `MESSAGES_SNAPSHOT` carried.
+ * The raw messages the run's last `MESSAGES_SNAPSHOT` carried.
  *
- * A parked run publishes one before its interrupting `RUN_FINISHED`, and that snapshot is the
- * only copy of the transcript a rebuilt client can repaint from — no transcript is persisted
- * locally (`stylist_chat_frontend.md` §5.1). Its size is therefore the number of parts a
- * correct repaint may render, and more is a duplicated part.
+ * A parked run publishes one before its interrupting `RUN_FINISHED`. After #500's
+ * conversation-wide history decision this is the **current run's** transcript only: a cold
+ * rebuild restores prior runs from `GET /chat/threads/{threadId}/messages` (excluding the active
+ * durable run), prepends them, and appends this run from its journal/snapshot. Snapshot length
+ * is therefore not an upper bound on the assistant messages a rebuilt thread may render; use
+ * the ordered complete-transcript helper below for that claim.
  */
 export function snapshotMessagesOf(events: readonly AguiEvent[]): readonly unknown[] {
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -477,6 +479,149 @@ export function snapshotMessagesOf(events: readonly AguiEvent[]): readonly unkno
     return Array.isArray(messages) ? messages : [];
   }
   return [];
+}
+
+/** One assistant message's stable, render-normalized transcript identity. */
+export interface AssistantTranscriptMessage {
+  /** Rendered prose after markdown formatting is removed and whitespace is normalized. */
+  readonly text: string;
+  /** Tool names in the message's own tool-call order (pending and completed alike). */
+  readonly toolCalls: readonly string[];
+}
+
+/** The expected rebuilt assistant transcript, grouped by source and in display order. */
+export interface ExpectedAssistantTranscript {
+  /** Completed assistant messages restored from prior runs by the conversation-wide history read. */
+  readonly prior: readonly AssistantTranscriptMessage[];
+  /** Assistant messages of the active parked run from its journal's last snapshot. */
+  readonly current: readonly AssistantTranscriptMessage[];
+  /** The complete ordered transcript: prior runs followed by the active run. */
+  readonly ordered: readonly AssistantTranscriptMessage[];
+}
+
+function normalizeTranscriptWhitespace(value: string): string {
+  return value
+    .replace(/\u00a0/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n+/g, ' ')
+    .trim();
+}
+
+/**
+ * Approximate the visible text CommonMark/GFM produces for the subset used by an Assistant
+ * reply: paragraphs, emphasis/strong, inline code, links, headings, quotes and simple lists.
+ * The DOM comparator uses the browser's rendered `innerText`; normalizing the wire's markdown
+ * source to the same whitespace-collapsed text keeps formatting (not content) out of the
+ * signature while any changed words still fail the comparison.
+ */
+function assistantMarkdownAsRenderedText(source: string): string {
+  let value = source.replace(/\r\n?/g, '\n');
+  value = value.replace(/^\s{0,3}```[^\n]*\n([\s\S]*?)^\s{0,3}```\s*$/gm, '$1');
+  value = value.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  value = value.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  value = value.replace(/`([^`]*)`/g, '$1');
+  value = value.replace(/(\*\*|__)(.+?)\1/gs, '$2');
+  value = value.replace(/~~(.+?)~~/gs, '$1');
+  value = value.replace(/(?<!\w)([*_])(?=\S)(.+?)(?<=\S)\1(?!\w)/gs, '$2');
+  value = value.replace(/^\s{0,3}#{1,6}\s+/gm, '');
+  value = value.replace(/^\s{0,3}>\s?/gm, '');
+  value = value.replace(/^\s{0,3}(?:[-+*]|\d+[.)])\s+/gm, '');
+  value = value.replace(/^\s*:?-{3,}:?\s*$/gm, '');
+  value = value.replace(/\|/g, ' ');
+  value = value.replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1');
+  return normalizeTranscriptWhitespace(value);
+}
+
+function assistantTranscriptOfMessage(message: unknown, where: string): AssistantTranscriptMessage {
+  if (!isRecord(message) || message.role !== 'assistant') {
+    throw new Error(`${where}: expected an AG-UI assistant message`);
+  }
+  if (typeof message.content !== 'string') {
+    throw new Error(`${where}: the assistant message content is not a string`);
+  }
+  const toolCalls: string[] = [];
+  if (message.toolCalls !== undefined) {
+    if (!Array.isArray(message.toolCalls)) {
+      throw new Error(`${where}: the assistant message toolCalls member is not an array`);
+    }
+    for (const [index, call] of message.toolCalls.entries()) {
+      if (!isRecord(call)) throw new Error(`${where}: toolCalls[${index}] is not an object`);
+      const fn = isRecord(call.function) ? call.function : undefined;
+      const name = textOf(fn?.name) ?? textOf(call.name);
+      if (name === undefined) throw new Error(`${where}: toolCalls[${index}] names no tool`);
+      toolCalls.push(name);
+    }
+  }
+  return { text: assistantMarkdownAsRenderedText(message.content), toolCalls };
+}
+
+/**
+ * Build the complete expected assistant transcript for a cold rebuild during a park:
+ * conversation-history assistant messages of every prior run (the active durable run is
+ * excluded, exactly as the Client does), followed in order by the active run's assistant
+ * messages from its journal's last `MESSAGES_SNAPSHOT`.
+ *
+ * Each signature carries normalized text plus ordered tool names, so the earlier completed
+ * reply and the current tool-only gated reply have distinct identities. Comparing the ordered
+ * array rejects a duplicate of either message, either omission, reordering and text or
+ * tool-call substitution rather than merely bounding the total count.
+ */
+export function expectedAssistantTranscript(input: {
+  readonly historyEntries: readonly {
+    readonly runId: string;
+    readonly message: Readonly<Record<string, unknown>>;
+  }[];
+  readonly currentRunId: string;
+  readonly parkedEvents: readonly AguiEvent[];
+}): ExpectedAssistantTranscript {
+  const prior: AssistantTranscriptMessage[] = [];
+  for (const entry of input.historyEntries) {
+    if (entry.runId === input.currentRunId) continue;
+    if (entry.message.role !== 'assistant') continue;
+    const id = typeof entry.message.id === 'string' ? entry.message.id : '(no id)';
+    prior.push(assistantTranscriptOfMessage(entry.message, `History assistant message ${id} of run ${entry.runId}`));
+  }
+  const current: AssistantTranscriptMessage[] = [];
+  for (const [index, message] of snapshotMessagesOf(input.parkedEvents).entries()) {
+    if (!isRecord(message) || message.role !== 'assistant') continue;
+    const id = typeof message.id === 'string' ? message.id : '(no id)';
+    current.push(assistantTranscriptOfMessage(message, `Parked snapshot assistant message ${id} (index ${index})`));
+  }
+  return { prior, current, ordered: [...prior, ...current] };
+}
+
+/**
+ * Read the deployed Thread's rendered assistant messages in DOM order as the same stable
+ * signature as {@link expectedAssistantTranscript}.
+ *
+ * Prose comes only from the official Markdown renderer's `.aui-md` wrappers via the browser's
+ * rendered `innerText`, so paragraph/emphasis markup follows the display output. Tool identity
+ * comes from the official `ToolFallback` trigger's `<b>` name, which is the tool name the
+ * snapshot carries (`Waiting on tool: start_vto` before approval and `Used tool: start_vto`
+ * after it). No product test hook supplies a message id.
+ */
+export async function renderedAssistantTranscript(page: Page): Promise<readonly AssistantTranscriptMessage[]> {
+  const raw = await page.locator(
+    '[data-slot="aui_assistant-message-root"][data-role="assistant"]',
+  ).evaluateAll((roots) => roots.map((root) => {
+    const content = root.querySelector('[data-slot="aui_assistant-message-content"]');
+    if (!(content instanceof HTMLElement)) {
+      throw new Error('an assistant message has no official content root');
+    }
+    const text = Array.from(content.querySelectorAll('.aui-md')).map((node) => (
+      node instanceof HTMLElement ? node.innerText : (node.textContent ?? '')
+    )).join('\n');
+    const toolCalls = Array.from(
+      content.querySelectorAll('[data-slot="tool-fallback-trigger-label"] b'),
+    ).map((node) => (node.textContent ?? '').trim()).filter((name) => name.length > 0);
+    return { text, toolCalls };
+  }));
+  return raw.map((message) => ({
+    text: normalizeTranscriptWhitespace(message.text),
+    toolCalls: message.toolCalls,
+  }));
 }
 
 /** The tool call ids the events of one type name, in journal order. */
