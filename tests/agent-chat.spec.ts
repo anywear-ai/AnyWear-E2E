@@ -2,7 +2,7 @@ import { expect, login, test } from './support/fixtures.js';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { ListTasksCommand, type ECSClient } from '@aws-sdk/client-ecs';
-import type { Locator, Page, Response } from '@playwright/test';
+import type { APIResponse, Locator, Page, Response } from '@playwright/test';
 import { assertE2EExecution } from '../scripts/execution-guard.mjs';
 import { requireEnvironment } from './support/account.js';
 import { CLIENT_VERSION_HEADERS } from './support/client-version.js';
@@ -12,11 +12,33 @@ import {
   type ProductResult,
   type ResourceRef,
 } from './support/cleanup-operation.js';
+import { closeAttemptBusinessCleanup } from './support/attempt-cleanup-registry.js';
 import {
   readServiceJson,
   serviceOriginOf,
   serviceResponseMatcher,
 } from './support/service-json-response.mjs';
+import {
+  expectDurableUserImagePart,
+  historyActivityOf,
+  imageActivitiesOf,
+  imageUrlRequestCount,
+  imageUrlsAnswerOf,
+  journalUserImagePartsOf,
+  newestWireUserMessage,
+  newestWireUserImages,
+  readAgentImageCapabilities,
+  readThreadHistory,
+  recordImageUrlsTraffic,
+  renderedChatMessages,
+  signedUrlOwners,
+  toolCallArgumentsOf,
+  userImagePartsOfMessage,
+  userMessageTextOf,
+  type ImageUrlsExchange,
+  type ImageUrlsTraffic,
+  type RenderedChatMessage,
+} from './support/agent-chat-images.js';
 import {
   AGENT_APPROVAL_ROW_WAIT_MS,
   AGENT_CARD_WAIT_MS,
@@ -83,10 +105,12 @@ import {
 /**
  * The chat agent inside the Beta release gate, on the AG-UI wire (#460).
  *
- * Three deployed scenes prove the claims the gate makes about the stylist chat surface: one
+ * Four deployed scenes prove the claims the gate makes about the stylist chat surface: one
  * approval executes exactly one effect, an agent task killed mid-run recovers with no second
- * effect, and a tool call the deployed Service refuses ends the run as a recorded tool failure
- * with no effect. They drive the deployed Client (`/stylist`: the official assistant-ui `Thread`
+ * effect, a tool call the deployed Service refuses ends the run as a recorded tool failure
+ * with no effect, and images travel in both directions through the official composer, the
+ * approval-gated wardrobe copy, the wardrobe-image activity and the conversation-wide history.
+ * They drive the deployed Client (`/stylist`: the official assistant-ui `Thread`
  * with its `Message input`/`Send message` composer, and the official `ToolFallback` approval
  * gate with its `Allow`/`Deny` controls and, once the continuation settles, its `Used tool`
  * result) and observe the deployed agent through its own public reads (`GET /chat/health`,
@@ -134,7 +158,7 @@ import {
  * Why one file with `mode: 'serial'`: the agent service runs `desiredCount: 1`, so the recovery
  * scene takes the whole agent down for about a minute. The destructive stop must never overlap
  * another agent scenario, and no other `@regression` scenario touches `/chat`. Within the file
- * the approval scene runs first, then the kill, then the refused call.
+ * the approval scene runs first, then the kill, then the refused call, then the image-chat scene.
  *
  * Every wait is a bounded `expect.poll` that states the behaviour it outlasts, never a latency
  * assertion. Every missing precondition — an unreadable agent health, an ungranted
@@ -228,6 +252,18 @@ interface WardrobeItem {
   taggingStatus: string;
   taggingStateVersion: number;
   archivedAt: string | null;
+}
+
+/** One gallery image on the Service's wardrobe item read. */
+interface WardrobeImageEntry {
+  imageId: string;
+  isPrimary: boolean;
+  view: string | null;
+}
+
+/** The wardrobe item read model the deployed Service returns for one captured item. */
+interface WardrobeItemDetail extends WardrobeItem {
+  images: WardrobeImageEntry[];
 }
 
 /**
@@ -993,7 +1029,11 @@ interface ParkedStream {
  * bound to a `TOOL_CALL_START`/`TOOL_CALL_END` the run rendered, the tool's prompt, an ISO
  * expiry and the one shared S1 `responseSchema` the official seam answers.
  */
-function expectInterruptingPark(stream: ChatStream, description: string): ParkedStream {
+function expectInterruptingPark(
+  stream: ChatStream,
+  description: string,
+  expectedTool: string = APPROVAL_TOOL,
+): ParkedStream {
   const identity = protocolIdentityOf(stream, description);
   const terminator = stream.events[stream.events.length - 1];
   expect(terminator.type, `${description}: a park ends its protocol run with RUN_FINISHED`).toBe('RUN_FINISHED');
@@ -1012,7 +1052,8 @@ function expectInterruptingPark(stream: ChatStream, description: string): Parked
       throw new AgentWireFailure(`${description}: an approval gate names no toolCallId, so no rendered call can own it`);
     }
     toolCallIds.push(toolCallId);
-    expect(interrupt.message, `${description}: the gate states the prompt for the tool it gates`).toBe(APPROVAL_PROMPT);
+    expect(interrupt.message, `${description}: the gate states the prompt for the tool it gates`)
+      .toBe(`approval required for ${expectedTool}`);
     expect(interrupt.responseSchema, `${description}: the gate publishes the seam-safe S1 response schema`)
       .toEqual(APPROVAL_RESPONSE_SCHEMA);
     expect(
@@ -1023,7 +1064,7 @@ function expectInterruptingPark(stream: ChatStream, description: string): Parked
       event.type === 'TOOL_CALL_START' && event.payload.toolCallId === toolCallId
     ));
     expect(starts, `${description}: the gate is bound to exactly one TOOL_CALL_START for its toolCallId`).toHaveLength(1);
-    expect(starts[0].payload.toolCallName, `${description}: the gated call is the start_vto tool call`).toBe(APPROVAL_TOOL);
+    expect(starts[0].payload.toolCallName, `${description}: the gated call is the ${expectedTool} tool call`).toBe(expectedTool);
     const ends = stream.events.filter((event) => (
       event.type === 'TOOL_CALL_END' && event.payload.toolCallId === toolCallId
     ));
@@ -1472,6 +1513,87 @@ async function missedKillWindowEvidence(ecs: ECSClient): Promise<string> {
   }
 }
 
+/** The bound on the Service finishing its ordinary account/object deletion after the scene. */
+const ACCOUNT_DELETION_CLEANUP_WAIT_MS = 180_000;
+
+/**
+ * Retire this attempt's own leased account with the ordinary self-service DELETE.
+ *
+ * The image-chat scene creates three chat attachments, which are Service image records with no
+ * single-resource DELETE route. After DirectTeardown has removed and read back the captured
+ * wardrobe items, this is the deployed product's own owned-image enumeration: it deletes the
+ * chat attachments, the account row and the Cognito identity together. `409
+ * ACCOUNT_WORK_IN_PROGRESS` is a retryable state while a short-lived task finishes, so the
+ * cleanup polls inside its stated bound. The Service's two named 502s are its own documented
+ * completion boundaries: `IDENTITY_DELETION_INCOMPLETE` means every row and object is gone and
+ * only the worker-fixture-owned identity remains (that fixture deletes it by its captured
+ * identity), and `OBJECT_DELETION_INCOMPLETE` means the account and identity are gone while the
+ * durable object-deletion manifest is reaped by the Service worker. Both are recorded and
+ * accepted; any other answer fails cleanup by name and flips the attempt's business declaration
+ * to failed before the worker-lease fixture runs.
+ */
+async function deleteAttemptOwnedAccount(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+): Promise<void> {
+  const deadline = Date.now() + ACCOUNT_DELETION_CLEANUP_WAIT_MS;
+  let last: string;
+  for (;;) {
+    let response: APIResponse;
+    try {
+      response = await page.request.delete(`${serviceUrl}/users/me`, {
+        headers,
+        timeout: AGENT_READ_TIMEOUT_MS,
+      });
+    } catch (error) {
+      last = `DELETE /users/me could not be read: ${errorMessageOf(error)}`;
+      if (Date.now() >= deadline) {
+        throw new Error(`${last} (within ${ACCOUNT_DELETION_CLEANUP_WAIT_MS} ms)`, { cause: error });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      continue;
+    }
+    const status = response.status();
+    if (status === 204) return;
+    let errorCode: string | undefined;
+    try {
+      const body: unknown = await response.json();
+      if (recordOf(body) && typeof body.error === 'string') errorCode = body.error;
+    } catch {
+      // A non-JSON answer is still reported by status below.
+    }
+    last = `DELETE /users/me answered HTTP ${status}${errorCode === undefined ? '' : ` (${errorCode})`}`;
+    if (status === 409 && errorCode === 'ACCOUNT_WORK_IN_PROGRESS') {
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `The attempt-owned account was not deleted within ${ACCOUNT_DELETION_CLEANUP_WAIT_MS} ms: ${last}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      continue;
+    }
+    if (status === 502 && errorCode === 'IDENTITY_DELETION_INCOMPLETE') {
+      process.stderr.write(
+        'Image-chat cleanup: the account rows and objects are deleted; the worker-lease fixture '
+        + 'will delete the remaining captured Cognito identity\n',
+      );
+      return;
+    }
+    if (status === 502 && errorCode === 'OBJECT_DELETION_INCOMPLETE') {
+      process.stderr.write(
+        'Image-chat cleanup: the account and identity are deleted; the committed user_delete '
+        + 'object manifest is retried by the Service worker reaper\n',
+      );
+      return;
+    }
+    throw new Error(
+      `Deleting the attempt-owned account for image-attachment cleanup failed: ${last}. `
+      + 'The read-back of captured wardrobe items had already passed; the account remains for the worker lease gate',
+    );
+  }
+}
+
 /**
  * One attempt's setup and teardown, registered by every scenario's describe block.
  *
@@ -1480,7 +1602,7 @@ async function missedKillWindowEvidence(ecs: ECSClient): Promise<string> {
  * own scope whatever the product assertion reported, and the worker-lease fixture disposes of
  * the identity afterwards.
  */
-function useAgentChatAttempt(): void {
+function useAgentChatAttempt(options: { readonly deleteOwnedAccountAfterTeardown?: boolean } = {}): void {
   test.beforeEach(async ({ page, workerAccount }, testInfo) => {
     requireEnvironment('USER_POOL_ID');
     requireEnvironment('VITE_COGNITO_CLIENT_ID');
@@ -1550,10 +1672,28 @@ function useAgentChatAttempt(): void {
       expect(result.scope_state, result.quarantine_reason ?? 'teardown quarantined its scope').toBe('quarantined');
       throw new Error(`Teardown gate failed (${result.teardown_result}): ${result.quarantine_reason ?? 'unknown'}`);
     }
+    // Chat attachments are Service image records with no single-resource DELETE route. Once the
+    // captured wardrobe items have been removed and proved absent, the image-chat scene retires
+    // its own leased account through the ordinary self-service deletion. That is the product's
+    // own owned-image enumeration: it removes the chat attachments (and any red-path leftovers),
+    // then the worker-lease fixture sees the already-deleted identity and releases the address.
+    if (options.deleteOwnedAccountAfterTeardown === true && authorization) {
+      try {
+        await deleteAttemptOwnedAccount(
+          page,
+          requireEnvironment('E2E_SERVICE_URL'),
+          serviceHeaders(authorization),
+        );
+      } catch (error) {
+        const reason = `account deletion cleanup failed: ${errorMessageOf(error)}`;
+        closeAttemptBusinessCleanup(testInfo, { teardownResult: 'failed', reason });
+        throw new Error(reason, { cause: error });
+      }
+    }
   });
 }
 
-// One cleanup operation per scenario: each test registers its own attempt scope, so the three
+// One cleanup operation per scenario: each test registers its own attempt scope, so the four
 // scenarios in this file never share a scope or a lease generation. A renamed test fails here
 // instead of silently reusing another scenario's scope.
 const ATTEMPT_SCOPES = new Map([
@@ -1563,9 +1703,11 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::agent-task-killed-mid-run'],
   ['records a refused tool call with no effect',
     'agent-chat.spec.ts::refused-tool-call-no-effect'],
+  ['exchanges images in both directions across turns, reload and unavailable state',
+    'agent-chat.spec.ts::image-chat-bidirectional-history'],
 ]);
 
-// The attempt's own state, shared by the three serial scenarios' hooks.
+// The attempt's own state, shared by the four serial scenarios' hooks.
 let teardown: DirectTeardown | undefined;
 // The bearer header this attempt authenticated with; never persisted.
 let authorization: string | undefined;
@@ -2339,6 +2481,1048 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       productResult = 'passed';
     } finally {
       traffic.stop();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Bidirectional image chat (#500).
+//
+// The four token-driven tool/reply choices below are model-owned. Each user prompt names the
+// requested outcome and, where an id is required, the exact item id the deployed Service
+// returned for this attempt; the assertions then read the Agent's published AG-UI stream/journal
+// and the Service's own read models instead of trusting a model's prose.
+// ---------------------------------------------------------------------------------------------
+
+const ADD_WARDROBE_IMAGE_TOOL = 'add_wardrobe_item';
+const SHOW_WARDROBE_IMAGES_TOOL = 'show_wardrobe_images';
+const IMAGE_APPROVAL_PROMPT = `approval required for ${ADD_WARDROBE_IMAGE_TOOL}`;
+const ADD_DENY_PROMPT = 'Please use add_wardrobe_item to add the garment in this attached photo to my wardrobe.';
+const ADD_ALLOW_PROMPT = 'Please use add_wardrobe_item to add the garment in this newly attached photo to my wardrobe.';
+const FINAL_IMAGE_PROMPT = 'Please look at this newly attached garment photo and describe it briefly in one sentence. Do not add it to my wardrobe.';
+const USER_MESSAGE_ROOT = '[data-slot="aui_user-message-root"]';
+const IMAGE_CHAT_TIMEOUT_MS = 1_500_000;
+const IMAGE_CHAT_UI_WAIT_MS = 120_000;
+const IMAGE_CHAT_TAGGING_WAIT_MS = 600_000;
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function showWardrobeImagePrompt(item: { id: string; name: string }): string {
+  return `Please call show_wardrobe_images with items [{"itemId":"${item.id}"}] to show me the picture of my ${item.name} wardrobe item.`;
+}
+
+async function readWardrobeList(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+): Promise<WardrobeItem[]> {
+  const response = await page.request.get(`${serviceUrl}/wardrobe`, { headers });
+  expect(response.status()).toBe(200);
+  return await readServiceJson<WardrobeItem[]>(response);
+}
+
+async function readWardrobeItemDetail(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  itemId: string,
+): Promise<WardrobeItemDetail> {
+  const response = await page.request.get(`${serviceUrl}/wardrobe/items/${itemId}`, { headers });
+  expect(response.status(), `GET /wardrobe/items/${itemId} must read the attempt's own item`).toBe(200);
+  return await readServiceJson<WardrobeItemDetail>(response);
+}
+
+function primaryImageOf(item: WardrobeItemDetail, description: string): WardrobeImageEntry {
+  const image = item.images.find((entry) => entry.isPrimary) ?? item.images[0];
+  if (image === undefined) throw new Error(`${description}: wardrobe item ${item.id} carries no gallery image`);
+  expect(image.imageId, `${description}: the gallery image carries a uuid imageId`).toMatch(UUID_TEXT);
+  return image;
+}
+
+async function waitForWardrobeItemReady(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  itemId: string,
+  description: string,
+): Promise<WardrobeItemDetail> {
+  let latest: WardrobeItemDetail | undefined;
+  await expect.poll(async () => {
+    latest = await readWardrobeItemDetail(page, serviceUrl, headers, itemId);
+    return latest.taggingStatus;
+  }, {
+    timeout: IMAGE_CHAT_TAGGING_WAIT_MS,
+    intervals: [1_000, 2_000, 5_000],
+  }).toBe('ready');
+  if (latest === undefined) throw new Error(`${description}: the wardrobe item was never read`);
+  return latest;
+}
+
+/** The real Service's answer to one owner-scoped image signing read. */
+async function postImageUrls(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  imageIds: readonly string[],
+): Promise<unknown> {
+  const response = await page.request.post(`${serviceUrl}/images/urls`, {
+    headers,
+    data: { imageIds },
+  });
+  expect(response.status(), 'the owner-scoped POST /images/urls must be admitted').toBe(200);
+  return await readServiceJson<unknown>(response);
+}
+
+interface AttachedImageTurn {
+  readonly turn: ChatTurn;
+  readonly imageId: string;
+}
+
+/**
+ * Attach one real garment fixture through the official composer, send it, and capture the three
+ * Service upload/confirm/sign boundaries plus the AG-UI `ImagePart.metadata.anywear.imageId` the
+ * deployed Client put on the newest user message. The fixture is an actual photo; no image bytes
+ * are put in the request body.
+ */
+async function sendAttachedImageTurn(
+  page: Page,
+  agentOrigin: string,
+  serviceUrl: string,
+  serviceJson: ServiceJson,
+  headers: Record<string, string>,
+  prompt: string,
+  description: string,
+): Promise<AttachedImageTurn> {
+  const uploadUrlResponse = page.waitForResponse(
+    serviceJson({ method: 'POST', path: '/images/upload-url' }),
+    { timeout: AGENT_CARD_WAIT_MS },
+  );
+  const uploadResponse = page.waitForResponse(
+    serviceJson({ method: 'POST', path: '/images/upload' }),
+    { timeout: AGENT_CARD_WAIT_MS },
+  );
+  const turn = await chatTurnFrom(
+    page,
+    agentOrigin,
+    serviceUrl,
+    headers,
+    async () => {
+      const addAttachment = page.getByRole('button', { name: 'Add Attachment', exact: true });
+      await expect(addAttachment, `${description}: the released Client shows the official attachment control`)
+        .toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+      await expect(addAttachment).toBeEnabled();
+      const chooser = page.waitForEvent('filechooser');
+      await addAttachment.click();
+      await (await chooser).setFiles(uploadFixture);
+      // `add` validates the container and decodes dimensions asynchronously. Sending is enabled
+      // by the typed text alone, so wait for the official composer's completed attachment tile
+      // before submitting; otherwise the click can race validation and send the text without
+      // its image. The tile's own accessible name is the official `Preview <filename>` label.
+      await expect(
+        page.locator('[data-slot="aui_composer-shell"]').getByRole('button', {
+          name: 'Preview dummy.png',
+          exact: true,
+        }),
+        `${description}: the composer holds the validated image preview before Send`,
+      ).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+      await messageInput(page).fill(prompt);
+      await expect(sendMessage(page), `${description}: the uploaded garment photo can be sent`)
+        .toBeEnabled({ timeout: AGENT_CARD_WAIT_MS });
+      assertE2EExecution();
+      await sendMessage(page).click();
+    },
+    description,
+  );
+  expect(turn.status, `${description}: the image-bearing turn must be accepted as a stream`).toBe(200);
+  const urlAnswer = await uploadUrlResponse;
+  const confirmedAnswer = await uploadResponse;
+  expect(urlAnswer.status(), `${description}: the chat attachment reservation is admitted`).toBe(200);
+  expect(confirmedAnswer.status(), `${description}: the chat attachment confirmation is admitted`).toBe(200);
+  let requestedReservation: unknown;
+  try {
+    requestedReservation = urlAnswer.request().postDataJSON();
+  } catch {
+    requestedReservation = undefined;
+  }
+  expect(requestedReservation, `${description}: the Client requests the chat attachment kind for a PNG`).toEqual({
+    contentType: 'image/png',
+  });
+  const confirmed = await readServiceJson<{ imageId: string; contentType: string; byteSize: number }>(confirmedAnswer);
+  expect(confirmed.imageId, `${description}: confirmation mints the chat attachment imageId`).toMatch(UUID_TEXT);
+  expect(confirmed.contentType).toBe('image/png');
+  expect(confirmed.byteSize).toBeGreaterThan(0);
+  expect(
+    await confirmedAnswer.request().headerValue('idempotency-key'),
+    `${description}: confirmation carries the reservation's idempotency key`,
+  ).toBeTruthy();
+
+  const sent = newestWireUserImages(turn.requestBody);
+  expect(sent, `${description}: the newest RunAgentInput user message carries exactly the one attached image`)
+    .toHaveLength(1);
+  expect(sent[0].imageId, `${description}: the wire imageId is the confirmed chat attachment id`)
+    .toBe(confirmed.imageId);
+  expect(sent[0].sourceType, `${description}: the wire carries a url ImagePart source`).toBe('url');
+  expect(sent[0].sourceValue.startsWith('data:'), `${description}: the wire carries no inline image bytes`).toBe(false);
+  expect(sent[0].mimeType).toBe('image/png');
+  return { turn, imageId: confirmed.imageId };
+}
+
+/** One rendered image occurrence, in conversation order, with its rendered state. */
+interface RenderedImageEvidence {
+  readonly role: 'user' | 'assistant';
+  readonly imageId: string | null;
+  readonly src: string | null;
+  readonly loaded: boolean;
+  readonly unavailable: boolean;
+  readonly retryVisible: boolean;
+  readonly caption: string | null;
+  /** The image id whose `/images/urls` answer carried this `<img src>`, if any. */
+  readonly urlOwner: string | null;
+}
+
+function renderedImageEvidence(
+  messages: readonly RenderedChatMessage[],
+  exchanges: readonly ImageUrlsExchange[],
+): readonly RenderedImageEvidence[] {
+  const owners = signedUrlOwners(exchanges);
+  const images: RenderedImageEvidence[] = [];
+  for (const message of messages) {
+    if (message.role === 'user') {
+      for (const image of message.userImages) {
+        images.push({
+          role: 'user',
+          imageId: owners.get(image.src) ?? null,
+          src: image.src,
+          loaded: image.loaded,
+          unavailable: false,
+          retryVisible: false,
+          caption: null,
+          urlOwner: owners.get(image.src) ?? null,
+        });
+      }
+    } else if (message.role === 'assistant') {
+      for (const figure of message.figures) {
+        images.push({
+          role: 'assistant',
+          imageId: figure.imageId === '' ? null : figure.imageId,
+          src: figure.src,
+          loaded: figure.loaded,
+          unavailable: figure.unavailable,
+          retryVisible: figure.retryVisible,
+          caption: figure.caption,
+          urlOwner: figure.src === null ? null : (owners.get(figure.src) ?? null),
+        });
+      }
+    }
+  }
+  return images;
+}
+
+/**
+ * A stable view of the rendered images: sender, stable id, whether the real `<img>` loaded, and
+ * whether the URL resolved for that id is the URL painted on the element. A substituted image is
+ * therefore a named `substituted` state, never a matching thumbnail.
+ */
+function imageRenderView(images: readonly RenderedImageEvidence[]): readonly Record<string, unknown>[] {
+  return images.map((image) => ({
+    role: image.role,
+    imageId: image.imageId,
+    state: image.unavailable
+      ? (image.retryVisible ? 'unavailable' : 'unavailable-without-retry')
+      : image.loaded
+        ? (image.urlOwner !== null && image.urlOwner === image.imageId ? 'loaded' : 'substituted')
+        : 'not-loaded',
+    caption: image.caption,
+  }));
+}
+
+/** Poll the deployed Thread until its rendered images match the exact expected sequence/state. */
+async function expectRenderedImageStates(
+  page: Page,
+  imageTraffic: ImageUrlsTraffic,
+  expected: readonly Record<string, unknown>[],
+  description: string,
+): Promise<void> {
+  let last: readonly Record<string, unknown>[] = [];
+  try {
+    await expect.poll(async () => {
+      last = imageRenderView(renderedImageEvidence(
+        await renderedChatMessages(page),
+        await imageTraffic.exchanges(),
+      ));
+      return last;
+    }, {
+      timeout: IMAGE_CHAT_UI_WAIT_MS,
+      intervals: [250, 500, 1_000, 2_000],
+    }).toEqual(expected);
+  } catch (error) {
+    throw new Error(
+      `${description}: rendered images did not reach the expected sequence within ${IMAGE_CHAT_UI_WAIT_MS} ms; `
+      + `last observed ${JSON.stringify(last)}`,
+      { cause: error },
+    );
+  }
+}
+
+/** The last user bubble must show exactly the newly uploaded chat image and no other image. */
+async function expectLatestUserBubbleImage(
+  page: Page,
+  imageTraffic: ImageUrlsTraffic,
+  imageId: string,
+): Promise<void> {
+  await expect.poll(async () => {
+    const messages = await renderedChatMessages(page);
+    const userMessages = messages.filter((message) => message.role === 'user');
+    const latest = userMessages[userMessages.length - 1];
+    if (latest === undefined || latest.userImages.length !== 1) return false;
+    const owners = signedUrlOwners(await imageTraffic.exchanges());
+    const image = latest.userImages[0];
+    if (!image.loaded) return false;
+    // Immediately after a send the official attachment view deliberately prefers the local
+    // `blob:` object URL held by the pending attachment; the identity is bound on the wire by
+    // `newestWireUserImages` in the caller. A server URL, when painted, must belong to the same
+    // imageId. A restored/parked bubble painted from the refs-only journal must therefore still
+    // resolve to a loadable URL, never a dangling `anywear-image:` source.
+    const owner = owners.get(image.src);
+    return owner === undefined ? image.src.startsWith('blob:') : owner === imageId;
+  }, {
+    timeout: IMAGE_CHAT_UI_WAIT_MS,
+    intervals: [250, 500, 1_000, 2_000],
+  }).toBe(true);
+  const latest = page.locator(USER_MESSAGE_ROOT).last();
+  // The user attachment is painted by the official AttachmentUI through AvatarImage with an
+  // empty alt, which is correct decorative markup and has no accessible `img` role. Query the
+  // element itself instead of `getByRole('img')`.
+  const userImage = latest.locator('img');
+  await expect(userImage).toHaveCount(1);
+  await expect.poll(async () => await userImage.evaluate((img) => {
+    const element = img as HTMLImageElement;
+    return element.complete && element.naturalWidth > 0;
+  })).toBe(true);
+}
+
+/** The one official `ToolFallback` gate for the approval-gated image copy. */
+async function renderedAddWardrobeItemGate(page: Page): Promise<{ readonly gate: Locator; readonly tool: Locator }> {
+  const promptGates = page.locator(TOOL_FALLBACK_APPROVAL).filter({ hasText: IMAGE_APPROVAL_PROMPT });
+  await expect(promptGates, `the deployed Client must render the official ${ADD_WARDROBE_IMAGE_TOOL} Allow/Deny gate`)
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  const gate = promptGates.first();
+  await expect(gate).toBeVisible();
+  const tool = page.locator(TOOL_FALLBACK_ROOT).filter({ has: promptGates });
+  await expect(tool, `the image-copy approval renders in exactly one official ToolFallback`).toHaveCount(1);
+  await expect(tool.locator(TOOL_FALLBACK_TRIGGER_LABEL), 'the approval ToolFallback names add_wardrobe_item')
+    .toContainText(ADD_WARDROBE_IMAGE_TOOL);
+  await expect(gate.getByRole('button', { name: ALLOW_LABEL, exact: true })).toBeEnabled();
+  await expect(gate.getByRole('button', { name: DENY_LABEL, exact: true })).toBeEnabled();
+  return { gate, tool };
+}
+
+/** Press one official approval decision and read the continuation stream it sends. */
+function pressApprovalDecision(
+  page: Page,
+  agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  gate: Locator,
+  decision: 'Allow' | 'Deny',
+  description: string,
+): Promise<ChatTurn> {
+  return chatTurnFrom(
+    page,
+    agentOrigin,
+    serviceUrl,
+    headers,
+    async () => {
+      assertE2EExecution();
+      await gate.getByRole('button', { name: decision, exact: true }).click();
+    },
+    description,
+  );
+}
+
+interface HistoryImageOccurrence {
+  readonly runId: string;
+  readonly role: 'user' | 'assistant';
+  readonly imageId: string;
+  readonly itemId: string | null;
+  readonly name: string | null;
+}
+
+/**
+ * The image occurrences the conversation-wide history read carries, in API order. User parts are
+ * validated as the stable refs-only durable form; activity descriptors are already validated by
+ * the shared parser and are checked here against the stream's item association.
+ */
+function historyImagesOf(
+  history: Awaited<ReturnType<typeof readThreadHistory>>,
+): readonly HistoryImageOccurrence[] {
+  const occurrences: HistoryImageOccurrence[] = [];
+  for (const entry of history.entries) {
+    const parts = userImagePartsOfMessage(entry.message, `history message ${entry.message.id}`);
+    for (const part of parts) {
+      expectDurableUserImagePart(part, `history message ${entry.message.id}`);
+      expect(part.mimeType, `history user image ${part.imageId} keeps its mimeType`).toBe('image/png');
+      occurrences.push({
+        runId: entry.runId,
+        role: 'user',
+        imageId: part.imageId,
+        itemId: null,
+        name: null,
+      });
+    }
+    const activity = historyActivityOf(entry);
+    if (activity !== undefined) {
+      for (const descriptor of activity.descriptors) {
+        occurrences.push({
+          runId: entry.runId,
+          role: 'assistant',
+          imageId: descriptor.imageId,
+          itemId: descriptor.itemId ?? null,
+          name: descriptor.name,
+        });
+      }
+    }
+  }
+  return occurrences;
+}
+
+test.describe('Stylist chat exchanges images in both directions across turns, reload and unavailable state @regression @full-stack', () => {
+  // Multiple model calls plus one paid auto-tagging task per attempt: never retry automatically.
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt({ deleteOwnedAccountAfterTeardown: true });
+
+  test('exchanges images in both directions across turns, reload and unavailable state', async ({ page }) => {
+    test.setTimeout(IMAGE_CHAT_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceOrigin = serviceOriginOf(serviceUrl);
+    const serviceJson = serviceJsonFor(serviceUrl);
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+
+    // The Beta tuple must advertise the approved vision configuration before any upload starts.
+    // A deployment without it is a named precondition failure, never a silently skipped image
+    // scenario and never a false claim that the Agent saw an image.
+    const capabilities = await readAgentImageCapabilities(page.request, serviceUrl, headers);
+    expect(
+      capabilities.available,
+      'GET /chat/capabilities must report image input available on the image-qualified Beta tuple',
+    ).toBe(true);
+    expect(capabilities.visionModelConfigured, 'the approved AGENT_VISION_MODEL_ID must be configured').toBe(true);
+    expect(capabilities.types).toEqual(expect.arrayContaining(['image/jpeg', 'image/png', 'image/webp']));
+    expect(capabilities.maxImagesPerMessage).toBe(4);
+    expect(capabilities.maxImagesPerReply).toBe(4);
+
+    // One already-tagged wardrobe item gives the show request a real photo and caption that were
+    // never part of the chat before, so its first display proves a fresh POST /images/urls call.
+    const seed = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: seed.id });
+    const seedItem = await waitForWardrobeItemReady(page, serviceUrl, headers, seed.id, 'The showcase item');
+    const seedImage = primaryImageOf(seedItem, 'The showcase item');
+    const seedName = seedItem.name;
+    if (seedName === null || seedName.trim() === '') {
+      throw new Error('The auto-tagged showcase item must have a non-empty name for the caption proof');
+    }
+    const initialWardrobe = await readWardrobeList(page, serviceUrl, headers);
+    expect(initialWardrobe.map((item) => item.id), 'the showcase item is the attempt\'s only active wardrobe item')
+      .toEqual([seed.id]);
+
+    await openStylist(page);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    const imageTraffic = recordImageUrlsTraffic(page, serviceOrigin);
+    try {
+      // ---- Turn 1: attach a real garment photo, see it in the bubble, open the gate, Deny. ----
+      const deniedSend = await sendAttachedImageTurn(
+        page,
+        agentOrigin,
+        serviceUrl,
+        serviceJson,
+        headers,
+        ADD_DENY_PROMPT,
+        'The first attached garment turn the attempt sent',
+      );
+      const firstChatImageId = deniedSend.imageId;
+      await expectLatestUserBubbleImage(page, imageTraffic, firstChatImageId);
+      expect(userMessageTextOf(newestWireUserMessage(deniedSend.turn.requestBody)), 'the user bubble carries the add request')
+        .toContain('add_wardrobe_item');
+
+      const firstTurn = deniedSend.turn;
+      expectWellFormedAguiStream(firstTurn.stream, 'The first image-bearing protocol run');
+      const deniedPark = expectInterruptingPark(
+        firstTurn.stream,
+        'The first image-bearing protocol run',
+        ADD_WARDROBE_IMAGE_TOOL,
+      );
+      expect(deniedPark.interrupts, 'the image-copy write parks exactly one approval').toHaveLength(1);
+      const denyInterrupt = deniedPark.interrupts[0];
+      if (denyInterrupt.toolCallId === null) throw new AgentWireFailure('the image-copy gate carries no toolCallId');
+      const denyToolCallId = denyInterrupt.toolCallId;
+      const denyRunId = deniedPark.identity.durableRunId;
+      const threadId = deniedPark.identity.threadId;
+      const denyGate = await renderedAddWardrobeItemGate(page);
+      const denyApproval = await waitForPendingApproval(page.request, serviceUrl, headers, denyInterrupt.id, {
+        timeout: AGENT_APPROVAL_ROW_WAIT_MS,
+        description: 'The add_wardrobe_item gate the deployed Client rendered',
+      });
+      expect(denyApproval.toolName, 'the pending approval is the image-copy write tool').toBe(ADD_WARDROBE_IMAGE_TOOL);
+      expect(denyApproval.runId, 'the pending approval belongs to the parked image-bearing run').toBe(denyRunId);
+
+      const deniedContinuation = await pressApprovalDecision(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        denyGate.gate,
+        DENY_LABEL,
+        'The Deny continuation for add_wardrobe_item',
+      );
+      expect(deniedContinuation.status, 'the Deny continuation must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(deniedContinuation.stream, 'The Deny continuation');
+      const denyAnswers = expectCoveredResume(
+        deniedContinuation,
+        threadId,
+        deniedPark.interrupts,
+        'The Deny continuation',
+      );
+      expect(denyAnswers, 'one Deny press answers the single image-copy gate').toHaveLength(1);
+      expect(denyAnswers[0].status, 'Deny is a resolved approval answer').toBe('resolved');
+      expect(denyAnswers[0].payload, 'Deny sends the S1 approved:false payload').toEqual({ approved: false });
+      const denyContinued = protocolIdentityOf(deniedContinuation.stream, 'The Deny continuation');
+      expect(denyContinued.threadId).toBe(threadId);
+      expect(denyContinued.durableRunId).toBe(denyRunId);
+      expect(denyContinued.attempt, 'one Deny invocation bumps the durable attempt exactly once')
+        .toBe(deniedPark.identity.attempt + 1);
+      const denyPage = await waitForAgentRunPage(page.request, serviceUrl, headers, denyRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The denied image-copy run must reach a terminal status with its finish committed',
+        });
+      const denyEvents = wireEventsOf(denyPage);
+      const denyRuns = protocolRunsOf(denyRunId, denyEvents);
+      expect(denyRuns, 'one park and one Deny continuation are exactly two protocol runs').toHaveLength(2);
+      expect(denyRuns[0].terminator.type).toBe('RUN_FINISHED');
+      expect(outcomeTypeOf(denyRuns[0].terminator)).toBe('interrupt');
+      expect(denyRuns[1].terminator.type).toBe('RUN_FINISHED');
+      expect(denyEvents.filter((event) => event.type === 'RUN_ERROR')).toEqual([]);
+      expect(
+        toolCallArgumentsOf(denyEvents, denyToolCallId, 'The denied add_wardrobe_item run'),
+        'the model chose add_wardrobe_item with the chat attachment id it was admitted to see',
+      ).toEqual({ imageId: firstChatImageId });
+      expect(imageActivitiesOf(denyEvents, 'The denied add_wardrobe_item run'), 'a denied copy emits no image activity')
+        .toEqual([]);
+      const denyWardrobe = await readWardrobeList(page, serviceUrl, headers);
+      expect(denyWardrobe.map((item) => item.id), 'Deny leaves no new wardrobe item')
+        .toEqual([seed.id]);
+
+      // ---- Turn 2: attach again, Allow the official gate, and read the copied item's own image. -----
+      const allowedSend = await sendAttachedImageTurn(
+        page,
+        agentOrigin,
+        serviceUrl,
+        serviceJson,
+        headers,
+        ADD_ALLOW_PROMPT,
+        'The second attached garment turn the attempt sent',
+      );
+      const secondChatImageId = allowedSend.imageId;
+      expect(secondChatImageId, 'the second attachment is a distinct chat image record')
+        .not.toBe(firstChatImageId);
+      await expectLatestUserBubbleImage(page, imageTraffic, secondChatImageId);
+      expect(userMessageTextOf(newestWireUserMessage(allowedSend.turn.requestBody)), 'the second bubble carries the add request')
+        .toContain('add_wardrobe_item');
+      const secondTurn = allowedSend.turn;
+      expectWellFormedAguiStream(secondTurn.stream, 'The second image-bearing protocol run');
+      const allowedPark = expectInterruptingPark(
+        secondTurn.stream,
+        'The second image-bearing protocol run',
+        ADD_WARDROBE_IMAGE_TOOL,
+      );
+      expect(allowedPark.interrupts, 'the Allow path parks exactly one add_wardrobe_item gate').toHaveLength(1);
+      expect(allowedPark.identity.threadId, 'the second attachment stays in the same conversation').toBe(threadId);
+      expect(allowedPark.identity.durableRunId, 'the second send is a new durable run').not.toBe(denyRunId);
+      const allowRunId = allowedPark.identity.durableRunId;
+      const allowInterrupt = allowedPark.interrupts[0];
+      if (allowInterrupt.toolCallId === null) throw new AgentWireFailure('the second image-copy gate carries no toolCallId');
+      const allowToolCallId = allowInterrupt.toolCallId;
+      const allowGate = await renderedAddWardrobeItemGate(page);
+      const allowApproval = await waitForPendingApproval(page.request, serviceUrl, headers, allowInterrupt.id, {
+        timeout: AGENT_APPROVAL_ROW_WAIT_MS,
+        description: 'The second add_wardrobe_item gate the deployed Client rendered',
+      });
+      expect(allowApproval.toolName).toBe(ADD_WARDROBE_IMAGE_TOOL);
+      expect(allowApproval.runId).toBe(allowRunId);
+      expect(allowApproval.id).not.toBe(denyApproval.id);
+
+      const allowedContinuation = await pressApprovalDecision(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        allowGate.gate,
+        ALLOW_LABEL,
+        'The Allow continuation for add_wardrobe_item',
+      );
+      expect(allowedContinuation.status, 'the Allow continuation must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(allowedContinuation.stream, 'The Allow continuation');
+      expectAllowResume(
+        allowedContinuation,
+        threadId,
+        allowedPark.interrupts,
+        'The Allow continuation',
+      );
+      const allowContinued = protocolIdentityOf(allowedContinuation.stream, 'The Allow continuation');
+      expect(allowContinued.threadId).toBe(threadId);
+      expect(allowContinued.durableRunId).toBe(allowRunId);
+      expect(allowContinued.attempt, 'one Allow invocation bumps the durable attempt exactly once')
+        .toBe(allowedPark.identity.attempt + 1);
+
+      const allowPage = await waitForAgentRunPage(page.request, serviceUrl, headers, allowRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The allowed image-copy run must reach a terminal status with its finish committed',
+        });
+      const allowEvents = wireEventsOf(allowPage);
+      const allowRuns = protocolRunsOf(allowRunId, allowEvents);
+      expect(allowRuns, 'one park and one Allow continuation are exactly two protocol runs').toHaveLength(2);
+      expect(outcomeTypeOf(allowRuns[0].terminator)).toBe('interrupt');
+      expect(outcomeTypeOf(allowRuns[1].terminator)).toBe('success');
+      expect(allowEvents.filter((event) => event.type === 'RUN_ERROR')).toEqual([]);
+      expect(
+        toolCallArgumentsOf(allowEvents, allowToolCallId, 'The allowed add_wardrobe_item run'),
+        'the second model call chose add_wardrobe_item with the second admitted chat attachment id',
+      ).toEqual({ imageId: secondChatImageId });
+      const allowResultEvents = allowEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === allowToolCallId
+      ));
+      expect(allowResultEvents, 'the approved add_wardrobe_item call records exactly one result').toHaveLength(1);
+      expect(toolResultErrorOf(allowResultEvents[0]), 'the approved add_wardrobe_item result is not an error').toBeUndefined();
+      const allowContent = allowResultEvents[0].payload.content;
+      if (typeof allowContent !== 'string') throw new AgentWireFailure('the approved add_wardrobe_item result carries no JSON string');
+      const addResult = JSON.parse(allowContent) as Record<string, unknown>;
+      expect(addResult.itemId, 'the tool result names the new wardrobe item id').toMatch(UUID_TEXT);
+      expect(addResult.imageId, 'the tool result names the new wardrobe image id').toMatch(UUID_TEXT);
+      if (typeof addResult.itemId !== 'string' || typeof addResult.imageId !== 'string') {
+        throw new AgentWireFailure('the add_wardrobe_item result names no itemId/imageId');
+      }
+      const newItemId = addResult.itemId;
+      const newWardrobeImageId = addResult.imageId;
+      expect(newItemId, 'the new wardrobe item is not the pre-existing showcase item').not.toBe(seed.id);
+      expect(newWardrobeImageId, 'the copied wardrobe image is not the chat attachment it came from')
+        .not.toBe(secondChatImageId);
+      expect(newWardrobeImageId, 'the copied wardrobe image is not any chat attachment id')
+        .not.toBe(firstChatImageId);
+      expect(newWardrobeImageId, 'the copied wardrobe image is not the showcase image')
+        .not.toBe(seedImage.imageId);
+      expect(addResult.taggingStatus, 'the approved copy starts in the normal auto-tagging state')
+        .toBe('processing');
+      expect(typeof addResult.name, 'the add result carries the item name string').toBe('string');
+      const addNameAtCreation = typeof addResult.name === 'string' ? addResult.name : '';
+      captured.push({ kind: 'wardrobe_item', id: newItemId });
+
+      const allowActivities = imageActivitiesOf(allowEvents, 'The allowed add_wardrobe_item run');
+      expect(allowActivities, 'the Allow reply emits one anywear.image activity').toHaveLength(1);
+      expect(allowActivities[0].descriptors, 'the reply activity shows the new wardrobe image and item association')
+        .toEqual([{ imageId: newWardrobeImageId, itemId: newItemId, name: addNameAtCreation }]);
+
+      const copiedItemBeforeTagging = await readWardrobeItemDetail(page, serviceUrl, headers, newItemId);
+      const copiedImage = primaryImageOf(copiedItemBeforeTagging, 'The copied item');
+      expect(copiedImage.imageId, 'the new item\'s primary gallery image is the tool result\'s new imageId')
+        .toBe(newWardrobeImageId);
+      const copiedItem = await waitForWardrobeItemReady(
+        page,
+        serviceUrl,
+        headers,
+        newItemId,
+        'The approved wardrobe copy',
+      );
+      expect(primaryImageOf(copiedItem, 'The tagged copied item').imageId, 'auto-tagging leaves the copied imageId unchanged')
+        .toBe(newWardrobeImageId);
+      const wardrobesAfterAllow = await readWardrobeList(page, serviceUrl, headers);
+      expect(wardrobesAfterAllow.map((item) => item.id).sort(), 'Allow creates exactly one new wardrobe item')
+        .toEqual([seed.id, newItemId].sort());
+
+      // The rendered reply's <img> must be loaded and its URL must be the fresh /images/urls
+      // answer for the NEW wardrobe image id, not the chat attachment or another item's URL.
+      await expect.poll(async () => {
+        const evidence = renderedImageEvidence(
+          await renderedChatMessages(page),
+          await imageTraffic.exchanges(),
+        );
+        return imageRenderView(evidence).some((image) => (
+          image.role === 'assistant'
+          && image.imageId === newWardrobeImageId
+          && image.state === 'loaded'
+          && image.caption === (addNameAtCreation === '' ? null : addNameAtCreation)
+        ));
+      }, {
+        timeout: IMAGE_CHAT_UI_WAIT_MS,
+        intervals: [250, 500, 1_000, 2_000],
+      }).toBe(true);
+      const addImageRequests = (await imageTraffic.exchanges()).filter((exchange) => (
+        exchange.imageIds.includes(newWardrobeImageId)
+      ));
+      expect(addImageRequests.length, 'the Allow reply resolves its new image via POST /images/urls').toBeGreaterThanOrEqual(1);
+      expect(addImageRequests.some((exchange) => (
+        exchange.status === 200
+        && imageUrlsAnswerOf(exchange.body, newWardrobeImageId)?.status === 'ok'
+      )), 'a browser POST /images/urls answer returned a fresh signed URL for the new wardrobe image').toBe(true);
+
+      // ---- Turn 3: show the pre-existing wardrobe item; require a fresh signing and its caption. ----
+      const showPrompt = showWardrobeImagePrompt({ id: seed.id, name: seedName });
+      const exchangesBeforeShow = await imageTraffic.exchanges();
+      const seedUrlRequestsBefore = imageUrlRequestCount(exchangesBeforeShow, seedImage.imageId);
+      expect(seedUrlRequestsBefore, 'the showcase image has not been signed into the chat before its show turn').toBe(0);
+      const showTurn = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(showPrompt);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The show_wardrobe_images turn the attempt sent',
+      );
+      expect(showTurn.status, 'the show_wardrobe_images turn must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(showTurn.stream, 'The show_wardrobe_images protocol run');
+      const showIdentity = protocolIdentityOf(showTurn.stream, 'The show_wardrobe_images protocol run');
+      expect(showIdentity.threadId, 'the show turn stays in the same conversation').toBe(threadId);
+      const showRunId = showIdentity.durableRunId;
+      const showPage = await waitForAgentRunPage(page.request, serviceUrl, headers, showRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The show_wardrobe_images run must reach a terminal status with its finish committed',
+        });
+      const showEvents = wireEventsOf(showPage);
+      expect(protocolRunsOf(showRunId, showEvents), 'the show turn is one protocol run').toHaveLength(1);
+      const showStarts = showEvents.filter((event) => (
+        event.type === 'TOOL_CALL_START' && event.payload.toolCallName === SHOW_WARDROBE_IMAGES_TOOL
+      ));
+      expect(showStarts, 'the show reply executes the show_wardrobe_images tool once').toHaveLength(1);
+      const showCallId = textOf(showStarts[0].payload.toolCallId);
+      if (showCallId === undefined) throw new AgentWireFailure('show_wardrobe_images carries no toolCallId');
+      expect(
+        toolCallArgumentsOf(showEvents, showCallId, 'The show_wardrobe_images run'),
+        'the model requested the showcase item by the Service itemId it was asked to show',
+      ).toMatchObject({ items: [{ itemId: seed.id }] });
+      const showResults = showEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === showCallId
+      ));
+      expect(showResults, 'the show_wardrobe_images call records one result').toHaveLength(1);
+      expect(toolResultErrorOf(showResults[0]), 'the show_wardrobe_images call succeeds').toBeUndefined();
+      const showContent = showResults[0].payload.content;
+      if (typeof showContent !== 'string') throw new AgentWireFailure('show_wardrobe_images carries no JSON result string');
+      const shown = JSON.parse(showContent) as { images?: unknown };
+      expect(shown.images, 'show_wardrobe_images returns the intended item/image/name descriptor').toEqual([
+        { imageId: seedImage.imageId, itemId: seed.id, name: seedName },
+      ]);
+      const showActivities = imageActivitiesOf(showEvents, 'The show_wardrobe_images run');
+      expect(showActivities, 'the show reply emits one refs-only anywear.image activity').toHaveLength(1);
+      expect(showActivities[0].descriptors, 'the show activity carries the intended item association and caption name')
+        .toEqual([{ imageId: seedImage.imageId, itemId: seed.id, name: seedName }]);
+
+      let showFigureCaption: string | null = null;
+      await expect.poll(async () => {
+        const exchanges = await imageTraffic.exchanges();
+        const messages = await renderedChatMessages(page);
+        const evidence = renderedImageEvidence(messages, exchanges);
+        const shownImage = evidence.find((image) => (
+          image.role === 'assistant' && image.imageId === seedImage.imageId
+        ));
+        if (shownImage === undefined || !shownImage.loaded || shownImage.urlOwner !== seedImage.imageId
+          || shownImage.caption !== seedName) return false;
+        showFigureCaption = shownImage.caption;
+        return true;
+      }, {
+        timeout: IMAGE_CHAT_UI_WAIT_MS,
+        intervals: [250, 500, 1_000, 2_000],
+      }).toBe(true);
+      expect(showFigureCaption, 'the rendered show reply caption is the item name').toBe(seedName);
+      const exchangesAfterShow = await imageTraffic.exchanges();
+      const freshShowRequests = exchangesAfterShow.slice(exchangesBeforeShow.length).filter((exchange) => (
+        exchange.imageIds.includes(seedImage.imageId)
+      ));
+      expect(freshShowRequests.length, 'the show reply issues a fresh POST /images/urls for the showcase image')
+        .toBeGreaterThanOrEqual(1);
+      const freshShowOk = freshShowRequests.find((exchange) => (
+        exchange.status === 200 && imageUrlsAnswerOf(exchange.body, seedImage.imageId)?.status === 'ok'
+      ));
+      if (freshShowOk === undefined) throw new Error('no fresh POST /images/urls answer signed the showcase image');
+      const freshAnswer = imageUrlsAnswerOf(freshShowOk.body, seedImage.imageId);
+      const freshUrls = [freshAnswer?.urls?.display, freshAnswer?.urls?.original, freshAnswer?.urls?.thumb]
+        .filter((url): url is string => typeof url === 'string' && url.length > 0);
+      const shownRendered = renderedImageEvidence(
+        await renderedChatMessages(page),
+        exchangesAfterShow,
+      ).find((image) => image.role === 'assistant' && image.imageId === seedImage.imageId);
+      expect(shownRendered?.src, 'the rendered <img> uses a URL from the fresh signing response')
+        .toBeTruthy();
+      expect(freshUrls, 'the rendered <img> src is one of the fresh signed URLs, not a stale or substituted URL')
+        .toContain(shownRendered?.src);
+
+      // ---- Turn 4: another image-bearing turn (the current run at reload). ---------------------
+      const finalSend = await sendAttachedImageTurn(
+        page,
+        agentOrigin,
+        serviceUrl,
+        serviceJson,
+        headers,
+        FINAL_IMAGE_PROMPT,
+        'The final image-bearing turn the attempt sent',
+      );
+      const thirdChatImageId = finalSend.imageId;
+      expect(new Set([firstChatImageId, secondChatImageId, thirdChatImageId]).size, 'every attachment is a distinct image record')
+        .toBe(3);
+      await expectLatestUserBubbleImage(page, imageTraffic, thirdChatImageId);
+      const finalTurn = finalSend.turn;
+      expectWellFormedAguiStream(finalTurn.stream, 'The final image-bearing protocol run');
+      expect(
+        finalTurn.stream.events.filter((event) => event.type === 'CUSTOM'),
+        'the live SSE stream does not flush the journal-only user image CUSTOM record',
+      ).toEqual([]);
+      const finalIdentity = protocolIdentityOf(finalTurn.stream, 'The final image-bearing protocol run');
+      expect(finalIdentity.threadId, 'the final image-bearing turn stays in the same conversation').toBe(threadId);
+      const finalRunId = finalIdentity.durableRunId;
+      expect([denyRunId, allowRunId, showRunId, finalRunId], 'four user turns create four distinct durable runs')
+        .toHaveLength(new Set([denyRunId, allowRunId, showRunId, finalRunId]).size);
+      const finalPage = await waitForAgentRunPage(page.request, serviceUrl, headers, finalRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The final image-bearing run must reach a terminal status with its finish committed',
+        });
+      const finalEventsAtAdmission = wireEventsOf(finalPage);
+      expect(protocolRunsOf(finalRunId, finalEventsAtAdmission), 'the final image-bearing turn is one protocol run').toHaveLength(1);
+      const finalCustom = journalUserImagePartsOf(finalEventsAtAdmission, 'The final image-bearing run');
+      expect(finalCustom, 'the final run has one journal-only image-bearing user message').toHaveLength(1);
+      expect(finalCustom[0], 'the journal user message carries the final chat attachment imageId')
+        .toHaveLength(1);
+      expect(finalCustom[0][0].imageId).toBe(thirdChatImageId);
+      expectDurableUserImagePart(finalCustom[0][0], 'The final run journal user message');
+
+      // ---- The conversation-wide history read across all four runs. ----------------------------
+      const history = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(history.threadId).toBe(threadId);
+      expect(new Set(history.entries.map((entry) => entry.runId)), 'the history read covers every run of the attempt')
+        .toEqual(new Set([denyRunId, allowRunId, showRunId, finalRunId]));
+      expect(historyImagesOf(history), 'the history images keep sender, run, order and item association across all turns')
+        .toEqual([
+          { runId: denyRunId, role: 'user', imageId: firstChatImageId, itemId: null, name: null },
+          { runId: allowRunId, role: 'user', imageId: secondChatImageId, itemId: null, name: null },
+          { runId: allowRunId, role: 'assistant', imageId: newWardrobeImageId, itemId: newItemId, name: addNameAtCreation },
+          { runId: showRunId, role: 'assistant', imageId: seedImage.imageId, itemId: seed.id, name: seedName },
+          { runId: finalRunId, role: 'user', imageId: thirdChatImageId, itemId: null, name: null },
+        ]);
+      const imageBearingHistoryIds = history.entries
+        .filter((entry) => (
+          userImagePartsOfMessage(entry.message, 'history image check').length > 0
+          || historyActivityOf(entry) !== undefined
+        ))
+        .map((entry) => `${entry.runId}:${entry.message.id}`);
+      expect(new Set(imageBearingHistoryIds).size, 'no conversation-history image entry is duplicated')
+        .toBe(imageBearingHistoryIds.length);
+
+      // ---- Reload: full conversation history, current run excluded and supplied once by journal. ----
+      const beforeReload = traffic.requests.length;
+      await page.reload();
+      await expect(messageInput(page)).toBeVisible({ timeout: IMAGE_CHAT_UI_WAIT_MS });
+      await expect.poll(() => traffic.requests.slice(beforeReload).filter((request) => (
+        request.method === 'GET' && request.path === `/chat/threads/${threadId}/messages`
+      )).length, {
+        timeout: IMAGE_CHAT_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBeGreaterThanOrEqual(1);
+      await expect.poll(() => traffic.requests.slice(beforeReload).filter((request) => (
+        request.method === 'GET' && request.path === `/chat/runs/${finalRunId}/events`
+      )).length, {
+        timeout: IMAGE_CHAT_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBeGreaterThanOrEqual(1);
+      const rebuildReads = traffic.requests.slice(beforeReload).filter((request) => (
+        request.method === 'GET' && request.path === `/chat/runs/${finalRunId}/events`
+      ));
+      expect(
+        rebuildReads.map((request) => new URL(request.url).searchParams.get('after_seq')),
+        'the reload rebuilds the current run from its journal at after_seq=0',
+      ).toContain('0');
+
+      const expectedLoaded = [
+        { role: 'user', imageId: firstChatImageId, state: 'loaded', caption: null },
+        { role: 'user', imageId: secondChatImageId, state: 'loaded', caption: null },
+        {
+          role: 'assistant',
+          imageId: newWardrobeImageId,
+          state: 'loaded',
+          caption: addNameAtCreation === '' ? null : addNameAtCreation,
+        },
+        { role: 'assistant', imageId: seedImage.imageId, state: 'loaded', caption: seedName },
+        { role: 'user', imageId: thirdChatImageId, state: 'loaded', caption: null },
+      ];
+      await expectRenderedImageStates(
+        page,
+        imageTraffic,
+        expectedLoaded,
+        'After reload all turns show every image once in sender order with association',
+      );
+      // The history read includes the current run's user image entry (proved above); the rendered
+      // transcript still holds exactly one copy, and the journal at after_seq=0 supplies it.
+      const renderedAfterReload = renderedImageEvidence(
+        await renderedChatMessages(page),
+        await imageTraffic.exchanges(),
+      );
+      expect(
+        renderedAfterReload.filter((image) => image.role === 'user' && image.imageId === thirdChatImageId),
+        'the current run\'s image is not duplicated by history plus journal',
+      ).toHaveLength(1);
+
+      // ---- Reconnect: the public journal page at the applied cursor replays nothing; from zero it
+      // returns the settled run's same events once in order (no forced mid-stream disconnect). ----
+      const reconnectAtCursor = await readAgentRunPage(page.request, serviceUrl, finalRunId, headers, finalPage.lastSeq);
+      expect(reconnectAtCursor.events, 'a reconnect at the applied cursor replays no event').toEqual([]);
+      expect(reconnectAtCursor.terminal, 'the final image-bearing run is settled at the reconnect cursor').toBe(true);
+      const reconnectFromZero = await readAgentRunPage(page.request, serviceUrl, finalRunId, headers, 0);
+      const reconnectEvents = wireEventsOf(reconnectFromZero);
+      expect(
+        reconnectEvents.map((event) => ({ seq: event.seq, type: event.type })),
+        'a reconnect from after_seq=0 replays the final run\'s committed events once in order',
+      ).toEqual(finalEventsAtAdmission.map((event) => ({ seq: event.seq, type: event.type })));
+      expect(journalUserImagePartsOf(reconnectEvents, 'The reconnect read'), 'the reconnect read keeps exactly one image-bearing user message')
+        .toHaveLength(1);
+      expect(journalUserImagePartsOf(reconnectEvents, 'The reconnect read')[0][0].imageId).toBe(thirdChatImageId);
+
+      // ---- Unavailable: delete the showcase item, reload, and observe the explicit placeholder. ----
+      const archiveSeed = await page.request.post(`${serviceUrl}/wardrobe/items/${seed.id}/archive`, {
+        headers,
+        data: {},
+      });
+      expect(archiveSeed.status(), 'the attempt\'s own showcase item can be archived before deletion').toBe(200);
+      const deleteSeed = await page.request.delete(`${serviceUrl}/wardrobe/items/${seed.id}`, { headers });
+      expect(deleteSeed.status(), 'the attempt\'s own showcase item can be deleted').toBe(200);
+      const seedReadBack = await page.request.get(`${serviceUrl}/wardrobe/items/${seed.id}`, { headers });
+      expect(seedReadBack.status(), 'the deleted showcase item reads back absent').toBe(404);
+      const missingAnswer = imageUrlsAnswerOf(
+        await postImageUrls(page, serviceUrl, headers, [seedImage.imageId]),
+        seedImage.imageId,
+      );
+      expect(missingAnswer?.status, 'POST /images/urls reports the deleted image as unavailable').toBe('unavailable');
+      expect(missingAnswer?.urls, 'an unavailable image answer carries no signed urls member').toBeUndefined();
+
+      const exchangesBeforeUnavailableReload = (await imageTraffic.exchanges()).length;
+      const beforeUnavailableReload = traffic.requests.length;
+      await page.reload();
+      await expect(messageInput(page)).toBeVisible({ timeout: IMAGE_CHAT_UI_WAIT_MS });
+      await expect.poll(() => traffic.requests.slice(beforeUnavailableReload).filter((request) => (
+        request.method === 'GET' && request.path === `/chat/threads/${threadId}/messages`
+      )).length, {
+        timeout: IMAGE_CHAT_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBeGreaterThanOrEqual(1);
+      await expect.poll(async () => {
+        const exchanges = await imageTraffic.exchanges();
+        const afterReloadExchanges = exchanges.slice(exchangesBeforeUnavailableReload);
+        return afterReloadExchanges.some((exchange) => (
+          exchange.status === 200
+          && exchange.imageIds.includes(seedImage.imageId)
+          && imageUrlsAnswerOf(exchange.body, seedImage.imageId)?.status === 'unavailable'
+        ));
+      }, {
+        timeout: IMAGE_CHAT_UI_WAIT_MS,
+        intervals: [250, 500, 1_000, 2_000],
+      }).toBe(true);
+
+      const expectedWithUnavailable = [
+        { role: 'user', imageId: firstChatImageId, state: 'loaded', caption: null },
+        { role: 'user', imageId: secondChatImageId, state: 'loaded', caption: null },
+        {
+          role: 'assistant',
+          imageId: newWardrobeImageId,
+          state: 'loaded',
+          caption: addNameAtCreation === '' ? null : addNameAtCreation,
+        },
+        { role: 'assistant', imageId: seedImage.imageId, state: 'unavailable', caption: seedName },
+        { role: 'user', imageId: thirdChatImageId, state: 'loaded', caption: null },
+      ];
+      await expectRenderedImageStates(
+        page,
+        imageTraffic,
+        expectedWithUnavailable,
+        'After deleting the showcased item the same position renders an explicit unavailable placeholder with Retry',
+      );
+      const messagesAfterDelete = await renderedChatMessages(page);
+      const unavailableMessages = messagesAfterDelete.filter((message) => message.figures.some((figure) => (
+        figure.imageId === seedImage.imageId && figure.unavailable
+      )));
+      expect(unavailableMessages, 'the unavailable placeholder belongs to one assistant message').toHaveLength(1);
+      expect(unavailableMessages[0].role, 'the unavailable placeholder is inside the Agent reply, not the user bubble').toBe('assistant');
+      expect(unavailableMessages[0].text, 'the assistant message keeps its surviving text around the placeholder')
+        .toContain('Image unavailable');
+      const unavailableSlot = page.locator('[data-slot="anywear-image-unavailable"]').filter({ hasText: 'Image unavailable' });
+      await expect(unavailableSlot, 'exactly one explicit Image unavailable placeholder is visible').toHaveCount(1, {
+        timeout: IMAGE_CHAT_UI_WAIT_MS,
+      });
+      await expect(unavailableSlot).toBeVisible();
+      const retryButton = unavailableSlot.getByRole('button', { name: 'Retry', exact: true });
+      await expect(retryButton, 'the unavailable placeholder carries a visible Retry control').toBeVisible();
+      await expect(retryButton).toBeEnabled();
+      await expect(
+        page.locator('[data-slot="anywear-image-activity"] img[src=""]'),
+        'the unavailable state is an explicit placeholder, not a blank or broken <img>',
+      ).toHaveCount(0);
+
+      const retryResponse = page.waitForResponse((response) => {
+        const request = response.request();
+        if (request.method() !== 'POST') return false;
+        const url = new URL(response.url());
+        if (url.origin !== serviceOrigin || url.pathname !== '/images/urls') return false;
+        try {
+          const body = request.postDataJSON() as { imageIds?: unknown };
+          return Array.isArray(body.imageIds) && body.imageIds.includes(seedImage.imageId);
+        } catch {
+          return false;
+        }
+      }, { timeout: IMAGE_CHAT_UI_WAIT_MS });
+      const exchangesBeforeRetry = (await imageTraffic.exchanges()).length;
+      await retryButton.click();
+      const retryAnswer = await retryResponse;
+      expect(retryAnswer.status(), 'Retry asks the Service to sign the missing image again').toBe(200);
+      const retriedBody: unknown = await retryAnswer.json();
+      expect(imageUrlsAnswerOf(retriedBody, seedImage.imageId)?.status, 'the retried signing still reports unavailable')
+        .toBe('unavailable');
+      await expect(unavailableSlot, 'after Retry the explicit unavailable placeholder remains').toBeVisible();
+      await expect(retryButton).toBeVisible();
+      const afterRetryExchanges = await imageTraffic.exchanges();
+      const afterRetry = afterRetryExchanges.slice(exchangesBeforeRetry);
+      let retryObserved = false;
+      for (let index = afterRetry.length - 1; index >= 0; index -= 1) {
+        const exchange = afterRetry[index];
+        if (exchange.imageIds.includes(seedImage.imageId)
+          && imageUrlsAnswerOf(exchange.body, seedImage.imageId)?.status === 'unavailable') {
+          retryObserved = true;
+          break;
+        }
+      }
+      expect(retryObserved, 'the Retry action issued another browser POST /images/urls for the missing image').toBe(true);
+      await expectRenderedImageStates(
+        page,
+        imageTraffic,
+        expectedWithUnavailable,
+        'Retry leaves the surrounding images and the unavailable placeholder in place',
+      );
+      expect(
+        (await readThreadHistory(page.request, serviceUrl, headers, threadId)).entries
+          .some((entry) => userImagePartsOfMessage(entry.message, 'post-delete history').some((part) => part.imageId === thirdChatImageId)),
+        'the history read still retains the final user image after the unrelated showcase deletion',
+      ).toBe(true);
+
+      // The product assertion stands on its own; DirectTeardown and the account deletion run
+      // separately in afterEach.
+      productResult = 'passed';
+    } finally {
+      traffic.stop();
+      imageTraffic.stop();
     }
   });
 });
