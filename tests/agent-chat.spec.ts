@@ -24,6 +24,7 @@ import {
   AGENT_GENERATION_DELETABLE_WAIT_MS,
   AGENT_IDLE_WINDOW_MS,
   AGENT_KEEPALIVE_OBSERVE_MS,
+  AGENT_READ_TIMEOUT_MS,
   AGENT_RECOVERY_SETTLED_WAIT_MS,
   AGENT_RUN_TERMINAL_WAIT_MS,
   AGENT_TOOL_FAILURE_WAIT_MS,
@@ -55,7 +56,6 @@ import {
   subagentFactsOf,
   subagentsOpenAtTerminator,
   threadIdOfRunInput,
-  toolCallIdsOf,
   toolResultErrorOf,
   waitForAgentRunPage,
   waitForPendingApproval,
@@ -113,11 +113,12 @@ import {
  *    then requires the Client's continuation to be a `RunAgentInput` whose `resume[]` covers
  *    that id on the same `threadId`; the deleted `POST /chat/approvals/{id}` is proved absent by
  *    a direct read that must answer `404`, and the page is proved never to post to it.
- * 3. *One `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair* — the approval scene sends one wardrobe
- *    question, whose journal page must carry a balanced subagent triple for one `subagentRunId`
- *    (the durable `chat.child_runs.id`). The scene's try-on runs carry none: the planner answers
- *    a try-on sentence with `start_vto` and dispatches no specialist, so no invocation may be
- *    open at any protocol run's terminator and no subagent fact may appear in a try-on journal.
+ * 3. *One real specialist invocation and balanced closed invocations* — the approval scene
+ *    sends one wardrobe question, whose journal page must carry a balanced subagent triple for
+ *    one `subagentRunId` (the durable `chat.child_runs.id`). The root model owns tool choice
+ *    under `deepagents-v1` (ADR-0047), so a try-on turn may also consult `wardrobe_scout` before
+ *    `start_vto`; its closed invocations must only balance their subagent facts and leave none
+ *    open at a protocol run's terminator.
  * 4. *A keepalive inside the 60 s idle windows* — the approval scene holds the parked run's
  *    journal open as an SSE tail and requires a `: anywear-keepalive` comment inside the window.
  * 5. *A warm reattach by `metadata.anywear.seq`* — the approval scene reconnects at the position
@@ -147,28 +148,28 @@ test.describe.configure({ mode: 'serial' });
 const uploadFixture = fileURLToPath(new URL('./fixtures/dummy.png', import.meta.url));
 
 /**
- * The try-on sentence the planner routes to `start_vto`.
+ * The try-on sentence the root model chooses `start_vto` for under `deepagents-v1`.
  *
- * The routing decision is a regular expression, not the model: `createRegistryPlanner` maps
- * `/试穿|try\s*on|\bvto\b|virtual\s*try/` to `{kind: 'start_vto'}`, and only the answer step calls
- * the model. So the approval is deterministic, and a changed planner contract must fail this
- * scenario naming it rather than turn into a skip.
+ * Tool choice is model-owned (ADR-0047): the root model chooses `start_vto` or `task` from its
+ * model-facing contract, and no regular expression routes this sentence. The observable outcome
+ * is still the product requirement proved below: the root model's choice of `start_vto` ends the
+ * protocol run in the one real approval park, whose interrupt names exactly one pending
+ * `start_vto` approval rendered by the official `ToolFallback`.
  */
 const TRY_ON_SENTENCE = 'Please try on the outfit I saved.';
 
 /**
- * The wardrobe question the planner routes to the declared specialist.
+ * The wardrobe question the root model delegates to the declared specialist under `deepagents-v1`.
  *
- * The same regex decides this: the try-on alternatives above are tested first, and a sentence
- * that matches none of them but matches `/衣柜|穿什么|搭配|推荐|outfit|wardrobe|wear/` becomes
- * `{kind: 'specialists'}` for every registered name, which is the one branch that dispatches a
- * child and so the one run that carries a `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair. This
- * sentence matches the specialist branch through `wear` and contains no try-on alternative, so
- * it dispatches `wardrobe_scout` instead of `start_vto`.
+ * With model-owned tool choice the root model has `task` and `start_vto`; its model-facing
+ * contract directs a wardrobe-detail question to `task` (`wardrobe_scout`). This wardrobe turn is
+ * the scene's specialist proof: a real `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair for the
+ * wardrobe specialist. A try-on turn may legitimately make the same consultation before choosing
+ * `start_vto`, so try-on runs are held only to balanced closed subagent facts.
  */
 const WARDROBE_QUESTION = 'What should I wear for a rainy date?';
 
-/** The specialist the supervisor's fixed registry declares, and the child run it projects. */
+/** The wardrobe specialist the target runtime declares, and the child run it projects. */
 const WARDROBE_SCOUT = 'wardrobe_scout';
 
 /**
@@ -551,6 +552,236 @@ function requestBodyOf(response: Response): unknown {
   }
 }
 
+/** How many `POST /chat` turns this attempt has captured; reset by each attempt's `beforeEach`. */
+let chatTurnCaptureNumber = 0;
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function recordOf(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Attach one in-memory diagnostic without letting a lost artifact mask the scenario's own result.
+ *
+ * Playwright 1.62.0's JSON reporter serializes every in-memory attachment body as base64 in
+ * `results[].attachments[]`. The gate run sets `E2E_REPORT_PATH` to
+ * `test-results/beta-e2e-report.json`, which `playwright.config.ts` writes through its JSON
+ * reporter and `beta-e2e.yml` uploads in `beta-e2e-diagnostics-*`; the bodies therefore publish
+ * through the existing diagnostics artifact with no workflow change.
+ */
+async function attachDiagnostic(name: string, body: string, contentType: string): Promise<string | undefined> {
+  try {
+    await test.info().attach(name, { body, contentType });
+    return undefined;
+  } catch (error) {
+    return errorMessageOf(error);
+  }
+}
+
+/** Attach one JSON diagnostic; see `attachDiagnostic` for where its body is published. */
+async function attachJsonDiagnostic(name: string, value: unknown): Promise<string | undefined> {
+  let body: string;
+  try {
+    body = JSON.stringify(value, null, 2) ?? 'null';
+  } catch (error) {
+    return `the diagnostic value could not be serialized: ${errorMessageOf(error)}`;
+  }
+  return attachDiagnostic(name, body, 'application/json');
+}
+
+/** One capture read: the URL, its HTTP status, and the response fields or raw text it produced. */
+interface CaptureRead {
+  readonly url: string;
+  readonly httpStatus: number | null;
+  readonly evidence: Record<string, unknown>;
+  readonly failure?: string;
+}
+
+/**
+ * Best-effort JSON GET for a turn's diagnostics. It never throws: a transport failure, non-200
+ * status or unreadable body becomes a `failure` the capture record carries beside the evidence.
+ */
+async function captureJsonRead(
+  request: Page['request'],
+  url: string,
+  headers: Record<string, string>,
+): Promise<CaptureRead> {
+  let httpStatus: number | null = null;
+  try {
+    const response = await request.get(url, {
+      headers: { ...headers, Accept: 'application/json' },
+      timeout: AGENT_READ_TIMEOUT_MS,
+    });
+    httpStatus = response.status();
+    const text = await response.text();
+    let parsed: unknown;
+    let parseFailure: string | undefined;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      parseFailure = errorMessageOf(error);
+    }
+    if (recordOf(parsed)) {
+      const failure = httpStatus === 200 && parseFailure === undefined
+        ? undefined
+        : `GET ${url} answered HTTP ${httpStatus}${parseFailure === undefined ? '' : ` with unreadable JSON (${parseFailure})`}`;
+      return {
+        url,
+        httpStatus,
+        evidence: { url, httpStatus, ...parsed },
+        ...(failure === undefined ? {} : { failure }),
+      };
+    }
+    return {
+      url,
+      httpStatus,
+      evidence: { url, httpStatus, body: text },
+      failure: parseFailure === undefined
+        ? `GET ${url} answered HTTP ${httpStatus} with a non-object JSON body`
+        : `GET ${url} answered HTTP ${httpStatus} with unreadable JSON (${parseFailure})`,
+    };
+  } catch (error) {
+    const failure = `GET ${url} could not be read: ${errorMessageOf(error)}`;
+    return { url, httpStatus, evidence: { url, httpStatus, error: failure }, failure };
+  }
+}
+
+/** One turn's `POST /chat` facts that the diagnostic attachments restate. */
+interface TurnCaptureInput {
+  readonly turn: number;
+  readonly description: string;
+  readonly status: number;
+  readonly rawRequest: string | undefined;
+  readonly requestBody: unknown;
+  readonly body: string;
+}
+
+/**
+ * Attach everything a failed try-on turn needs before any assertion can run: the raw
+ * `RunAgentInput` request, the raw `POST /chat` SSE response body, the identity derived from
+ * `RUN_STARTED`, the JSON `GET /chat/runs/{id}/events` page (HTTP status, `status`, `terminal`,
+ * `events`) and the JSON `GET /chat/approvals` response (HTTP status and body), plus a capture
+ * record naming every read or attachment that failed.
+ *
+ * Each read and attachment is best-effort and this function never throws, so a capture failure
+ * is recorded rather than masking the scenario's original assertion.
+ */
+async function attachTurnDiagnostics(
+  request: Page['request'],
+  serviceUrl: string,
+  headers: Record<string, string>,
+  input: TurnCaptureInput,
+  stream: ChatStream | undefined,
+  parseError: unknown,
+): Promise<void> {
+  const prefix = `chat turn ${input.turn} (${input.description})`;
+  const captureErrors: string[] = [];
+  const note = (label: string, failure: string | undefined): void => {
+    if (failure !== undefined) captureErrors.push(`${label}: ${failure}`);
+  };
+  try {
+    note('RunAgentInput request', await attachDiagnostic(
+      `${prefix} - RunAgentInput request`,
+      input.rawRequest ?? JSON.stringify(input.requestBody ?? null, null, 2),
+      'application/json',
+    ));
+    note('POST /chat SSE response body', await attachDiagnostic(
+      `${prefix} - POST /chat SSE response body`,
+      input.body,
+      'text/plain',
+    ));
+    if (parseError !== undefined) captureErrors.push(`SSE response parse: ${errorMessageOf(parseError)}`);
+
+    let identity: ProtocolIdentity | undefined;
+    let identityFailure: string | undefined;
+    if (stream === undefined) {
+      identityFailure = 'no parsed events are available';
+    } else {
+      try {
+        identity = protocolIdentityOf(stream, input.description);
+      } catch (error) {
+        identityFailure = errorMessageOf(error);
+      }
+    }
+    const runStarted = stream?.events.find((event) => event.type === 'RUN_STARTED');
+    note('RUN_STARTED identity', await attachJsonDiagnostic(`${prefix} - RUN_STARTED identity`, {
+      derivedFrom: 'RUN_STARTED',
+      durableRunId: identity?.durableRunId ?? null,
+      threadId: identity?.threadId ?? null,
+      attempt: identity?.attempt ?? null,
+      runId: identity?.runId ?? null,
+      runStarted: runStarted?.payload ?? null,
+      ...(identityFailure === undefined ? {} : { error: identityFailure }),
+    }));
+    if (identityFailure !== undefined) captureErrors.push(`RUN_STARTED identity: ${identityFailure}`);
+
+    const reads: { runEvents?: Record<string, unknown>; approvals?: Record<string, unknown> } = {};
+    if (identity !== undefined) {
+      const runEventsUrl = agentURLOf(serviceUrl, `/runs/${encodeURIComponent(identity.durableRunId)}/events?after_seq=0`);
+      const runEvents = await captureJsonRead(request, runEventsUrl, headers);
+      reads.runEvents = {
+        url: runEvents.url,
+        httpStatus: runEvents.httpStatus,
+        ...(runEvents.failure === undefined ? {} : { failure: runEvents.failure }),
+      };
+      if (runEvents.failure !== undefined) captureErrors.push(`run events page: ${runEvents.failure}`);
+      note('run events page attach', await attachJsonDiagnostic(
+        `${prefix} - GET /chat/runs/{id}/events page`,
+        runEvents.evidence,
+      ));
+
+      const approvals = await captureJsonRead(request, agentURLOf(serviceUrl, '/approvals'), headers);
+      reads.approvals = {
+        url: approvals.url,
+        httpStatus: approvals.httpStatus,
+        ...(approvals.failure === undefined ? {} : { failure: approvals.failure }),
+      };
+      if (approvals.failure !== undefined) captureErrors.push(`approvals read: ${approvals.failure}`);
+      note('approvals read attach', await attachJsonDiagnostic(
+        `${prefix} - GET /chat/approvals response`,
+        approvals.evidence,
+      ));
+    } else {
+      captureErrors.push('run events page and approvals read skipped: the RUN_STARTED identity is unavailable');
+    }
+
+    const recordFailure = await attachJsonDiagnostic(`${prefix} - capture record`, {
+      turn: input.turn,
+      description: input.description,
+      httpStatus: input.status,
+      requestBody: input.requestBody ?? null,
+      identity: identity === undefined
+        ? null
+        : {
+          durableRunId: identity.durableRunId,
+          threadId: identity.threadId,
+          attempt: identity.attempt,
+          runId: identity.runId,
+        },
+      reads,
+      captureErrors,
+    });
+    if (recordFailure !== undefined) {
+      process.stderr.write(`Diagnostics capture record attach failed for ${prefix}: ${recordFailure}\n`);
+    }
+  } catch (error) {
+    // Capture is best-effort and must never mask the caller's original failure. Record the
+    // capture failure itself once, then let the caller's own error propagate.
+    const captureFailure = `diagnostics capture failed: ${errorMessageOf(error)}`;
+    const recordFailure = await attachJsonDiagnostic(`${prefix} - capture record`, {
+      turn: input.turn,
+      description: input.description,
+      httpStatus: input.status,
+      requestBody: input.requestBody ?? null,
+      captureErrors: [...captureErrors, captureFailure],
+    });
+    process.stderr.write(`${captureFailure}${recordFailure === undefined ? '' : `; record attach failed: ${recordFailure}`}\n`);
+  }
+}
+
 /**
  * Perform one action that sends `POST /chat`, and read the stream the agent answered.
  *
@@ -558,31 +789,119 @@ function requestBodyOf(response: Response): unknown {
  * caused and a second run can never satisfy it. A non-200 answer is a named failure carrying
  * the body the agent refused with, because a refused turn is a product or gate condition, never
  * a scene that silently observes nothing.
+ *
+ * Before the turn is returned, or before any named failure is thrown, the raw request, the raw
+ * response body (or refusal body), the `RUN_STARTED` identity, the run's events page, the
+ * approvals read and a capture record are attached as test diagnostics. All capture is
+ * best-effort: a failed read or attachment is recorded and never masks the scenario's failure.
  */
 async function chatTurnFrom(
   page: Page,
   agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
   action: () => Promise<void>,
   description: string,
 ): Promise<ChatTurn> {
+  const turn = ++chatTurnCaptureNumber;
+  const prefix = `chat turn ${turn} (${description})`;
   const accepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
   await action();
   const response = await accepted;
+  let rawRequest: string | undefined;
+  try {
+    rawRequest = response.request().postData() ?? undefined;
+  } catch {
+    rawRequest = undefined;
+  }
   const requestBody = requestBodyOf(response);
   const status = response.status();
   if (status !== 200) {
     let refusal: string;
+    let refusalError: string | undefined;
     try {
       refusal = await response.text();
-    } catch {
+    } catch (error) {
       refusal = '(the refusal body could not be read)';
+      refusalError = errorMessageOf(error);
+    }
+    try {
+      const captureErrors: string[] = [];
+      const requestFailure = await attachDiagnostic(
+        `${prefix} - RunAgentInput request`,
+        rawRequest ?? JSON.stringify(requestBody ?? null, null, 2),
+        'application/json',
+      );
+      if (requestFailure !== undefined) captureErrors.push(`RunAgentInput request: ${requestFailure}`);
+      const refusalFailure = await attachDiagnostic(`${prefix} - POST /chat refusal body`, refusal, 'text/plain');
+      if (refusalFailure !== undefined) captureErrors.push(`POST /chat refusal body: ${refusalFailure}`);
+      if (refusalError !== undefined) captureErrors.push(`refusal body read: ${refusalError}`);
+      const recordFailure = await attachJsonDiagnostic(`${prefix} - capture record`, {
+        turn,
+        description,
+        httpStatus: status,
+        requestBody: requestBody ?? null,
+        refusalBody: refusal,
+        captureErrors,
+      });
+      if (recordFailure !== undefined) {
+        process.stderr.write(`Diagnostics capture record attach failed for ${prefix}: ${recordFailure}\n`);
+      }
+    } catch (error) {
+      process.stderr.write(`Diagnostics capture failed for ${prefix}: ${errorMessageOf(error)}\n`);
     }
     throw new AgentWaitFailure(
       `${description}: POST /chat answered HTTP ${status} instead of a stream (body ${refusal.slice(0, 400)})`,
     );
   }
-  const body = await readChatStreamBody(response, description);
-  return { status, body, stream: chatStreamOf(body), requestBody };
+  let body: string;
+  try {
+    body = await readChatStreamBody(response, description);
+  } catch (error) {
+    try {
+      const captureErrors: string[] = [];
+      const requestFailure = await attachDiagnostic(
+        `${prefix} - RunAgentInput request`,
+        rawRequest ?? JSON.stringify(requestBody ?? null, null, 2),
+        'application/json',
+      );
+      if (requestFailure !== undefined) captureErrors.push(`RunAgentInput request: ${requestFailure}`);
+      captureErrors.push(`POST /chat stream body: ${errorMessageOf(error)}`);
+      const recordFailure = await attachJsonDiagnostic(`${prefix} - capture record`, {
+        turn,
+        description,
+        httpStatus: status,
+        requestBody: requestBody ?? null,
+        captureErrors,
+      });
+      if (recordFailure !== undefined) {
+        process.stderr.write(`Diagnostics capture record attach failed for ${prefix}: ${recordFailure}\n`);
+      }
+    } catch (captureError) {
+      process.stderr.write(`Diagnostics capture failed for ${prefix}: ${errorMessageOf(captureError)}\n`);
+    }
+    throw error;
+  }
+  let stream: ChatStream | undefined;
+  let parseError: unknown;
+  try {
+    stream = chatStreamOf(body);
+  } catch (error) {
+    parseError = error;
+  }
+  await attachTurnDiagnostics(page.request, serviceUrl, headers, {
+    turn,
+    description,
+    status,
+    rawRequest,
+    requestBody,
+    body,
+  }, stream, parseError);
+  if (parseError !== undefined) throw parseError;
+  if (stream === undefined) {
+    throw new AgentWireFailure(`${description}: POST /chat returned no parsed AG-UI stream`);
+  }
+  return { status, body, stream, requestBody };
 }
 
 /** The protocol identity one stream's `RUN_STARTED` states. */
@@ -685,8 +1004,6 @@ function expectInterruptingPark(stream: ChatStream, description: string): Parked
   expect(new Set(approvalIds).size, `${description}: every gate in the batch names its own public approval id`)
     .toBe(approvalIds.length);
 
-  const startedCalls = toolCallIdsOf(stream.events, 'TOOL_CALL_START');
-  const endedCalls = toolCallIdsOf(stream.events, 'TOOL_CALL_END');
   const toolCallIds: string[] = [];
   for (const interrupt of interrupts) {
     expect(interrupt.reason, `${description}: an approval park uses the AG-UI tool_call reason`).toBe(APPROVAL_INTERRUPT_REASON);
@@ -702,8 +1019,15 @@ function expectInterruptingPark(stream: ChatStream, description: string): Parked
       Number.isFinite(interrupt.expiresAt === null ? Number.NaN : Date.parse(interrupt.expiresAt)),
       `${description}: the interrupt states an ISO expiry the official runtime checks`,
     ).toBe(true);
-    expect(startedCalls, `${description}: the gate is bound to a TOOL_CALL_START the run rendered`).toContain(toolCallId);
-    expect(endedCalls, `${description}: the gate is bound to a TOOL_CALL_END the run rendered`).toContain(toolCallId);
+    const starts = stream.events.filter((event) => (
+      event.type === 'TOOL_CALL_START' && event.payload.toolCallId === toolCallId
+    ));
+    expect(starts, `${description}: the gate is bound to exactly one TOOL_CALL_START for its toolCallId`).toHaveLength(1);
+    expect(starts[0].payload.toolCallName, `${description}: the gated call is the start_vto tool call`).toBe(APPROVAL_TOOL);
+    const ends = stream.events.filter((event) => (
+      event.type === 'TOOL_CALL_END' && event.payload.toolCallId === toolCallId
+    ));
+    expect(ends, `${description}: the gate is bound to exactly one TOOL_CALL_END for its toolCallId`).toHaveLength(1);
   }
   expect(new Set(toolCallIds).size, `${description}: every gate in the batch names a unique rendered tool call`)
     .toBe(toolCallIds.length);
@@ -740,15 +1064,88 @@ interface RenderedApproval {
 }
 
 /**
+ * The one official approval gate the parked run rendered, and the official `ToolFallback` that
+ * owns it.
+ *
+ * Under `deepagents-v1` the try-on run may legitimately carry other completed tool calls (for
+ * example the specialist's `query_wardrobe`) beside `start_vto`, so a page-wide "only one
+ * ToolFallback" count is not a product invariant. The single official approval slot is: one
+ * `[data-slot="tool-fallback-approval"]` showing the interrupt's `approval required for start_vto`
+ * prompt, inside the `ToolFallback` whose trigger names `start_vto`. The official components have
+ * no product DOM hook for the wire `toolCallId`; the interrupt's prompt here, the wire
+ * `TOOL_CALL_START` name asserted for that id, and the approvals read naming the same public id
+ * and `toolName: start_vto` are the binding.
+ */
+async function renderedStartVtoGate(
+  page: Page,
+  description: string,
+): Promise<{ readonly tool: Locator; readonly gate: Locator }> {
+  const gates = page.locator(TOOL_FALLBACK_APPROVAL);
+  await expect(gates, `${description}: exactly one official approval gate is rendered`)
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  const gate = gates.first();
+  await expect(gate).toBeVisible();
+  await expect(gate, `${description}: the official approval gate states the prompt the interrupt carried`)
+    .toContainText(APPROVAL_PROMPT);
+  const tool = page.locator(TOOL_FALLBACK_ROOT).filter({ has: page.locator(TOOL_FALLBACK_APPROVAL) });
+  await expect(tool, `${description}: the approval gate sits in one official ToolFallback`)
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  await expect(tool.locator(TOOL_FALLBACK_TRIGGER_LABEL), `${description}: the approval ToolFallback names the gated start_vto tool`)
+    .toContainText(APPROVAL_TOOL);
+  await expect(gate.getByRole('button', { name: ALLOW_LABEL, exact: true })).toBeEnabled();
+  await expect(gate.getByRole('button', { name: DENY_LABEL, exact: true })).toBeEnabled();
+  return { tool, gate };
+}
+
+/**
+ * The official `ToolFallback` for the run's settled (`Used`) or refused `start_vto` call.
+ *
+ * A try-on run may carry other tool calls and therefore other `ToolFallback`s and `ToolGroup`s.
+ * Completed groups collapse and unmount their panels, so every official tool-group trigger is
+ * expanded first; the `start_vto` fallback is then located by the trigger label that names the
+ * tool, never by assuming it is the page's or its group's only call. The wire assertions scoped
+ * to the interrupt's `toolCallId` and the approval row's public id and `toolName: start_vto` are
+ * what bind that rendered call to the parked approval; the official DOM exposes no such id.
+ */
+async function completedStartVtoFallback(page: Page, description: string): Promise<Locator> {
+  const fallbacks = page.locator(TOOL_FALLBACK_ROOT).filter({
+    has: page.locator(TOOL_FALLBACK_TRIGGER_LABEL).filter({ hasText: APPROVAL_TOOL }),
+  });
+  await expect.poll(async () => {
+    const triggers = page.locator('[data-slot="tool-group-trigger"]');
+    const count = await triggers.count();
+    for (let index = 0; index < count; index += 1) {
+      const trigger = triggers.nth(index);
+      if ((await trigger.isVisible()) && (await trigger.getAttribute('aria-expanded')) !== 'true') {
+        await trigger.click();
+      }
+    }
+    return fallbacks.count();
+  }, { timeout: AGENT_DECISION_WAIT_MS, intervals: [250, 500, 1_000] }).toBeGreaterThanOrEqual(1);
+  await expect(fallbacks, `${description}: exactly one start_vto ToolFallback is rendered`).toHaveCount(1);
+  await expect(fallbacks).toBeVisible();
+  return fallbacks;
+}
+
+/** Assert the official chat surface displays no `"The reply failed."` danger banner. */
+async function expectNoDangerBanner(page: Page, description: string): Promise<void> {
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'The reply failed.' }),
+    `${description}: no "The reply failed." danger banner may be displayed`,
+  ).toHaveCount(0);
+}
+
+/**
  * Assert the official `ToolFallback` approval gate the stream rendered, then resolve the
  * approval row behind the public interrupt id the stream already named.
  *
  * A Path A interrupt carries no product DOM hook: the gate is the official
- * `[data-slot="tool-fallback-approval"]` inside the one rendered `tool-fallback-root`,
- * showing the interrupt's prompt with `Allow`/`Deny`. Its identity is the `RUN_FINISHED`
- * interrupt id, which `GET /chat/approvals` must still list (pending-only) with the run the
- * stream parked and the tool the gate prompts for. An id that is not listed fails by name:
- * the decision would be unaddressable and the journal read impossible.
+ * `[data-slot="tool-fallback-approval"]` on the `ToolFallback` that names `start_vto`, showing the
+ * interrupt's prompt with `Allow`/`Deny`. Other completed tool calls or groups may share the
+ * transcript. The gate's identity is the `RUN_FINISHED` interrupt id, which
+ * `GET /chat/approvals` must still list (pending-only) with the run the stream parked and the tool
+ * `start_vto` the gate prompts for. An id that is not listed fails by name: the decision would be
+ * unaddressable and the journal read impossible.
  */
 async function readRenderedApproval(
   page: Page,
@@ -758,17 +1155,7 @@ async function readRenderedApproval(
 ): Promise<RenderedApproval> {
   expect(interrupts, 'the scenario renders one approval gate').toHaveLength(1);
   const [interrupt] = interrupts;
-  const tool = page.locator(TOOL_FALLBACK_ROOT);
-  await expect(tool, 'the parked tool call must render one official ToolFallback')
-    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
-  await expect(tool.locator(TOOL_FALLBACK_TRIGGER_LABEL)).toContainText(APPROVAL_TOOL);
-  const gate = tool.locator(TOOL_FALLBACK_APPROVAL);
-  await expect(gate, 'the official ToolFallback must render one approval gate')
-    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
-  await expect(gate).toBeVisible();
-  await expect(gate, 'the gate must state the prompt the interrupt carried').toContainText(APPROVAL_PROMPT);
-  await expect(gate.getByRole('button', { name: ALLOW_LABEL, exact: true })).toBeEnabled();
-  await expect(gate.getByRole('button', { name: DENY_LABEL, exact: true })).toBeEnabled();
+  const { gate } = await renderedStartVtoGate(page, 'The parked try-on turn');
   // The official components expose no product test hook; the wire ids are the binding.
   await expect(page.locator('[data-approval-id], [data-tool-call-id], [data-message-role]')).toHaveCount(0);
   const approval = await waitForPendingApproval(page.request, serviceUrl, headers, interrupt.id, {
@@ -776,6 +1163,7 @@ async function readRenderedApproval(
     description: 'The approval the Agent rendered must be listed by the deployed approvals read',
   });
   expect(approval.toolName, 'the listed approval must be the tool the official gate prompts for').toBe(APPROVAL_TOOL);
+  expect(approval.id, 'the listed approval is the public interrupt id the stream named').toBe(interrupt.id);
   return { gate, approvalId: interrupt.id, runId: approval.runId };
 }
 
@@ -791,12 +1179,16 @@ async function readRenderedApproval(
 async function pressAllow(
   page: Page,
   agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
   gate: Locator,
   description: string,
 ): Promise<ChatTurn> {
   return chatTurnFrom(
     page,
     agentOrigin,
+    serviceUrl,
+    headers,
     async () => {
       await gate.getByRole('button', { name: ALLOW_LABEL, exact: true }).click();
     },
@@ -870,7 +1262,8 @@ function expectAllowResume(
 }
 
 /**
- * Assert proof 3: one specialist invocation, one balanced subagent triple, nothing left open.
+ * Assert proof 3's specialist proof: the wardrobe question realises one specialist invocation,
+ * one balanced subagent triple, and nothing left open.
  *
  * `subagentRunId` is the durable `chat.child_runs.id` (ADR-0045 §8), so one specialist produces
  * one id across every closed invocation of the run; every `SUBAGENT_STARTED` is closed by its
@@ -879,9 +1272,9 @@ function expectAllowResume(
  * terminator to be open at — which is exactly why the recovery scene asserts this over the
  * invocations that did close.
  *
- * This is asserted on the approval scene's wardrobe question, the file's one real specialist
- * invocation; a try-on run dispatches no specialist, so `expectNoSubagentProjection` is its
- * truthful counterpart.
+ * This is asserted on the approval scene's wardrobe question, the turn that proves the real
+ * specialist invocation. A try-on turn may also consult `wardrobe_scout` before `start_vto`;
+ * `expectClosedSubagentsBalanced` is the invariant those runs keep.
  */
 function expectSubagentProjection(runs: readonly ProtocolRun[], description: string): void {
   const events = runs.flatMap((run) => run.events);
@@ -906,22 +1299,29 @@ function expectSubagentProjection(runs: readonly ProtocolRun[], description: str
 }
 
 /**
- * Assert proof 3's negative half: a run that dispatches no specialist carries no subagent fact.
+ * Assert proof 3's closed-invocation invariant for try-on runs.
  *
- * `createRegistryPlanner` (`AnyWear-Agent` `src/graph/types.ts`) answers a try-on sentence with
- * `{kind: 'start_vto'}` before its wardrobe/outfit branch is reached, so a try-on run registers
- * no `chat.child_runs` row and the bridge projects no `SUBAGENT_*` event into its journal. This
- * is the truthful assertion for those runs: a pair asserted there would be a claim the planner
- * never makes. The pair is proved on the wardrobe turn instead, which is a real specialist
- * invocation.
+ * Under `deepagents-v1` the root model owns tool choice (ADR-0047), so a try-on run may
+ * legitimately consult `wardrobe_scout` (through `task`) before calling `start_vto`, and its
+ * journal may carry a balanced `SUBAGENT_STARTED`/`SUBAGENT_FINISHED`/`SUBAGENT_ERROR` pair. What
+ * remains required is that every closed invocation balances its started and closed subagent facts
+ * and leaves no subagent open at its terminator. The real specialist invocation is proved on the
+ * wardrobe turn by `expectSubagentProjection`.
  */
-function expectNoSubagentProjection(runs: readonly ProtocolRun[], description: string): void {
+function expectClosedSubagentsBalanced(runs: readonly ProtocolRun[], description: string): void {
   const facts = subagentFactsOf(runs.flatMap((run) => run.events));
+  const started = facts.filter((fact) => fact.type === 'SUBAGENT_STARTED');
+  const closed = facts.filter((fact) => fact.type !== 'SUBAGENT_STARTED');
   expect(
-    facts,
-    `${description}: a try-on run dispatches no specialist — the planner answers a try-on sentence with start_vto — `
-    + 'so it carries no SUBAGENT_STARTED/SUBAGENT_FINISHED pair and no subagent fact at all',
-  ).toHaveLength(0);
+    closed.length,
+    `${description}: every started subagent in the closed invocations is closed exactly once`,
+  ).toBe(started.length);
+  for (const run of runs) {
+    expect(
+      subagentsOpenAtTerminator(run),
+      `${description}: no subagent may be left open at the terminator of ${run.runId}`,
+    ).toEqual([]);
+  }
 }
 
 /**
@@ -1089,6 +1489,7 @@ function useAgentChatAttempt(): void {
     authorization = undefined;
     captured = [];
     productResult = 'skipped';
+    chatTurnCaptureNumber = 0;
     const testScope = ATTEMPT_SCOPES.get(testInfo.title);
     if (!testScope) {
       throw new Error(`No cleanup test scope is declared for the agent chat scenario ${JSON.stringify(testInfo.title)}`);
@@ -1210,14 +1611,17 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
       // ---- The specialist: one wardrobe question, one balanced subagent pair. --------------
-      // The park below is a try-on run, and `createRegistryPlanner` answers a try-on sentence
-      // with `{kind: 'start_vto'}` before it ever reaches its wardrobe/outfit branch, so that
-      // run dispatches no specialist and carries no `SUBAGENT_*` fact. This turn is the scene's
-      // one real specialist invocation, and it is where proof 3 is asserted rather than claimed
-      // of a try-on run.
+      // Tool choice is model-owned under `deepagents-v1` (ADR-0047): the root model has `task`
+      // and `start_vto`, and its model-facing contract sends a wardrobe-detail question through
+      // `task` to `wardrobe_scout`. This wardrobe turn is the scene's specialist proof, where
+      // proof 3 asserts the real specialist invocation and its balanced subagent pair. A try-on
+      // turn may also consult `wardrobe_scout` before `start_vto`, so those runs are checked
+      // only for balanced closed subagent facts.
       const wardrobe = await chatTurnFrom(
         page,
         agentOrigin,
+        serviceUrl,
+        headers,
         async () => {
           await messageInput(page).fill(WARDROBE_QUESTION);
           // The guard also precedes this chat turn: no agent run starts outside the protected
@@ -1240,14 +1644,17 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       const wardrobeEvents = wireEventsOf(wardrobePage);
       const wardrobeRuns = protocolRunsOf(wardrobeIdentity.durableRunId, wardrobeEvents);
       expect(wardrobeRuns, 'the wardrobe turn holds exactly one protocol run').toHaveLength(1);
-      // Proof 3: the one real specialist invocation projects one `SUBAGENT_STARTED`/`_FINISHED`
-      // pair, and the child run it names is the durable `chat.child_runs.id`.
+      // Proof 3: the wardrobe question's real specialist invocation projects one
+      // `SUBAGENT_STARTED`/`SUBAGENT_FINISHED` pair, and the child run it names is the durable
+      // `chat.child_runs.id`.
       expectSubagentProjection(wardrobeRuns, 'The wardrobe protocol run');
 
       // ---- The park: one protocol run, closed by an interrupting finish. --------------------
       const park = await chatTurnFrom(
         page,
         agentOrigin,
+        serviceUrl,
+        headers,
         async () => {
           await messageInput(page).fill(TRY_ON_SENTENCE);
           // The attempt's first paid-capable step: the guard refuses a write outside the
@@ -1269,12 +1676,13 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       expect(parked.interrupts, 'the park names exactly one open approval').toHaveLength(1);
 
       const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+      await expectNoDangerBanner(page, 'The parked try-on turn');
       // The approvals row the wire interrupt id named is the run the stream parked: one
       // identity, carried by the wire and the pending-only read, not by a product DOM hook.
       expect(rendered.runId, 'the approvals row names the run the stream started')
         .toBe(parked.identity.durableRunId);
 
-      // ---- The journal: the same rail, and the specialist's one subagent pair. -------------
+      // ---- The journal: the same rail, and balanced closed try-on invocations. ------------
       const parkedPage = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
         (candidate) => !candidate.terminal && candidate.events.length > 0, {
           timeout: AGENT_APPROVAL_ROW_WAIT_MS,
@@ -1295,15 +1703,17 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         parkedEvents.map((event) => event.seq),
         'every event carries its own journal position in metadata.anywear.seq',
       ).toEqual(park.stream.events.map((event) => event.seq));
-      // Proof 3, on this try-on run: it dispatches no specialist, so its journal carries no
-      // subagent fact and no subagent can be open at its terminator. The pair is proved on the
-      // wardrobe turn above, which is the scene's one specialist invocation.
-      expectNoSubagentProjection(parkedRuns, 'The try-on protocol run');
+      // Proof 3 for this closed try-on invocation: under model-owned tool choice it may have
+      // consulted `wardrobe_scout` before `start_vto`; whatever subagent facts it carries must be
+      // balanced, with none left open at the terminator. The real specialist invocation is the
+      // wardrobe turn above.
+      expectClosedSubagentsBalanced(parkedRuns, 'The try-on protocol run');
       // D25: the parked snapshot carries the gated call, protocol-faithful, so the Client can
       // paint the official gate from it again after the reload below (no UI metadata is stored
-      // by the Agent; the Client attaches that on its local copy).
-      expect(snapshotToolCallIdsOf(parkedEvents), 'the parked snapshot carries the gated tool call')
-        .toEqual(parked.interrupts.map((gate) => gate.toolCallId));
+      // by the Agent; the Client attaches that on its local copy). The snapshot may also carry
+      // other tool calls; the inclusion is scoped to the interrupt's own toolCallId.
+      expect(snapshotToolCallIdsOf(parkedEvents), 'the parked snapshot carries the gated start_vto tool call')
+        .toContain(interrupt.toolCallId);
 
       // ---- The journal's transport: keepalive and warm reattach. --------------------------
       // Proof 4: the stream is still open while the run is parked, and the bridge must keep it
@@ -1361,15 +1771,8 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // again — the surface asks the same question because the journal is the only copy of the
       // answer. The rebuilt gate carries no data attribute: its identity is still the wire
       // interrupt id, which the outbound resume below must name.
-      const rebuiltTool = page.locator(TOOL_FALLBACK_ROOT);
-      await expect(rebuiltTool, 'the cold rebuild must repaint the parked tool call through the official ToolFallback')
-        .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
-      await expect(rebuiltTool.locator(TOOL_FALLBACK_TRIGGER_LABEL)).toContainText(APPROVAL_TOOL);
-      const rebuiltGate = rebuiltTool.locator(TOOL_FALLBACK_APPROVAL);
-      await expect(rebuiltGate, 'the cold rebuild must repaint the official approval gate').toHaveCount(1);
-      await expect(rebuiltGate).toContainText(APPROVAL_PROMPT);
-      await expect(rebuiltGate.getByRole('button', { name: ALLOW_LABEL, exact: true })).toBeEnabled();
-      await expect(rebuiltGate.getByRole('button', { name: DENY_LABEL, exact: true })).toBeEnabled();
+      const rebuilt = await renderedStartVtoGate(page, 'The cold rebuild');
+      const rebuiltGate = rebuilt.gate;
       // No duplicated part: the rebuilt transcript renders no more assistant messages than the
       // journal's own message snapshot carries. A repaint that applied the stream twice would
       // render twice as many.
@@ -1385,6 +1788,8 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       const resume = await pressAllow(
         page,
         agentOrigin,
+        serviceUrl,
+        headers,
         rebuiltGate,
         'The continuation the rebuilt gate dispatched',
       );
@@ -1407,24 +1812,18 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         .toBe('RUN_FINISHED');
       expect(outcomeTypeOf(continuedTerminator), 'a continued run that finishes states the success outcome').toBe('success');
       // The resumed run is no longer action-pending, so the official DefaultToolGroup collapses
-      // and its panel — including the ToolFallback — unmounts. Reopen that group through its
-      // own trigger, scoped to the assistant message that owns the gated call, then open the
-      // ToolFallback through its trigger before asserting the completed call and its result.
-      const approvalMessage = page.locator(ASSISTANT_MESSAGE).filter({
-        has: page.locator('[data-slot="tool-group-root"]'),
-      });
-      await expect(approvalMessage, 'the assistant message owning the gated call carries its tool group')
-        .toHaveCount(1, { timeout: AGENT_DECISION_WAIT_MS });
-      const usedGroup = approvalMessage.locator('[data-slot="tool-group-root"]');
-      await expect(usedGroup).toHaveCount(1);
+      // and its panel — including the ToolFallback — unmounts. The try-on run may also have
+      // completed tool calls from a permitted specialist lookup, so expand every official tool
+      // group through its own trigger and bind the completed call by its start_vto trigger label,
+      // not by assuming it is the page's only ToolFallback or its group's only tool call.
+      const usedToolCall = await completedStartVtoFallback(page, 'The approved continuation');
+      const usedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: usedToolCall });
+      await expect(usedGroup, 'the completed start_vto call belongs to one official ToolGroup').toHaveCount(1);
+      const approvalMessage = page.locator(ASSISTANT_MESSAGE).filter({ has: usedToolCall });
+      await expect(approvalMessage, 'the completed start_vto call is rendered in one assistant message').toHaveCount(1);
       const usedGroupTrigger = usedGroup.locator('[data-slot="tool-group-trigger"]');
-      await expect(usedGroupTrigger).toContainText('1 tool call');
-      if (await usedGroupTrigger.getAttribute('aria-expanded') !== 'true') {
-        await usedGroupTrigger.click();
-      }
-      const usedToolCall = usedGroup.locator(TOOL_FALLBACK_ROOT);
-      await expect(usedToolCall, 'the reopened official ToolFallback shows the completed call')
-        .toHaveCount(1, { timeout: AGENT_DECISION_WAIT_MS });
+      await expect(usedGroupTrigger, 'the owning ToolGroup states a positive tool-call count')
+        .toContainText(/[1-9][0-9]* tool calls?/);
       const usedToolTrigger = usedToolCall.locator(TOOL_FALLBACK_TRIGGER_LABEL);
       await expect(usedToolTrigger, 'the completed tool call states the official Used tool label')
         .toContainText('Used tool');
@@ -1476,10 +1875,11 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       expect(approvedGenerationId, 'the approved tool result states a non-empty generation handle').not.toBe('');
       await expect(usedToolCall.locator(TOOL_FALLBACK_RESULT), 'the reopened fallback carries the approved result')
         .toContainText(approvedGenerationId, { timeout: AGENT_DECISION_WAIT_MS });
-      // Proof 3, over the whole try-on run: neither the parked nor the resumed invocation
-      // dispatched a specialist, so neither carries a subagent fact. The pair is proved on the
-      // wardrobe turn, before the park.
-      expectNoSubagentProjection(terminalRuns, 'The try-on run');
+      await expectNoDangerBanner(page, 'The approved try-on continuation');
+      // Proof 3 over the whole try-on run: the closed parked and resumed invocations may carry a
+      // balanced `wardrobe_scout` pair from a permitted lookup before `start_vto`; they must
+      // balance their subagent facts and leave none open at their terminators.
+      expectClosedSubagentsBalanced(terminalRuns, 'The try-on run');
       // Proof 2c: nothing ever posted to the deleted decision route, and it answers 404.
       expect(
         traffic.requests.filter((request) => request.method === 'POST' && request.path.startsWith('/chat/approvals/')),
@@ -1556,6 +1956,8 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     const park = await chatTurnFrom(
       page,
       agentOrigin,
+      serviceUrl,
+      headers,
       async () => {
         await messageInput(page).fill(TRY_ON_SENTENCE);
         assertE2EExecution();
@@ -1568,6 +1970,7 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     const parked = expectInterruptingPark(park.stream, 'The drill\'s parked protocol run');
 
     const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+    await expectNoDangerBanner(page, 'The drill\'s parked try-on turn');
 
     // The task is observed while the run is parked, before the decision: discovery must not sit
     // inside the kill window, or the resumed drive can finish before the stop lands.
@@ -1576,7 +1979,7 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     expect(observation.lastStatus).toBe('RUNNING');
     expect(observation.startedAt).toBeTruthy();
 
-    const resume = await pressAllow(page, agentOrigin, rendered.gate, 'The drill\'s continuation');
+    const resume = await pressAllow(page, agentOrigin, serviceUrl, headers, rendered.gate, 'The drill\'s continuation');
     expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
     expectAllowResume(resume, parked.identity.threadId, parked.interrupts, 'The drill\'s continuation');
     const resumeIdentity = protocolIdentityOf(resume.stream, 'The drill\'s continuation');
@@ -1637,11 +2040,13 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     const recoveredTerminator = recovered.terminator;
     expect(recovered.attempt, 'one recovery claim bumps the durable attempt exactly once')
       .toBe(resumeIdentity.attempt + 1);
-    // This drill sends a try-on sentence too, so no invocation that closed dispatched a
-    // specialist and none may carry a subagent fact. The killed invocation is deliberately out of
-    // scope: it answered nobody, which is the fault the drill injects and the recovery scan exists
-    // to heal. The pair itself is proved on the approval scene's wardrobe turn.
-    expectNoSubagentProjection(settledScan.closed, 'The recovered try-on run');
+    // This drill sends a try-on sentence too, and under model-owned tool choice it may consult
+    // `wardrobe_scout` before `start_vto`. The closed invocations must therefore balance their
+    // subagent facts and leave none open at their terminators. The killed invocation is
+    // deliberately out of scope: it answered nobody, which is the fault the drill injects and the
+    // recovery scan exists to heal. The real specialist invocation is proved on the approval
+    // scene's wardrobe turn.
+    expectClosedSubagentsBalanced(settledScan.closed, 'The recovered try-on run');
 
     // The fault was a task death the service healed from, not the agent being taken out of
     // service: ECS must run a replacement task. This is checked before any wake, because the
@@ -1757,6 +2162,8 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       const park = await chatTurnFrom(
         page,
         agentOrigin,
+        serviceUrl,
+        headers,
         async () => {
           await messageInput(page).fill(TRY_ON_SENTENCE);
           assertE2EExecution();
@@ -1767,6 +2174,8 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(park.stream, 'The refused scene\'s parked protocol run');
       const parked = expectInterruptingPark(park.stream, 'The refused scene\'s parked protocol run');
+      expect(parked.interrupts, 'the refused park names exactly one open approval').toHaveLength(1);
+      const interrupt = parked.interrupts[0];
 
       const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
 
@@ -1787,7 +2196,14 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         .toEqual([garment.id]);
       expect(outfitBeforeDecision.generationCount, 'the outfit has no generation before the decision').toBe(0);
 
-      const resume = await pressAllow(page, agentOrigin, rendered.gate, 'The refused scene\'s continuation');
+      const resume = await pressAllow(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        rendered.gate,
+        'The refused scene\'s continuation',
+      );
       expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(resume.stream, 'The refused scene\'s continuation protocol run');
       expectAllowResume(resume, parked.identity.threadId, parked.interrupts, 'The refused scene\'s continuation');
@@ -1797,9 +2213,13 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       // `TOOL_CALL_RESULT` whose bounded content carries `{"error":"…"}` — there is no separate
       // tool-error event and no `RUN_ERROR`.
       const refused = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
-        (candidate) => wireEventsOf(candidate).filter((event) => toolResultErrorOf(event) !== undefined).length === 1, {
+        (candidate) => wireEventsOf(candidate).filter((event) => (
+          event.type === 'TOOL_CALL_RESULT'
+          && event.payload.toolCallId === interrupt.toolCallId
+          && toolResultErrorOf(event) !== undefined
+        )).length === 1, {
           timeout: AGENT_TOOL_FAILURE_WAIT_MS,
-          description: 'The refused tool call must be recorded as one tool result on the run\'s own stream',
+          description: 'The refused start_vto call must be recorded as one tool result on the run\'s own stream',
         });
 
       const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
@@ -1827,52 +2247,58 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
         'the refused tool call is not rendered as a failed stream',
       ).toHaveLength(0);
-      // The refused scene sends a try-on sentence as well, so its park and its continuation
-      // dispatch no specialist and carry no subagent fact. The pair is proved on the approval
-      // scene's wardrobe turn, not here.
-      expectNoSubagentProjection(terminalRuns, 'The refused try-on run');
+      // The refused scene sends a try-on sentence as well. Under model-owned tool choice its
+      // closed invocations may carry a balanced `wardrobe_scout` pair from a permitted lookup
+      // before `start_vto`; they must balance their subagent facts and leave none open at their
+      // terminators. The real specialist invocation is proved on the approval scene's wardrobe
+      // turn, not here.
+      expectClosedSubagentsBalanced(terminalRuns, 'The refused try-on run');
 
       // The tool error must be the deployed Service's own answer, not the Agent's own pre-flight
       // path: the outfit is resolved at dispatch time, so nothing resolved would surface as
       // `no_saved_outfit` and never reach the Service. `ServiceCallError` builds the Service's
       // answer as exactly `the Service answered <status>`, so that shape is what proves the
       // refusal came from a tool call the deployed Service answered.
-      const refusalEvents = wireEventsOf(refused).filter((event) => toolResultErrorOf(event) !== undefined);
-      expect(refusalEvents, 'the stream carries exactly one refused tool result').toHaveLength(1);
+      const refusalEvents = wireEventsOf(refused).filter((event) => (
+        event.type === 'TOOL_CALL_RESULT'
+        && event.payload.toolCallId === interrupt.toolCallId
+        && toolResultErrorOf(event) !== undefined
+      ));
+      expect(refusalEvents, 'the start_vto call carries exactly one refused tool result').toHaveLength(1);
       const toolError = toolResultErrorOf(refusalEvents[0]) ?? '';
       expect(toolError, 'the tool error is the deployed Service\'s own refusal').toMatch(/^the Service answered 4\d{2}$/);
       expect(toolError, 'the refusal is not the Agent\'s no-saved-outfit answer, which never reaches the Service')
         .not.toContain('no saved outfit');
       const refusalCallId = textOf(refusalEvents[0].payload.toolCallId);
-      expect(refusalCallId, 'the refused result names the tool call it belongs to').toBeTruthy();
-      expect(
-        toolCallIdsOf(wireEventsOf(refused), 'TOOL_CALL_RESULT'),
-        'the run carries one tool result, and it is the refused call',
-      ).toEqual([refusalCallId]);
+      expect(refusalCallId, 'the refused result belongs to the toolCallId the park interrupt gated')
+        .toBe(interrupt.toolCallId);
+      const refusedResults = terminalEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
+      ));
+      expect(refusedResults, 'the parked start_vto call has exactly one tool result').toHaveLength(1);
+      expect(refusedResults[0].payload.toolCallId, 'the one result keeps the interrupt\'s toolCallId')
+        .toBe(refusalCallId);
 
-      // The Client's own official surface: the run renders exactly one tool call, the refused
-      // one, and its one official ToolFallback carries the Service's refusal text. There is no
-      // product DOM hook for the call id; the wire ids above are what bind the rendered call.
-      expect(
-        toolCallIdsOf(terminalEvents, 'TOOL_CALL_START'),
-        'the run renders exactly one tool call, the refused one',
-      ).toEqual([refusalCallId]);
-      const toolGroup = page.locator('[data-slot="tool-group-root"]');
-      await expect(toolGroup, 'the refused tool call renders in the official ToolGroup').toHaveCount(1);
+      // The Client's own official surface: the refused call is the one start_vto ToolFallback,
+      // and its group may stand beside other tool calls from a permitted specialist lookup.
+      // There is no product DOM hook for the call id; the wire ids above and the interrupt's
+      // approval row bind the rendered start_vto call.
+      const refusedStarts = terminalEvents.filter((event) => (
+        event.type === 'TOOL_CALL_START' && event.payload.toolCallId === interrupt.toolCallId
+      ));
+      expect(refusedStarts, 'the refused start_vto call renders one TOOL_CALL_START').toHaveLength(1);
+      expect(refusedStarts[0].payload.toolCallName, 'the started call is start_vto').toBe(APPROVAL_TOOL);
+      const toolCall = await completedStartVtoFallback(page, 'The refused try-on turn');
+      const toolGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: toolCall });
+      await expect(toolGroup, 'the refused tool call renders in one official ToolGroup').toHaveCount(1);
       const toolGroupTrigger = toolGroup.locator('[data-slot="tool-group-trigger"]');
-      await expect(toolGroupTrigger).toContainText('1 tool call');
-      // The official group is open while a gate waits on a decision and collapses once the
-      // decision settles; open it through its own trigger so the result is actually visible.
-      if (await toolGroupTrigger.getAttribute('aria-expanded') !== 'true') {
-        await toolGroupTrigger.click();
-      }
-      const toolCall = toolGroup.locator(TOOL_FALLBACK_ROOT);
-      await expect(toolCall, 'the refused tool call renders one official ToolFallback').toHaveCount(1);
+      await expect(toolGroupTrigger, 'the owning ToolGroup states a positive tool-call count')
+        .toContainText(/[1-9][0-9]* tool calls?/);
       const toolTrigger = toolCall.locator(TOOL_FALLBACK_TRIGGER_LABEL);
       await expect(toolTrigger, 'the completed call states the official Used tool label').toContainText('Used tool');
       await expect(toolTrigger).toContainText(APPROVAL_TOOL);
-      // Reopening the tool group remounts the official ToolFallback closed; open its own
-      // trigger before asserting the result it renders for the refused call.
+      // Expanding a collapsed tool group remounts its ToolFallback closed; open the fallback's
+      // own trigger before asserting the result it renders for the refused call.
       const resultTrigger = toolCall.locator('[data-slot="tool-fallback-trigger"]');
       if (await resultTrigger.getAttribute('aria-expanded') !== 'true') {
         await resultTrigger.click();
