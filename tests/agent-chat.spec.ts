@@ -62,6 +62,7 @@ import {
   attemptOfRunId,
   chatStreamOf,
   durableRunIdOfRunId,
+  expectedAssistantTranscript,
   interruptsOf,
   observeJournalKeepalives,
   outcomeTypeOf,
@@ -69,6 +70,7 @@ import {
   postRunAgentInput,
   protocolRunsOf,
   readAgentRunPage,
+  renderedAssistantTranscript,
   readChatStreamBody,
   resumeOfRunInput,
   scanInvocations,
@@ -1898,6 +1900,12 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
           .filter((request) => request.method === 'GET' && request.path === '/chat/approvals').length,
         { timeout: REBUILD_READ_WAIT_MS, intervals: [250, 500, 1_000] },
       ).toBeGreaterThanOrEqual(1);
+      await expect.poll(
+        () => traffic.requests.slice(beforeReload)
+          .filter((request) => request.method === 'GET'
+            && request.path === `/chat/threads/${parked.identity.threadId}/messages`).length,
+        { timeout: REBUILD_READ_WAIT_MS, intervals: [250, 500, 1_000] },
+      ).toBeGreaterThanOrEqual(1);
       const rebuildTraffic = traffic.requests.slice(beforeReload);
       // Proof 6a: the rebuild restarts the journal from zero, because no transcript is
       // persisted locally, and reconciles the pending approvals for its resume coverage.
@@ -1915,14 +1923,36 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // interrupt id, which the outbound resume below must name.
       const rebuilt = await renderedStartVtoGate(page, 'The cold rebuild');
       const rebuiltGate = rebuilt.gate;
-      // No duplicated part: the rebuilt transcript renders no more assistant messages than the
-      // journal's own message snapshot carries. A repaint that applied the stream twice would
-      // render twice as many.
-      const snapshot = snapshotMessagesOf(parkedEvents);
+      // #505: after #500's conversation-wide history decision the rebuilt transcript is every
+      // prior run restored from the history read (the active durable run is excluded) followed
+      // by this parked run's journal snapshot — not the snapshot alone. Compare the ordered
+      // rendered assistant transcript with both sources by render-normalized text and ordered
+      // tool-call names. The earlier wardrobe reply and the current start_vto message have
+      // distinct signatures; a duplicate (of either), either omission, reordering or content/
+      // tool substitution fails this exact ordered-list comparison.
+      const conversationHistory = await readThreadHistory(
+        page.request,
+        serviceUrl,
+        headers,
+        parked.identity.threadId,
+      );
+      const expectedTranscript = expectedAssistantTranscript({
+        historyEntries: conversationHistory.entries,
+        currentRunId: rendered.runId,
+        parkedEvents,
+      });
       expect(
-        await page.locator(ASSISTANT_MESSAGE).count(),
-        'the repainted transcript renders no more assistant messages than the journal snapshot carries',
-      ).toBeLessThanOrEqual(snapshot.length);
+        expectedTranscript.prior.length,
+        'the conversation history read restores the earlier completed wardrobe-turn assistant reply',
+      ).toBeGreaterThanOrEqual(1);
+      expect(
+        expectedTranscript.current.length,
+        'the parked run snapshot carries the current start_vto assistant message',
+      ).toBeGreaterThanOrEqual(1);
+      await expect.poll(
+        async () => await renderedAssistantTranscript(page),
+        { timeout: REBUILD_READ_WAIT_MS, intervals: [250, 500, 1_000] },
+      ).toEqual(expectedTranscript.ordered);
 
       // ---- The continuation: one covered `resume[]` on the same thread. --------------------
       // Proof 2b: the rebuilt gate's Allow press is a covered `RunAgentInput.resume[]` on the
