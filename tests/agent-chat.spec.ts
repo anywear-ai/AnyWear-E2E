@@ -3757,6 +3757,8 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .toBeGreaterThan(liveTaskToken);
       expect(live.order.lastIndexOf('text'), 'the root final text stays after the task card in the one reply')
         .toBeGreaterThan(liveTaskToken);
+      expect(live.order.indexOf('image'), 'the root image activity precedes the root final text in the one reply')
+        .toBeLessThan(live.order.lastIndexOf('text'));
 
       const liveTask = live.tasks[0];
       expect(liveTask.state, 'the completed task card is in its Done state').toBe('done');
@@ -3881,6 +3883,8 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .toBeGreaterThanOrEqual(0);
       expect(reloaded.order.indexOf('image'), 'the rebuilt reply keeps the root image after the task card')
         .toBeGreaterThan(reloaded.order.indexOf('task'));
+      expect(reloaded.order.indexOf('image'), 'the rebuilt reply keeps the root image before its final text')
+        .toBeLessThan(reloaded.order.lastIndexOf('text'));
       expect(reloaded.tasks, 'the journal-exposed task card survives the reload as one card').toHaveLength(1);
       expect(reloaded.tasks[0].state, 'the rebuilt task card keeps its truthful completed status').toBe('done');
       expect(reloaded.tasks[0].cardText, 'the rebuilt task card still names the work and Done state')
@@ -4115,6 +4119,17 @@ test.describe('Stop on an active delegated card settles the authoritative root r
         .some((card) => card.getAttribute('data-state') === 'working'), undefined, {
         timeout: DELEGATED_UI_WAIT_MS,
       });
+      // `working` alone is not proof the child has started: the bridge flushes the task call's
+      // own frames before SUBAGENT_STARTED. Open the card and wait for a child-attributed
+      // transcript message to be applied there (a child-scoped event can only render nested
+      // under the spawning call once the runtime has its attribution), then Stop.
+      const stopCardHeader = delegatedTaskCardHeader(page);
+      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'false', { timeout: DELEGATED_UI_WAIT_MS });
+      await stopCardHeader.click();
+      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'true', { timeout: DELEGATED_UI_WAIT_MS });
+      await page.waitForFunction(() => document.querySelectorAll(
+        '[data-slot="stylist-task"] [data-slot="aui_task-transcript-message"]',
+      ).length > 0, undefined, { timeout: DELEGATED_UI_WAIT_MS });
       const stopControl = page.getByRole('button', { name: 'Stop generating', exact: true });
       await expect(stopControl, 'the official Stop-generating control exists while the delegated card is active')
         .toBeVisible({ timeout: DELEGATED_UI_WAIT_MS });
@@ -4283,9 +4298,12 @@ test.describe('Stop on an active delegated card settles the authoritative root r
 
       // Pending replacement: the old reply and its old-branch tail stay visible in order
       // (nothing is spliced into committed history before terminal success).
+      await expect(page.locator('[data-slot="aui_reply-refresh-pending"]'),
+        'the official pending-Refresh status is shown while the replacement streams')
+        .toContainText('Refreshing the reply...', { timeout: DELEGATED_UI_WAIT_MS });
       await expect.poll(async () => {
         const texts = (await renderedRootReplies(page)).map((reply) => reply.text);
-        return texts.length >= 2 && texts[0] === oldReplyText && texts[1] === tailReplyText;
+        return texts.length === 2 && texts[0] === oldReplyText && texts[1] === tailReplyText;
       }, {
         timeout: DELEGATED_UI_WAIT_MS,
         intervals: [100, 250, 500],
@@ -4337,6 +4355,8 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       expect(afterRefreshCancel.map((reply) => reply.text),
         'a cancelled Refresh keeps the old reply and its later old-branch tail canonical')
         .toEqual([oldReplyText, tailReplyText]);
+      await expect(page.locator('[data-slot="aui_reply-refresh-pending"]'),
+        'the pending-Refresh status clears after the cancelled replacement').toHaveCount(0);
       const historyAfterCancel = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
       expect(historyReplyText(historyAfterCancel, oldRunId), 'canonical history still holds the old reply')
         .toBe(oldReplyText);
