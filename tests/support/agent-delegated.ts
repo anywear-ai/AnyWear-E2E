@@ -3,13 +3,10 @@ import type { Locator, Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import {
   AgentWireFailure,
-  interruptsOf,
   outcomeTypeOf,
-  snapshotMessagesOf,
   statusOfTerminator,
   subagentFactsOf,
   type AguiEvent,
-  type WireInterrupt,
 } from './agent-chat.js';
 import {
   assistantMarkdownAsRenderedText,
@@ -36,9 +33,7 @@ import { imageActivitiesOf, type ImageDescriptor } from './agent-chat-images.js'
 export const DELEGATED_TASK_TOOL = 'task';
 export const DELEGATED_SCOUT_NAME = 'wardrobe_scout';
 export const DELEGATED_SHOW_TOOL = 'show_wardrobe_images';
-export const DELEGATED_GATE_TOOL = 'start_vto';
 export const DELEGATED_CARD_LABEL = 'Wardrobe scout';
-export const DELEGATED_GATE_PROMPT = `approval required for ${DELEGATED_GATE_TOOL}`;
 
 /** The transient card states a live run can show; they are observed through a DOM observer. */
 export const DELEGATED_CARD_STATE_LABELS: Readonly<Record<string, string>> = {
@@ -439,166 +434,6 @@ export function expectRootWardrobeImages(
   return { toolCallId, images, result, activity: activityEvent };
 }
 
-/** The parked child-gate wire facts one delegated approval turn exposes. */
-export interface ParkedChildGateWire extends DelegatedTaskCall {
-  readonly childRunId: string;
-  readonly gateToolCallId: string;
-  readonly interrupts: readonly WireInterrupt[];
-  readonly snapshot: AguiEvent;
-}
-
-/**
- * Assert the parked child-gate wire contract: the task call exists with no result, one child
- * run is open, the interrupt's `start_vto` tool call is child-attributed, and the parked
- * `MESSAGES_SNAPSHOT` carries only the root task call, the child gate record and no metadata.
- *
- * `childTexts` / `childReasonings` are the child-scoped text/reasoning the live stream exposed
- * before the park; the parked snapshot must not carry them (it is not a child transcript).
- */
-export function expectParkedChildGateWire(
-  events: readonly AguiEvent[],
-  where: string,
-  input: { readonly childTexts: readonly string[]; readonly childReasonings: readonly string[] },
-): ParkedChildGateWire {
-  const taskCall = rootTaskCallOf(events, where);
-  const taskResults = events.filter((event) => (
-    event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === taskCall.toolCallId
-  ));
-  expect(taskResults, `${where}: no task TOOL_CALL_RESULT exists while the child is waiting or interrupted`)
-    .toEqual([]);
-  const facts = subagentFactsOf(events);
-  const starts = facts.filter((fact) => fact.type === 'SUBAGENT_STARTED');
-  expect(starts, `${where}: the task spawns exactly one wardrobe specialist`).toHaveLength(1);
-  expect(
-    facts.filter((fact) => fact.type !== 'SUBAGENT_STARTED'),
-    `${where}: a waiting child has no terminal SUBAGENT_FINISHED/SUBAGENT_ERROR yet`,
-  ).toEqual([]);
-  const startedEvent = events.find((event) => event.type === 'SUBAGENT_STARTED');
-  if (startedEvent === undefined) throw new AgentWireFailure(`${where}: SUBAGENT_STARTED could not be located`);
-  expect(startedEvent.payload.parentToolCallId, `${where}: SUBAGENT_STARTED.parentToolCallId equals the task call id`)
-    .toBe(taskCall.toolCallId);
-  expect(starts[0].name, `${where}: the spawned subagent is wardrobe_scout`).toBe(DELEGATED_SCOUT_NAME);
-  const childRunId = starts[0].subagentRunId;
-  expect(childScopeErrors(events, childRunId), `${where}: every child-scoped event carries the durable child id`)
-    .toEqual([]);
-
-  const finishes = events.filter((event) => event.type === 'RUN_FINISHED');
-  const lastFinish = finishes[finishes.length - 1];
-  if (lastFinish === undefined) throw new AgentWireFailure(`${where}: the parked run has no RUN_FINISHED`);
-  expect(outcomeTypeOf(lastFinish), `${where}: the parked protocol run ends with the interrupt outcome`).toBe('interrupt');
-  const interrupts = interruptsOf(lastFinish);
-  expect(interrupts, `${where}: the child approval park names exactly one open interrupt`).toHaveLength(1);
-  const [interrupt] = interrupts;
-  expect(interrupt.reason, `${where}: the approval park uses the AG-UI tool_call reason`).toBe('tool_call');
-  expect(interrupt.message, `${where}: the gate states the prompt for the original child tool`).toBe(DELEGATED_GATE_PROMPT);
-  if (interrupt.toolCallId === null) throw new AgentWireFailure(`${where}: the child gate names no toolCallId`);
-  const gateToolCallId = interrupt.toolCallId;
-
-  const gateStarts = events.filter((event) => (
-    event.type === 'TOOL_CALL_START' && event.payload.toolCallId === gateToolCallId
-  ));
-  expect(gateStarts, `${where}: the gate is bound to exactly one TOOL_CALL_START`).toHaveLength(1);
-  expect(gateStarts[0].payload.toolCallName, `${where}: the gated call is the original start_vto tool`).toBe(DELEGATED_GATE_TOOL);
-  expect(gateStarts[0].payload.subagentRunId, `${where}: the gated call belongs to the child (subagentRunId set)`).toBe(childRunId);
-  const gateFrames = events.filter((event) => (
-    event.payload.toolCallId === gateToolCallId
-    && (event.type === 'TOOL_CALL_START' || event.type === 'TOOL_CALL_ARGS'
-      || event.type === 'TOOL_CALL_END' || event.type === 'TOOL_CALL_RESULT')
-  ));
-  for (const frame of gateFrames) {
-    expect(frame.payload.subagentRunId, `${where}: every gate frame is child-attributed`).toBe(childRunId);
-  }
-  expect(
-    gateFrames.filter((event) => event.type === 'TOOL_CALL_RESULT'),
-    `${where}: a waiting gate records no tool result`,
-  ).toEqual([]);
-
-  const snapshots = events.filter((event) => event.type === 'MESSAGES_SNAPSHOT');
-  expect(snapshots.length, `${where}: the parked run commits one MESSAGES_SNAPSHOT`).toBeGreaterThanOrEqual(1);
-  const snapshot = snapshots[snapshots.length - 1];
-  const messages = snapshotMessagesOf(events);
-  for (const message of messages) {
-    if (isRecord(message)) {
-      expect(message.metadata, `${where}: the Agent writes no assistant-ui metadata into the snapshot`).toBeUndefined();
-    }
-  }
-  const taskOwner = messages.find((message) => {
-    if (!isRecord(message) || message.role !== 'assistant' || !Array.isArray(message.toolCalls)) return false;
-    return message.toolCalls.some((call) => isRecord(call) && call.id === taskCall.toolCallId);
-  });
-  if (!isRecord(taskOwner)) {
-    throw new AgentWireFailure(`${where}: the parked snapshot carries no root task toolCall with the canonical id`);
-  }
-  expect(taskOwner.subagentRunId, `${where}: the snapshot root task call is root-owned (no subagentRunId)`).toBeUndefined();
-  expect(typeof taskOwner.content, `${where}: the snapshot root task message carries its protocol string content`)
-    .toBe('string');
-  const taskOwnerCalls = taskOwner.toolCalls;
-  if (!Array.isArray(taskOwnerCalls)) throw new AgentWireFailure(`${where}: the snapshot root task message has no toolCalls array`);
-  const snapshotTaskCall = taskOwnerCalls.find((call) => isRecord(call) && call.id === taskCall.toolCallId);
-  if (!isRecord(snapshotTaskCall) || !isRecord(snapshotTaskCall.function)) {
-    throw new AgentWireFailure(`${where}: the snapshot task toolCall carries no function`);
-  }
-  expect(snapshotTaskCall.function.name, `${where}: the snapshot task call is named task`).toBe(DELEGATED_TASK_TOOL);
-  let snapshotArgs: unknown;
-  try {
-    snapshotArgs = JSON.parse(String(snapshotTaskCall.function.arguments));
-  } catch (error) {
-    throw new AgentWireFailure(`${where}: the snapshot task arguments are not JSON (${String(error)})`);
-  }
-  expect(snapshotArgs, `${where}: the snapshot labels the spawning task toolCall with the canonical task call id`)
-    .toEqual(expect.objectContaining({ subagent_type: DELEGATED_SCOUT_NAME }));
-  expect(
-    JSON.stringify(snapshotArgs),
-    `${where}: the snapshot task arguments are the task call's own arguments`,
-  ).toBe(JSON.stringify(taskCall.args));
-
-  const childGateRecord = messages.find((message) => (
-    isRecord(message)
-    && message.role === 'assistant'
-    && message.subagentRunId === childRunId
-  ));
-  if (!isRecord(childGateRecord)) {
-    throw new AgentWireFailure(`${where}: the parked snapshot carries no child-authored gate record`);
-  }
-  const childToolCalls = childGateRecord.toolCalls;
-  if (!Array.isArray(childToolCalls)) throw new AgentWireFailure(`${where}: the child gate record carries no toolCalls`);
-  const childGateCall = childToolCalls.find((call) => isRecord(call) && call.id === gateToolCallId);
-  if (!isRecord(childGateCall) || !isRecord(childGateCall.function)) {
-    throw new AgentWireFailure(`${where}: the child gate record is not the original start_vto call`);
-  }
-  expect(childGateCall.function.name, `${where}: the snapshot child gate record is the original start_vto call`)
-    .toBe(DELEGATED_GATE_TOOL);
-  expect(
-    messages.filter((message) => isRecord(message) && message.role === 'assistant' && message.subagentRunId === childRunId),
-    `${where}: the snapshot carries only the child's gate record (one attributed assistant message)`,
-  ).toHaveLength(1);
-
-  const serialized = JSON.stringify(snapshot);
-  for (const childText of input.childTexts) {
-    const rendered = assistantMarkdownAsRenderedText(childText);
-    const needle = rendered.length > 0 ? rendered.slice(0, 80) : '';
-    if (needle.length > 0) {
-      expect(serialized, `${where}: the parked snapshot carries no child transcript text`).not.toContain(needle);
-    }
-  }
-  for (const reasoning of input.childReasonings) {
-    const raw = reasoning.slice(0, 80);
-    if (raw.length > 0) {
-      expect(serialized, `${where}: the parked snapshot carries no child reasoning text`).not.toContain(raw);
-    }
-  }
-  return { ...taskCall, childRunId, gateToolCallId, interrupts, snapshot };
-}
-
-/** The child-attributed texts and reasonings the live stream exposed (for snapshot exclusions). */
-export function childScopedTextFacts(
-  events: readonly AguiEvent[],
-  childRunId: string,
-): { readonly childTexts: readonly string[]; readonly childReasonings: readonly string[] } {
-  const scoped = scopedTexts(events, 'child', childRunId);
-  return { childTexts: [...scoped.texts], childReasonings: [...scoped.reasoning] };
-}
-
 /**
  * Assert an explicit Stop/cancel with an active delegated card left only the authoritative
  * root terminal `RUN_FINISHED` outcome `cancelled`, with no error, fabricated child terminal
@@ -614,18 +449,16 @@ export function expectCancelledDelegatedWire(events: readonly AguiEvent[], where
     event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === taskCall.toolCallId
   ));
   expect(taskResults, `${where}: a cancelled task records no task TOOL_CALL_RESULT`).toEqual([]);
+  // The scene stops while the delegated card is still active: the child never reached its
+  // terminal fact, so the cancelled journal must carry no SUBAGENT_FINISHED/SUBAGENT_ERROR at
+  // all — regardless of how a fabricated outcome is labelled — after the cancellation boundary.
+  const childTerminals = events.filter((event) => (
+    event.type === 'SUBAGENT_FINISHED' || event.type === 'SUBAGENT_ERROR'
+  ));
   expect(
-    events.filter((event) => event.payload.subagentRunId !== undefined && event.payload.subagentRunId !== null)
-      .filter((event) => event.type === 'SUBAGENT_FINISHED' || event.type === 'SUBAGENT_ERROR')
-      .filter((event) => isRecord(event.payload.outcome) && event.payload.outcome.type === 'cancelled'),
-    `${where}: cancellation invents no SUBAGENT_FINISHED/SUBAGENT_ERROR cancelled outcome`,
+    childTerminals,
+    `${where}: cancellation emits no SUBAGENT_FINISHED/SUBAGENT_ERROR after the cancellation boundary`,
   ).toEqual([]);
-  for (const event of events) {
-    if (event.type !== 'SUBAGENT_FINISHED' && event.type !== 'SUBAGENT_ERROR') continue;
-    if (!isRecord(event.payload.metadata) || !isRecord(event.payload.metadata.anywear)) continue;
-    expect(event.payload.metadata.anywear.status, `${where}: no SUBAGENT terminal event claims cancelled`)
-      .not.toBe('cancelled');
-  }
   const last = events[events.length - 1];
   expect(last.type, `${where}: the cancelled invocation ends with its root RUN_FINISHED`).toBe('RUN_FINISHED');
   expect(outcomeTypeOf(last), `${where}: the root terminal outcome is cancelled`).toBe('cancelled');
@@ -817,15 +650,6 @@ export function delegatedTaskCard(page: Page, replyIndex = 0): Locator {
 /** The official TaskCard disclosure header button (starts collapsed, carries aria-expanded). */
 export function delegatedTaskCardHeader(page: Page, replyIndex = 0): Locator {
   return delegatedTaskCard(page, replyIndex).locator(':scope > button');
-}
-
-/**
- * The official `ToolFallback` approval gate inside a task card's action area: exactly one
- * Allow/Deny gate for the original child call, rendered outside the read-only trace.
- */
-export function childGateInCard(page: Page, replyIndex = 0): Locator {
-  return delegatedTaskCard(page, replyIndex)
-    .locator('[data-slot="task-card-actions"] [data-slot="tool-fallback-root"]');
 }
 
 /**

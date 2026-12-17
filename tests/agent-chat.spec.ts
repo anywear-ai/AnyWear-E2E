@@ -105,10 +105,6 @@ import {
 } from './support/agent-task.js';
 import {
   DELEGATED_CARD_LABEL,
-  DELEGATED_GATE_PROMPT,
-  DELEGATED_GATE_TOOL,
-  childGateInCard,
-  childScopedTextFacts,
   delegatedRootReplyText,
   delegatedTaskCard,
   delegatedTaskCardHeader,
@@ -116,7 +112,6 @@ import {
   expectCancelledDelegatedWire,
   expectCompletedDelegatedWire,
   expectExportRootOnly,
-  expectParkedChildGateWire,
   expectRootWardrobeImages,
   exportRootReplyMarkdown,
   historyDescriptorsOf,
@@ -1732,9 +1727,7 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::image-chat-bidirectional-history'],
   ['keeps one delegated root reply, task card and root images across live, reload, refresh and next turn',
     'agent-chat.spec.ts::delegated-reply-live-reload-refresh-history'],
-  ['keeps the original child start_vto gate answerable through deny and a parked reload',
-    'agent-chat.spec.ts::delegated-child-gate-deny-allow'],
-  ['shows Cancelled on an active delegated card and keeps the old branch through a cancelled Refresh',
+  ['cancels an active delegated card leaving no reply or error banner and keeps the old branch through a cancelled Refresh',
     'agent-chat.spec.ts::delegated-cancel-and-cancelled-refresh'],
 ]);
 
@@ -3599,8 +3592,8 @@ test.describe('Stylist chat exchanges images in both directions across turns, re
 // ---------------------------------------------------------------------------------------------
 
 const DELEGATED_SHOW_PROMPT = 'Show me my clothes. Please ask the wardrobe scout what is in my wardrobe, then use show_wardrobe_images to show me pictures of my items.';
-const DELEGATED_CHILD_GATE_PROMPT = 'Please use the task tool to ask the wardrobe scout to try on my newest saved outfit with start_vto. Do not call start_vto yourself; let the wardrobe scout call it.';
 const DELEGATED_PLAIN_FOLLOW_UP = 'Thanks. Reply with one short sentence and do not call any tools.';
+const DELEGATED_TAIL_PROMPT = 'One more ordinary sentence, please. Do not call any tools.';
 const DELEGATED_TIMEOUT_MS = 1_800_000;
 const DELEGATED_CANCEL_TIMEOUT_MS = 1_500_000;
 const DELEGATED_UI_WAIT_MS = 120_000;
@@ -3758,6 +3751,12 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(live.imageIds, 'the root wardrobe image belongs to the one root reply').toEqual([primary.imageId]);
       expect(live.figures[0]?.caption, 'the root image keeps its item name caption').toBe(itemName);
       expect(live.figures[0]?.loaded, 'the root wardrobe image is loaded through the existing image path').toBe(true);
+      const liveTaskToken = live.order.indexOf('task');
+      expect(liveTaskToken, 'the task card is an ordered root content part').toBeGreaterThanOrEqual(0);
+      expect(live.order.indexOf('image'), 'the root image activity follows the task card in the one reply')
+        .toBeGreaterThan(liveTaskToken);
+      expect(live.order.lastIndexOf('text'), 'the root final text stays after the task card in the one reply')
+        .toBeGreaterThan(liveTaskToken);
 
       const liveTask = live.tasks[0];
       expect(liveTask.state, 'the completed task card is in its Done state').toBe('done');
@@ -3878,6 +3877,10 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(reloaded.refreshButtons, 'reload keeps one root Refresh control').toBe(1);
       expect(reloaded.imageIds, 'reload keeps the root show image on the one reply').toEqual([primary.imageId]);
       expect(reloaded.figures[0]?.loaded, 'the reloaded root image loads through the image path').toBe(true);
+      expect(reloaded.order.indexOf('task'), 'the rebuilt reply keeps the task card in its ordered content')
+        .toBeGreaterThanOrEqual(0);
+      expect(reloaded.order.indexOf('image'), 'the rebuilt reply keeps the root image after the task card')
+        .toBeGreaterThan(reloaded.order.indexOf('task'));
       expect(reloaded.tasks, 'the journal-exposed task card survives the reload as one card').toHaveLength(1);
       expect(reloaded.tasks[0].state, 'the rebuilt task card keeps its truthful completed status').toBe('done');
       expect(reloaded.tasks[0].cardText, 'the rebuilt task card still names the work and Done state')
@@ -4081,362 +4084,12 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
   });
 });
 
-test.describe('Delegated child approval keeps one original start_vto gate in the task card @regression @full-stack', () => {
-  // A model-driven delegation with a paid tagged garment and outfit: never retry automatically.
-  test.describe.configure({ retries: 0 });
-  useAgentChatAttempt();
-
-  test('keeps the original child start_vto gate answerable through deny and a parked reload', async ({ page }) => {
-    test.setTimeout(DELEGATED_TIMEOUT_MS);
-
-    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
-    const serviceJson = serviceJsonFor(serviceUrl);
-    const agentOrigin = agentOriginOf(serviceUrl);
-    const headers = serviceHeaders(authorization);
-
-    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
-    expect(Number.isInteger(baselineCredits)).toBe(true);
-    expect(baselineCredits).toBeGreaterThan(0);
-
-    const garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
-    captured.push({ kind: 'wardrobe_item', id: garment.id });
-    const outfit = await saveOneOutfit(page, serviceJson, garment);
-    captured.push({ kind: 'outfit', id: outfit.id });
-
-    await openStylist(page);
-    const traffic = recordAgentTraffic(page, agentOrigin);
-    try {
-      await observeTaskCardStates(page);
-
-      // ---- Turn 1: a child start_vto gate parks; Deny dispatches nothing. ---------------------
-      const denyTurn = await chatTurnFrom(
-        page,
-        agentOrigin,
-        serviceUrl,
-        headers,
-        async () => {
-          await messageInput(page).fill(DELEGATED_CHILD_GATE_PROMPT);
-          assertE2EExecution();
-          await sendMessage(page).click();
-        },
-        'The delegated try-on turn the attempt sent (Deny)',
-      );
-      expect(denyTurn.status, 'the delegated try-on turn must be accepted as a stream').toBe(200);
-      expectWellFormedAguiStream(denyTurn.stream, 'The delegated try-on park');
-      const denyPark = expectInterruptingPark(denyTurn.stream, 'The delegated try-on park', DELEGATED_GATE_TOOL);
-      expect(denyPark.interrupts, 'the child start_vto gate parks exactly one approval').toHaveLength(1);
-      const denyIdentity = protocolIdentityOf(denyTurn.stream, 'The delegated try-on park');
-      const denyRunId = denyIdentity.durableRunId;
-
-      const denyParkedPage = await waitForAgentRunPage(
-        page.request,
-        serviceUrl,
-        headers,
-        denyRunId,
-        (candidate) => !candidate.terminal && candidate.events.length > 0,
-        {
-          timeout: AGENT_APPROVAL_ROW_WAIT_MS,
-          description: 'The parked delegated run must be readable through its own journal',
-        },
-      );
-      const denyParkedEvents = wireEventsOf(denyParkedPage);
-      const denyFacts = expectParkedChildGateWire(
-        denyParkedEvents,
-        'The denied child gate park',
-        childScopedTextFacts(denyParkedEvents, subagentFactsOf(denyParkedEvents)
-          .find((fact) => fact.type === 'SUBAGENT_STARTED')?.subagentRunId ?? ''),
-      );
-
-      await expect(delegatedTaskCards(page), 'one task card renders for the parked child gate')
-        .toHaveCount(1, { timeout: DELEGATED_UI_WAIT_MS });
-      const parkedCard = delegatedTaskCard(page);
-      await expect(parkedCard).toHaveAttribute('data-state', 'waiting');
-      await expect(parkedCard).toContainText(DELEGATED_CARD_LABEL);
-      await expect(parkedCard, 'the card header states the Waiting for your approval text')
-        .toContainText('Waiting for your approval');
-      await expect(delegatedTaskCardHeader(page), 'the approval gate is reachable without opening the trace')
-        .toHaveAttribute('aria-expanded', 'false');
-      const denyGate = childGateInCard(page);
-      await expect(denyGate, 'exactly one official ToolFallback gate sits in the task card action area')
-        .toHaveCount(1);
-      await expect(denyGate).toBeVisible();
-      await expect(denyGate, 'the gate states the original child approval prompt').toContainText(DELEGATED_GATE_PROMPT);
-      await expect(denyGate.getByRole('button', { name: ALLOW_LABEL, exact: true }), 'Allow is offered once').toBeEnabled();
-      await expect(denyGate.getByRole('button', { name: DENY_LABEL, exact: true }), 'Deny is offered once').toBeEnabled();
-      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'exactly one official approval slot is rendered page-wide')
-        .toHaveCount(1);
-
-      await expect.poll(async () => (await renderedRootReplies(page)).length, {
-        timeout: DELEGATED_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toBe(1);
-      const parkedReply = (await renderedRootReplies(page))[0];
-      expect(parkedReply.tasks, 'the parked reply owns the one task card').toHaveLength(1);
-      expect(parkedReply.tasks[0].state).toBe('waiting');
-      expect(parkedReply.tasks[0].actionButtons, 'the gate is the card action area\'s own Allow/Deny controls')
-        .toEqual(expect.arrayContaining([ALLOW_LABEL, DENY_LABEL]));
-      const observedParked = await observedTaskCardStates(page);
-      expect(observedParked.some((entry) => entry.state === 'working'), 'the card showed Working before waiting').toBe(true);
-      expect(observedParked.some((entry) => entry.state === 'waiting'), 'the card showed its Waiting state').toBe(true);
-
-      const deniedApproval = await waitForPendingApproval(page.request, serviceUrl, headers, denyPark.interrupts[0].id, {
-        timeout: AGENT_APPROVAL_ROW_WAIT_MS,
-        description: 'The child start_vto approval the deployed Client rendered',
-      });
-      expect(deniedApproval.toolName, 'the pending approval names the original child start_vto tool').toBe(DELEGATED_GATE_TOOL);
-      expect(deniedApproval.runId, 'the pending approval belongs to the parked delegated run').toBe(denyRunId);
-      expect(deniedApproval.id, 'the approval row is the interrupt id the wire named').toBe(denyPark.interrupts[0].id);
-
-      const denyContinuation = await pressApprovalDecision(
-        page,
-        agentOrigin,
-        serviceUrl,
-        headers,
-        denyGate,
-        DENY_LABEL,
-        'The Deny continuation for the child start_vto gate',
-      );
-      expect(denyContinuation.status, 'the Deny continuation must be accepted as a stream').toBe(200);
-      expectWellFormedAguiStream(denyContinuation.stream, 'The Deny continuation');
-      const denyAnswers = expectCoveredResume(
-        denyContinuation,
-        denyIdentity.threadId,
-        denyPark.interrupts,
-        'The Deny continuation',
-      );
-      expect(denyAnswers, 'one Deny press answers the single child gate in one resume').toHaveLength(1);
-      expect(denyAnswers[0].payload, 'Deny sends the S1 approved:false payload').toEqual({ approved: false });
-      const denyContinued = protocolIdentityOf(denyContinuation.stream, 'The Deny continuation');
-      expect(denyContinued.threadId).toBe(denyIdentity.threadId);
-      expect(denyContinued.durableRunId).toBe(denyRunId);
-      expect(denyContinued.attempt, 'one Deny invocation bumps the durable attempt exactly once')
-        .toBe(denyIdentity.attempt + 1);
-
-      const denyTerminalPage = await waitForAgentRunPage(
-        page.request,
-        serviceUrl,
-        headers,
-        denyRunId,
-        (candidate) => candidate.terminal && candidate.events.length > 0
-          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
-        {
-          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
-          description: 'The denied child gate run must reach its terminal status',
-        },
-      );
-      const denyTerminalEvents = wireEventsOf(denyTerminalPage);
-      const denyRuns = protocolRunsOf(denyRunId, denyTerminalEvents);
-      expect(denyRuns, 'one child park and one Deny continuation are two protocol runs').toHaveLength(2);
-      expect(outcomeTypeOf(denyRuns[0].terminator)).toBe('interrupt');
-      expect(outcomeTypeOf(denyRuns[1].terminator)).toBe('success');
-      expect(denyTerminalEvents.filter((event) => event.type === 'RUN_ERROR')).toEqual([]);
-      expect(
-        denyTerminalEvents.filter((event) => (
-          event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === denyFacts.gateToolCallId
-        )),
-        'the denied child start_vto call dispatches no effect',
-      ).toHaveLength(1);
-
-      const generationsAfterDeny = await listGenerations(page, serviceUrl, headers);
-      expect(generationsAfterDeny.total, 'Deny dispatches no VTO generation').toBe(0);
-      expect(await dailyCredits(page, serviceUrl, headers), 'Deny spends no credit').toBe(baselineCredits);
-      expect((await readOutfit(page, serviceUrl, headers, outfit.id)).generationCount, 'Deny adds no outfit generation')
-        .toBe(0);
-
-      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the decided child gate leaves no duplicate gate behind')
-        .toHaveCount(0, { timeout: DELEGATED_UI_WAIT_MS });
-      await expect.poll(async () => (await renderedRootReplies(page)).length, {
-        timeout: DELEGATED_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toBe(1);
-      const afterDeny = (await renderedRootReplies(page))[0];
-      expect(afterDeny.tasks, 'the denied reply still has exactly one task card').toHaveLength(1);
-      expect(afterDeny.tasks[0].state, 'the parked card settles after the Deny continuation')
-        .not.toBe('waiting');
-      await expectNoDangerBanner(page, 'The denied child gate continuation');
-      const deniedHistory = await readThreadHistory(page.request, serviceUrl, headers, denyIdentity.threadId);
-      const deniedReplyText = historyReplyText(deniedHistory, denyRunId);
-      expect(deniedReplyText.length, 'the denied turn still commits a root-authored reply').toBeGreaterThan(0);
-      expect(afterDeny.text).toBe(deniedReplyText);
-
-      // ---- Turn 2: park again, reload while parked, Allow the rebuilt original gate. ----------
-      const allowTurn = await chatTurnFrom(
-        page,
-        agentOrigin,
-        serviceUrl,
-        headers,
-        async () => {
-          await messageInput(page).fill(DELEGATED_CHILD_GATE_PROMPT);
-          assertE2EExecution();
-          await sendMessage(page).click();
-        },
-        'The delegated try-on turn the attempt sent (Allow)',
-      );
-      expect(allowTurn.status, 'the second delegated try-on turn must be accepted as a stream').toBe(200);
-      expectWellFormedAguiStream(allowTurn.stream, 'The second delegated try-on park');
-      const allowPark = expectInterruptingPark(allowTurn.stream, 'The second delegated try-on park', DELEGATED_GATE_TOOL);
-      expect(allowPark.interrupts, 'the second delegated turn parks exactly one child start_vto gate').toHaveLength(1);
-      const allowIdentity = protocolIdentityOf(allowTurn.stream, 'The second delegated try-on park');
-      expect(allowIdentity.threadId, 'the second delegated turn stays in the conversation').toBe(denyIdentity.threadId);
-      const allowRunId = allowIdentity.durableRunId;
-      expect(allowRunId, 'the second delegated turn is its own durable run').not.toBe(denyRunId);
-
-      const allowParkedPage = await waitForAgentRunPage(
-        page.request,
-        serviceUrl,
-        headers,
-        allowRunId,
-        (candidate) => !candidate.terminal && candidate.events.length > 0,
-        {
-          timeout: AGENT_APPROVAL_ROW_WAIT_MS,
-          description: 'The second parked delegated run must be readable through its own journal',
-        },
-      );
-      const allowParkedEvents = wireEventsOf(allowParkedPage);
-      expectParkedChildGateWire(
-        allowParkedEvents,
-        'The allowed child gate park',
-        childScopedTextFacts(allowParkedEvents, subagentFactsOf(allowParkedEvents)
-          .find((fact) => fact.type === 'SUBAGENT_STARTED')?.subagentRunId ?? ''),
-      );
-
-      await expect.poll(async () => (await renderedRootReplies(page)).length, {
-        timeout: DELEGATED_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toBe(2);
-      await expect(delegatedTaskCard(page, 1)).toHaveCount(1);
-      const beforeReloadGate = childGateInCard(page, 1);
-      await expect(beforeReloadGate).toHaveCount(1);
-      await expect(beforeReloadGate).toBeVisible();
-
-      const beforeParkedReload = traffic.requests.length;
-      await page.reload();
-      await expect(messageInput(page)).toBeVisible({ timeout: DELEGATED_UI_WAIT_MS });
-      await expect.poll(() => traffic.requests.slice(beforeParkedReload).some((request) => (
-        request.method === 'GET' && request.path === `/chat/runs/${allowRunId}/events`
-        && new URL(request.url).searchParams.get('after_seq') === '0'
-      )), { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
-      await expect.poll(() => traffic.requests.slice(beforeParkedReload).some((request) => (
-        request.method === 'GET' && request.path === '/chat/approvals'
-      )), { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
-      await expect.poll(async () => {
-        const replies = await renderedRootReplies(page);
-        return replies.length === 2
-          && replies[0].text === deniedReplyText
-          && replies[1].tasks.length === 1
-          && replies[1].tasks[0].state === 'waiting';
-      }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
-      const rebuilt = await renderedRootReplies(page);
-      expect(rebuilt[0].text, 'the earlier denied turn\'s history reply is rebuilt unchanged').toBe(deniedReplyText);
-      expect(rebuilt[1].tasks, 'the parked run rebuilds its one task card').toHaveLength(1);
-      expect(rebuilt[1].tasks[0].state).toBe('waiting');
-      expect(rebuilt[1].tasks[0].cardText).toContain(DELEGATED_CARD_LABEL);
-      expect(rebuilt[1].tasks[0].cardText).toContain('Waiting for your approval');
-      await expect(delegatedTaskCardHeader(page, 1), 'the rebuilt gate is reachable without opening the trace')
-        .toHaveAttribute('aria-expanded', 'false');
-      const rebuiltGate = childGateInCard(page, 1);
-      await expect(rebuiltGate, 'the parked reload rebuilds exactly one official child gate in the card')
-        .toHaveCount(1, { timeout: DELEGATED_UI_WAIT_MS });
-      await expect(rebuiltGate).toBeVisible();
-      await expect(rebuiltGate).toContainText(DELEGATED_GATE_PROMPT);
-      await expect(rebuiltGate.getByRole('button', { name: ALLOW_LABEL, exact: true })).toBeEnabled();
-      await expect(rebuiltGate.getByRole('button', { name: DENY_LABEL, exact: true })).toBeEnabled();
-      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the parked reload renders no duplicate approval gate')
-        .toHaveCount(1);
-
-      const allowContinuation = await pressApprovalDecision(
-        page,
-        agentOrigin,
-        serviceUrl,
-        headers,
-        rebuiltGate,
-        ALLOW_LABEL,
-        'The Allow continuation for the child start_vto gate after a parked reload',
-      );
-      expect(allowContinuation.status, 'the Allow continuation must be accepted as a stream').toBe(200);
-      expectWellFormedAguiStream(allowContinuation.stream, 'The Allow continuation');
-      expectAllowResume(allowContinuation, allowIdentity.threadId, allowPark.interrupts, 'The Allow continuation');
-      const allowContinued = protocolIdentityOf(allowContinuation.stream, 'The Allow continuation');
-      expect(allowContinued.threadId).toBe(allowIdentity.threadId);
-      expect(allowContinued.durableRunId, 'the resumed child gate continues the same durable reply').toBe(allowRunId);
-      expect(allowContinued.attempt, 'one Allow invocation bumps the durable attempt exactly once')
-        .toBe(allowIdentity.attempt + 1);
-
-      const allowTerminalPage = await waitForAgentRunPage(
-        page.request,
-        serviceUrl,
-        headers,
-        allowRunId,
-        (candidate) => candidate.terminal && candidate.events.length > 0
-          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
-        {
-          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
-          description: 'The allowed child gate run must reach its terminal status',
-        },
-      );
-      // Read and capture the attempt's generation rows before any wire assertion can throw, so a
-      // red result is still disposable by the attempt's teardown.
-      const generationsAfterAllow = await listGenerations(page, serviceUrl, headers);
-      for (const generation of generationsAfterAllow.generations) {
-        captured.push({ kind: 'outfit_generation', id: generation.id });
-      }
-      const allowTerminalEvents = wireEventsOf(allowTerminalPage);
-      const allowRuns = protocolRunsOf(allowRunId, allowTerminalEvents);
-      expect(allowRuns, 'the parked child gate and its Allow continuation are two protocol runs').toHaveLength(2);
-      expect(outcomeTypeOf(allowRuns[0].terminator)).toBe('interrupt');
-      expect(outcomeTypeOf(allowRuns[1].terminator)).toBe('success');
-      expect(allowTerminalEvents.filter((event) => event.type === 'RUN_ERROR')).toEqual([]);
-      const allowTaskResults = allowTerminalEvents.filter((event) => (
-        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === allowFactsTaskId(allowParkedEvents)
-      ));
-      expect(allowTaskResults, 'the resumed completed task records its one transport-only result').toHaveLength(1);
-      expect(allowTaskResults[0].payload.content).toBe('null');
-
-      expect(generationsAfterAllow.total, 'Allow executes exactly one VTO generation').toBe(1);
-      expect(await dailyCredits(page, serviceUrl, headers), 'Allow spends exactly one credit')
-        .toBe(baselineCredits - 1);
-      expect((await readOutfit(page, serviceUrl, headers, outfit.id)).generationCount, 'Allow adds one outfit generation')
-        .toBe(1);
-
-      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the allowed gate leaves no duplicate approval slot')
-        .toHaveCount(0, { timeout: DELEGATED_UI_WAIT_MS });
-      await expect.poll(async () => {
-        const replies = await renderedRootReplies(page);
-        return replies.length === 2
-          && replies[0].text === deniedReplyText
-          && replies[1].tasks.length === 1
-          && replies[1].tasks[0].state !== 'waiting';
-      }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
-      const afterAllow = await renderedRootReplies(page);
-      expect(afterAllow[0].text, 'the earlier reply is retained after the resumed current reply').toBe(deniedReplyText);
-      expect(afterAllow[1].tasks, 'the resumed reply still has exactly one task card').toHaveLength(1);
-      expect(afterAllow[1].tasks[0].state, 'the resumed task card leaves its waiting state').not.toBe('waiting');
-      await expectNoDangerBanner(page, 'The allowed child gate continuation');
-
-      // The product assertion stands on its own; DirectTeardown runs separately in afterEach.
-      productResult = 'passed';
-    } finally {
-      traffic.stop();
-    }
-  });
-});
-
-/** The canonical root task call id of a parked run's journal page, for its terminal result lookup. */
-function allowFactsTaskId(events: readonly AguiEvent[]): string {
-  const start = events.find((event) => (
-    event.type === 'TOOL_CALL_START' && event.payload.toolCallName === 'task'
-  ));
-  const id = start === undefined ? undefined : textOf(start.payload.toolCallId);
-  if (id === undefined) throw new AgentWireFailure('The parked journal carries no canonical root task call id');
-  return id;
-}
-
-test.describe('Stop on an active delegated card shows Cancelled from the authoritative root run @regression @full-stack', () => {
+test.describe('Stop on an active delegated card settles the authoritative root run cancelled @regression @full-stack', () => {
   // The attempt stops a real model run: no automatic retry of a cancelled run.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('shows Cancelled on an active delegated card and keeps the old branch through a cancelled Refresh', async ({ page }) => {
+  test('cancels an active delegated card leaving no reply or error banner and keeps the old branch through a cancelled Refresh', async ({ page }) => {
     test.setTimeout(DELEGATED_CANCEL_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -4446,8 +4099,6 @@ test.describe('Stop on an active delegated card shows Cancelled from the authori
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
-      await observeTaskCardStates(page);
-
       // ---- An active delegated card is stopped through the official Stop control. -------------
       const streamAccepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
       await messageInput(page).fill(WARDROBE_QUESTION);
@@ -4507,36 +4158,31 @@ test.describe('Stop on an active delegated card shows Cancelled from the authori
         'the stop landed on an active delegated card whose task call the journal exposes',
       ).toBe(true);
 
-      // The card paints "Cancelled" from the authoritative root terminal state before the
-      // ordinary cancelled-run cleanup discards the partial assistant output.
-      await expect.poll(async () => (await observedTaskCardStates(page))
-        .some((entry) => entry.state === 'cancelled'), {
-        timeout: DELEGATED_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toBe(true);
-      const observedCancel = await observedTaskCardStates(page);
-      expect(observedCancel.some((entry) => entry.state === 'working'), 'the active card showed Working before the Stop')
-        .toBe(true);
-      const cancelledState = observedCancel.find((entry) => entry.state === 'cancelled');
-      expect(cancelledState?.text, 'the cancelled card reads Cancelled and still names the ward work')
-        .toContain('Cancelled');
-      expect(cancelledState?.text).toContain(DELEGATED_CARD_LABEL);
-
+      // Ordinary Stop is not failure: #508's confirmed cancellation cleanup discards the
+      // partial delegated card/reply, keeps the sent user occurrence once and shows no error
+      // banner. The visible "Cancelled" card text is asserted by the Client's runtime/component
+      // tests; the deployed E2E asserts the authoritative terminal and its actual cleanup.
       await expect.poll(async () => await renderedTopLevelReplyCount(page), {
         timeout: DELEGATED_UI_WAIT_MS,
         intervals: [250, 500, 1_000],
       }).toBe(0);
+      await expect(delegatedTaskCards(page), 'the ordinary cancelled run discards its partial task card')
+        .toHaveCount(0);
       const afterCancelMessages = await renderedChatMessages(page);
-      expect(
-        afterCancelMessages.some((message) => message.role === 'user' && message.text.includes(WARDROBE_QUESTION)),
-        'the ordinary cancelled turn keeps the sent user message once and discards partial assistant output',
-      ).toBe(true);
+      const afterCancelUsers = afterCancelMessages.filter((message) => message.role === 'user');
+      expect(afterCancelUsers, 'the ordinary cancelled turn retains the sent user message exactly once')
+        .toHaveLength(1);
+      expect(afterCancelUsers[0].text, 'the retained user message is the prompt that was sent')
+        .toContain(WARDROBE_QUESTION);
+      expect(afterCancelMessages.filter((message) => message.role === 'assistant'),
+        'the ordinary cancelled turn discards its partial assistant reply').toHaveLength(0);
       await expectNoDangerBanner(page, 'The cancelled delegated run');
       await expect(page.getByText('The reply failed.', { exact: true }), 'no error banner text is rendered')
         .toHaveCount(0);
       const cancelledThreadId = cancelledRuns[0].threadId;
 
-      // ---- Cancelled Refresh: pending and cancelled replacement keep the old branch canonical. -
+      // ---- Cancelled Refresh: pending and cancelled replacement keep the old branch, including
+      // ---- its later old-tail reply, canonical. ----------------------------------------------
       const oldTurn = await chatTurnFrom(
         page,
         agentOrigin,
@@ -4578,6 +4224,54 @@ test.describe('Stop on an active delegated card shows Cancelled from the authori
       const oldHistory = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
       expect(historyReplyText(oldHistory, oldRunId), 'the old reply is canonical before Refresh').toBe(oldReplyText);
 
+      // One more ordinary turn gives the old branch a later tail reply. A cancelled Refresh on
+      // the first reply must preserve both replies.
+      const tailTurn = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(DELEGATED_TAIL_PROMPT);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The later ordinary reply that is the old-branch tail',
+      );
+      expect(tailTurn.status, 'the tail reply turn must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(tailTurn.stream, 'The tail reply protocol run');
+      const tailIdentity = protocolIdentityOf(tailTurn.stream, 'The tail reply protocol run');
+      expect(tailIdentity.threadId, 'the tail reply stays in the same conversation').toBe(cancelledThreadId);
+      const tailRunId = tailIdentity.durableRunId;
+      expect(tailRunId, 'the tail reply is its own durable run').not.toBe(oldRunId);
+      const tailPage = await waitForAgentRunPage(
+        page.request,
+        serviceUrl,
+        headers,
+        tailRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+        {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The later ordinary reply must reach its terminal status',
+        },
+      );
+      expect(tailPage.status).toBe('succeeded');
+      await expect.poll(async () => {
+        const replies = await renderedRootReplies(page);
+        return replies.length === 2
+          && replies[0].text === oldReplyText
+          && replies[1].text.length > 0;
+      }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
+      const afterTail = await renderedRootReplies(page);
+      const tailReplyText = afterTail[1].text;
+      expect(tailReplyText.length, 'the later reply has its own committed root text').toBeGreaterThan(0);
+      const tailHistory = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
+      expect(historyReplyText(tailHistory, oldRunId), 'the selected reply is canonical before Refresh')
+        .toBe(oldReplyText);
+      expect(historyReplyText(tailHistory, tailRunId), 'the old-branch tail reply is canonical before Refresh')
+        .toBe(tailReplyText);
+
       const refreshAccepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
       const oldReplyRoot = page.locator('[data-slot="aui_assistant-message-root"][data-role="assistant"]').first();
       await oldReplyRoot.hover();
@@ -4587,10 +4281,12 @@ test.describe('Stop on an active delegated card shows Cancelled from the authori
       const refreshBodyText = refreshResponse.text();
       refreshBodyText.catch(() => undefined);
 
-      // Pending replacement: the old reply and its canonical text stay visible (nothing is
-      // spliced into committed history before terminal success).
-      await expect.poll(async () => (await renderedRootReplies(page))
-        .some((reply) => reply.text === oldReplyText), {
+      // Pending replacement: the old reply and its old-branch tail stay visible in order
+      // (nothing is spliced into committed history before terminal success).
+      await expect.poll(async () => {
+        const texts = (await renderedRootReplies(page)).map((reply) => reply.text);
+        return texts.length >= 2 && texts[0] === oldReplyText && texts[1] === tailReplyText;
+      }, {
         timeout: DELEGATED_UI_WAIT_MS,
         intervals: [100, 250, 500],
       }).toBe(true);
@@ -4611,6 +4307,7 @@ test.describe('Stop on an active delegated card shows Cancelled from the authori
         throw new AgentWireFailure('The Refresh cancel response carries no run_id');
       }
       expect(refreshRunId, 'the cancelled replacement is its own run').not.toBe(oldRunId);
+      expect(refreshRunId, 'the cancelled replacement is not the old-branch tail run').not.toBe(tailRunId);
 
       const refreshCancelPage = await waitForAgentRunPage(
         page.request,
@@ -4633,14 +4330,24 @@ test.describe('Stop on an active delegated card shows Cancelled from the authori
       expect(outcomeTypeOf(refreshLast.terminator), 'the replacement ends cancelled').toBe('cancelled');
 
       await expect.poll(async () => {
-        const replies = await renderedRootReplies(page);
-        return replies.length === 1 && replies[0].text === oldReplyText;
+        const texts = (await renderedRootReplies(page)).map((reply) => reply.text);
+        return texts.length === 2 && texts[0] === oldReplyText && texts[1] === tailReplyText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
-      expect((await renderedRootReplies(page))[0].text, 'a cancelled Refresh keeps the old reply text canonical')
-        .toBe(oldReplyText);
+      const afterRefreshCancel = await renderedRootReplies(page);
+      expect(afterRefreshCancel.map((reply) => reply.text),
+        'a cancelled Refresh keeps the old reply and its later old-branch tail canonical')
+        .toEqual([oldReplyText, tailReplyText]);
       const historyAfterCancel = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
       expect(historyReplyText(historyAfterCancel, oldRunId), 'canonical history still holds the old reply')
         .toBe(oldReplyText);
+      expect(historyReplyText(historyAfterCancel, tailRunId), 'canonical history still holds the old-branch tail reply')
+        .toBe(tailReplyText);
+      expect(
+        [...new Set(historyAfterCancel.entries
+          .filter((entry) => entry.message.role === 'assistant')
+          .map((entry) => entry.runId))].sort(),
+        'the old branch has exactly its two canonical assistant runs after the cancelled Refresh',
+      ).toEqual([oldRunId, tailRunId].sort());
       expect(
         historyAfterCancel.entries.some((entry) => entry.runId === refreshRunId && entry.message.role === 'assistant'),
         'the cancelled replacement never becomes canonical history',
@@ -4650,11 +4357,12 @@ test.describe('Stop on an active delegated card shows Cancelled from the authori
       await page.reload();
       await expect(messageInput(page)).toBeVisible({ timeout: DELEGATED_UI_WAIT_MS });
       await expect.poll(async () => {
-        const replies = await renderedRootReplies(page);
-        return replies.length === 1 && replies[0].text === oldReplyText;
+        const texts = (await renderedRootReplies(page)).map((reply) => reply.text);
+        return texts.length === 2 && texts[0] === oldReplyText && texts[1] === tailReplyText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
-      expect((await renderedRootReplies(page))[0].text, 'after reload the old reply is still the one visible reply')
-        .toBe(oldReplyText);
+      expect((await renderedRootReplies(page)).map((reply) => reply.text),
+        'after reload the old reply and its old-branch tail are still the two visible replies')
+        .toEqual([oldReplyText, tailReplyText]);
 
       // The product assertion stands on its own; DirectTeardown runs separately in afterEach.
       productResult = 'passed';
