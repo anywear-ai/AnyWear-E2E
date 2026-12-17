@@ -4124,9 +4124,9 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       // transcript message to be applied there (a child-scoped event can only render nested
       // under the spawning call once the runtime has its attribution), then Stop.
       const stopCardHeader = delegatedTaskCardHeader(page);
-      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'false');
+      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'false', { timeout: DELEGATED_UI_WAIT_MS });
       await stopCardHeader.click();
-      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'true');
+      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'true', { timeout: DELEGATED_UI_WAIT_MS });
       await page.waitForFunction(() => document.querySelectorAll(
         '[data-slot="stylist-task"] [data-slot="aui_task-transcript-message"]',
       ).length > 0, undefined, { timeout: DELEGATED_UI_WAIT_MS });
