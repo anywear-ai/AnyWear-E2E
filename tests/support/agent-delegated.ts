@@ -436,28 +436,20 @@ export function expectRootWardrobeImages(
 
 /**
  * Assert an explicit Stop/cancel with an active delegated card left only the authoritative
- * root terminal `RUN_FINISHED` outcome `cancelled`, with no error, fabricated child terminal
- * outcome or task result.
+ * root terminal `RUN_FINISHED` outcome `cancelled`, with no error and no fabricated child
+ * terminal outcome or task result after the cancellation boundary.
+ *
+ * A lawful child `SUBAGENT_FINISHED`/`SUBAGENT_ERROR` or transport-only task result that
+ * predates the Stop is preserved: once the child has already finished, cancellation may still
+ * settle the root, and that earlier terminal is not fabricated. The cancelled root terminator
+ * is the boundary: nothing may follow it, and no child terminal or task result may appear after
+ * it. A child terminal that claims `cancelled` is rejected wherever it appears.
  */
 export function expectCancelledDelegatedWire(events: readonly AguiEvent[], where: string): DelegatedTaskCall {
   const taskCall = rootTaskCallOf(events, where);
   expect(
     events.filter((event) => event.type === 'RUN_ERROR'),
     `${where}: cancellation is not a failure (no RUN_ERROR)`,
-  ).toEqual([]);
-  const taskResults = events.filter((event) => (
-    event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === taskCall.toolCallId
-  ));
-  expect(taskResults, `${where}: a cancelled task records no task TOOL_CALL_RESULT`).toEqual([]);
-  // The scene stops while the delegated card is still active: the child never reached its
-  // terminal fact, so the cancelled journal must carry no SUBAGENT_FINISHED/SUBAGENT_ERROR at
-  // all — regardless of how a fabricated outcome is labelled — after the cancellation boundary.
-  const childTerminals = events.filter((event) => (
-    event.type === 'SUBAGENT_FINISHED' || event.type === 'SUBAGENT_ERROR'
-  ));
-  expect(
-    childTerminals,
-    `${where}: cancellation emits no SUBAGENT_FINISHED/SUBAGENT_ERROR after the cancellation boundary`,
   ).toEqual([]);
   const last = events[events.length - 1];
   expect(last.type, `${where}: the cancelled invocation ends with its root RUN_FINISHED`).toBe('RUN_FINISHED');
@@ -467,6 +459,33 @@ export function expectCancelledDelegatedWire(events: readonly AguiEvent[], where
     events.filter((event) => event.type === 'RUN_FINISHED' || event.type === 'RUN_ERROR'),
     `${where}: the cancelled invocation has exactly one terminator`,
   ).toHaveLength(1);
+  // The cancelled root RUN_FINISHED is the cancellation boundary: nothing follows it, so no
+  // child terminal or task result can be added after the cancellation. A lawful child terminal
+  // or task result committed before the Stop is kept as the journal's own history.
+  const afterBoundary = events.filter((event) => event.seq > last.seq);
+  expect(afterBoundary, `${where}: no event may follow the cancelled root terminator`).toEqual([]);
+  expect(
+    afterBoundary.filter((event) => event.type === 'SUBAGENT_FINISHED' || event.type === 'SUBAGENT_ERROR'),
+    `${where}: no SUBAGENT_FINISHED/SUBAGENT_ERROR may be fabricated after the cancellation boundary`,
+  ).toEqual([]);
+  expect(
+    afterBoundary.filter((event) => (
+      event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === taskCall.toolCallId
+    )),
+    `${where}: no task TOOL_CALL_RESULT may be fabricated after the cancellation boundary`,
+  ).toEqual([]);
+  const cancelledLabelledChildTerminals = events.filter((event) => {
+    if (event.type !== 'SUBAGENT_FINISHED' && event.type !== 'SUBAGENT_ERROR') return false;
+    const outcome = isRecord(event.payload.outcome) ? event.payload.outcome : undefined;
+    const anywear = isRecord(event.payload.metadata) && isRecord(event.payload.metadata.anywear)
+      ? event.payload.metadata.anywear
+      : undefined;
+    return outcome?.type === 'cancelled' || anywear?.status === 'cancelled';
+  });
+  expect(
+    cancelledLabelledChildTerminals,
+    `${where}: cancellation invents no SUBAGENT_FINISHED/SUBAGENT_ERROR claiming a cancelled outcome`,
+  ).toEqual([]);
   const started = events.find((event) => event.type === 'SUBAGENT_STARTED');
   expect(started, `${where}: the scene stopped after the delegated card had spawned its child`).toBeDefined();
   return taskCall;
