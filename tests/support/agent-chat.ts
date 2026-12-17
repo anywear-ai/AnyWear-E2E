@@ -499,7 +499,7 @@ export interface ExpectedAssistantTranscript {
   readonly ordered: readonly AssistantTranscriptMessage[];
 }
 
-function normalizeTranscriptWhitespace(value: string): string {
+export function normalizeTranscriptWhitespace(value: string): string {
   return value
     .replace(/\u00a0/g, ' ')
     .replace(/\r\n?/g, '\n')
@@ -516,7 +516,7 @@ function normalizeTranscriptWhitespace(value: string): string {
  * source to the same whitespace-collapsed text keeps formatting (not content) out of the
  * signature while any changed words still fail the comparison.
  */
-function assistantMarkdownAsRenderedText(source: string): string {
+export function assistantMarkdownAsRenderedText(source: string): string {
   let value = source.replace(/\r\n?/g, '\n');
   value = value.replace(/^\s{0,3}```[^\n]*\n([\s\S]*?)^\s{0,3}```\s*$/gm, '$1');
   value = value.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
