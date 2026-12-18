@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import {
   AgentWireFailure,
   outcomeTypeOf,
+  PENDING_ASSISTANT_REPLY_SLOT,
   statusOfTerminator,
   subagentFactsOf,
   type AguiEvent,
@@ -540,6 +541,10 @@ export interface RootReplySnapshot {
  * roots. Root text excludes anything inside the task card (its nested transcript, its tool
  * fallbacks) and the reasoning disclosures, so a leaked child answer or a reasoning block can
  * never satisfy the root-reply text assertion.
+ *
+ * Only committed replies (`aui_assistant-message-root`) are read. The #508 I+B one-slot
+ * pending reply renders under its distinct `aui_assistant-message-pending` root and is never
+ * a committed reply: it is excluded from every count, text, task and image field here.
  */
 export async function renderedRootReplies(page: Page): Promise<readonly RootReplySnapshot[]> {
   return await page.evaluate(() => {
@@ -645,9 +650,19 @@ export async function renderedRootReplies(page: Page): Promise<readonly RootRepl
   });
 }
 
-/** The rendered top-level assistant reply count, read with the official slot. */
+/** The committed top-level assistant reply count (`aui_assistant-message-root` only). */
 export async function renderedTopLevelReplyCount(page: Page): Promise<number> {
   return await page.locator('[data-slot="aui_assistant-message-root"][data-role="assistant"]').count();
+}
+
+/**
+ * The distinct #508 I+B one-slot pending reply root (`aui_assistant-message-pending`).
+ *
+ * A pending reply position — ordinary, replacement or continuing — is never counted as a
+ * committed reply root and carries no committed actions, BranchPicker or Refresh anchor.
+ */
+export function pendingReplySlot(page: Page): Locator {
+  return page.locator(PENDING_ASSISTANT_REPLY_SLOT);
 }
 
 /** The live task-card containers in DOM order (each owns one official TaskCard). */
