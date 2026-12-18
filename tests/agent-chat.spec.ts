@@ -104,6 +104,7 @@ import {
   waitForStoppedAgentTask,
 } from './support/agent-task.js';
 import {
+  assistantReplyRoot,
   DELEGATED_CARD_LABEL,
   delegatedRootReplyText,
   delegatedTaskCard,
@@ -122,6 +123,7 @@ import {
   renderedRootReplies,
   renderedTopLevelReplyCount,
 } from './support/agent-delegated.js';
+import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
 
 /**
  * The chat agent inside the Beta release gate, on the AG-UI wire (#460).
@@ -1262,13 +1264,19 @@ async function renderedAssistantReplyKinds(page: Page): Promise<readonly string[
 }
 
 /**
- * The visible page text outside the one pending reply slot, whitespace-normalized.
+ * The visible WHOLE-BODY page text outside the one pending reply slot, whitespace-normalized.
+ *
+ * This is for NEGATIVE absence checks only: withheld old target/tail text must not appear
+ * anywhere outside the pending slot. It is not a root-text oracle: an inline image caption
+ * or task label between root text parts interrupts the root text in body `innerText`, so a
+ * positive "expected root reply stays visible" proof must use the committed-root scoped
+ * evidence below instead.
  *
  * The pending root is hidden for the duration of the `innerText` read and its inline display
  * restored in `finally`, so text that still lives inside the slot can never satisfy an
  * "old reply text is absent" assertion. A missing pending slot is a named failure.
  */
-async function visibleTextOutsidePendingSlot(page: Page): Promise<string> {
+async function visibleBodyTextOutsidePendingSlot(page: Page): Promise<string> {
   const raw = await page.evaluate(() => {
     const pending = document.querySelector('[data-slot="aui_assistant-message-pending"]');
     if (!(pending instanceof HTMLElement)) return null;
@@ -1284,6 +1292,53 @@ async function visibleTextOutsidePendingSlot(page: Page): Promise<string> {
     throw new Error('the pending assistant reply slot is not rendered, so its text cannot be excluded');
   }
   return normalizedRenderedText(raw);
+}
+
+/**
+ * Assert one committed root reply at `replyIndex` is actually visible with root-scoped text
+ * equal to `expectedText`.
+ *
+ * The text comes from `renderedRootReplies` (the official committed `aui_assistant-message-root`
+ * `.aui-md` extraction, which excludes nested task/tool/reasoning/image content), so an inline
+ * image caption or task label between root text parts cannot break the comparison the way
+ * whole-body `innerText` did. Visibility is Playwright's own `locator.isVisible()` on that root
+ * plus a root-scoped `.aui-md` text node that `checkVisibility()` reports rendered, so a
+ * missing or hidden DOM reply cannot pass.
+ */
+async function expectVisibleCommittedReply(
+  page: Page,
+  replyIndex: number,
+  expectedText: string,
+  description: string,
+): Promise<void> {
+  const replies = await renderedRootReplies(page);
+  const reply = replies[replyIndex];
+  const root = assistantReplyRoot(page, replyIndex);
+  const rootVisible = reply !== undefined && await root.isVisible();
+  const rootTextVisible = rootVisible && await root.evaluate((node) => {
+    const content = node.querySelector('[data-slot="aui_assistant-message-content"]');
+    if (content === null) return false;
+    const nested = '[data-slot="stylist-task"], [data-slot="reasoning-root"], '
+      + '[data-slot="tool-fallback-root"], [data-slot="tool-group-root"], '
+      + '[data-slot="anywear-image-activity"]';
+    return Array.from(content.querySelectorAll('.aui-md')).some((part) => (
+      part.closest(nested) === null
+      && part instanceof HTMLElement
+      && part.innerText.trim().length > 0
+      && (typeof part.checkVisibility === 'function'
+        ? part.checkVisibility()
+        : part.getClientRects().length > 0)
+    ));
+  });
+  const evidence = reply === undefined
+    ? undefined
+    : { text: reply.text, rootVisible, rootTextVisible };
+  expect(
+    committedReplyShowsExpectedText(evidence, expectedText),
+    `${description}: the committed reply is actually visible with root-scoped text `
+    + `"${expectedText}" (rootVisible=${rootVisible}, rootTextVisible=${rootTextVisible}, `
+    + `root text=${JSON.stringify(reply?.text ?? null)})`,
+  ).toBe(true);
 }
 
 /**
@@ -2130,13 +2185,20 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         await renderedAssistantReplyKinds(page),
         'the committed prior history renders in order before the one pending slot; the whole history is never hidden',
       ).toEqual([...expectedTranscript.prior.map(() => 'committed'), 'pending']);
-      const rebuiltOutsidePending = await visibleTextOutsidePendingSlot(page);
-      for (const priorReply of expectedTranscript.prior) {
-        if (priorReply.text.length === 0) continue;
-        expect(
-          rebuiltOutsidePending,
-          'the unaffected earlier committed reply text remains visible outside the pending reply slot',
-        ).toContain(priorReply.text);
+      for (const [index, priorReply] of expectedTranscript.prior.entries()) {
+        if (priorReply.text.length === 0) {
+          await expect(
+            assistantReplyRoot(page, index),
+            `the unaffected earlier committed reply ${index} root remains visible outside the pending reply slot`,
+          ).toBeVisible();
+          continue;
+        }
+        await expectVisibleCommittedReply(
+          page,
+          index,
+          priorReply.text,
+          `The unaffected earlier committed reply ${index} before the pending reply slot`,
+        );
       }
 
       // ---- The continuation: one covered `resume[]` on the same thread. --------------------
@@ -4260,11 +4322,13 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
             await renderedAssistantReplyKinds(page),
             'the ordered committed prefix renders before the one pending replacement slot; the whole history is not hidden',
           ).toEqual(['committed', 'pending']);
-          const outsidePending = await visibleTextOutsidePendingSlot(page);
-          expect(
-            outsidePending,
-            'the unaffected first delegated reply text remains visible outside the pending replacement slot',
-          ).toContain(expectedRootText);
+          await expectVisibleCommittedReply(
+            page,
+            0,
+            expectedRootText,
+            'The unaffected first delegated reply before the pending replacement slot',
+          );
+          const outsidePending = await visibleBodyTextOutsidePendingSlot(page);
           expect(
             outsidePending,
             'the withheld old target reply text is absent outside the pending replacement slot',
@@ -4672,7 +4736,7 @@ test.describe('Stop on an active delegated card settles the authoritative root r
         await renderedAssistantReplyKinds(page),
         'with both old replies withheld, only the one pending replacement slot renders',
       ).toEqual(['pending']);
-      const outsideRefreshPending = await visibleTextOutsidePendingSlot(page);
+      const outsideRefreshPending = await visibleBodyTextOutsidePendingSlot(page);
       expect(
         outsideRefreshPending,
         'the withheld old target reply text is absent outside the pending replacement slot',
