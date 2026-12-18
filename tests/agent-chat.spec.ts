@@ -2148,12 +2148,16 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         rebuiltPending.locator(TOOL_FALLBACK_APPROVAL),
         'the official approval gate renders inside the one pending reply slot, never as a second committed reply',
       ).toHaveCount(1);
-      // #505: after #500's conversation-wide history decision the rebuilt transcript is every
-      // prior run restored from the history read (the active durable run is excluded) followed
-      // by this parked run's journal snapshot — not the snapshot alone. Compare the ordered
-      // rendered assistant transcript with both sources by render-normalized text and ordered
-      // tool-call names. The earlier wardrobe reply and the current start_vto message have
-      // distinct signatures; a duplicate (of either), either omission, reordering or content/
+      // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
+      // every prior run restored from the history read (the active durable run is excluded)
+      // followed by this parked run's journal snapshot — not the snapshot alone. The history
+      // read returns one assistant entry per committed root step, but #509's approved same-run
+      // coalescing renders a prior run's steps as ONE committed root; expectedAssistantTranscript
+      // therefore combines same-run prior entries (rendered text in order + ordered tool names)
+      // into one prior signature per run, while the parked snapshot keeps its own message
+      // signatures. Compare the ordered rendered assistant transcript by render-normalized text
+      // and ordered tool-call names: the earlier wardrobe reply and the current start_vto
+      // message have distinct signatures; a duplicate, either omission, reordering or content/
       // tool substitution fails this exact ordered-list comparison.
       const conversationHistory = await readThreadHistory(
         page.request,
@@ -2168,7 +2172,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       });
       expect(
         expectedTranscript.prior.length,
-        'the conversation history read restores the earlier completed wardrobe-turn assistant reply',
+        'the conversation history read restores the earlier completed wardrobe-turn reply as one coalesced prior-run root',
       ).toBeGreaterThanOrEqual(1);
       expect(
         expectedTranscript.current.length,

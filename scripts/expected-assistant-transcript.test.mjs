@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  assistantMarkdownAsRenderedText,
+  expectedAssistantTranscript,
+  normalizeTranscriptWhitespace,
+} from '../tests/support/agent-chat.ts';
+
+// #509: canonical history returns one assistant entry per committed root step, while the
+// Client's approved same-run coalescing renders a prior run's text steps as ONE committed
+// root. expectedAssistantTranscript must therefore produce one expected prior root per run,
+// not one per raw history entry, keep distinct runs distinct and leave the parked snapshot
+// expectations per message.
+
+const RUN_A = 'run-a';
+const RUN_B = 'run-b';
+const RUN_CURRENT = 'run-current';
+
+function entry(runId, message) {
+  return { runId, message };
+}
+
+function assistant(id, content, extra = {}) {
+  return { id, role: 'assistant', content, ...extra };
+}
+
+function parkedSnapshot(messages) {
+  return [{ type: 'MESSAGES_SNAPSHOT', payload: { messages } }];
+}
+
+function combinedRendered(texts) {
+  return normalizeTranscriptWhitespace(texts.map(assistantMarkdownAsRenderedText).join('\n'));
+}
+
+test('one prior run with two root-authored text steps coalesces into one prior root', () => {
+  const first = "I'll check your wardrobe for **rainy-date** ideas.";
+  const final = 'Your wardrobe currently has one item: [the coat](https://example.test/coat).';
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [
+      entry(RUN_A, assistant('history:run-a:1', first)),
+      entry(RUN_A, assistant('history:run-a:2', final)),
+    ],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [],
+  });
+  assert.equal(transcript.prior.length, 1);
+  assert.deepEqual(transcript.prior[0], {
+    text: "I'll check your wardrobe for rainy-date ideas. Your wardrobe currently has one item: the coat.",
+    toolCalls: [],
+  });
+  assert.deepEqual(transcript.ordered, transcript.prior);
+});
+
+test('an ordinary one-step prior run remains one prior root', () => {
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [entry(RUN_A, assistant('history:run-a:1', 'Plain prior reply.'))],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [],
+  });
+  assert.deepEqual(transcript.prior, [{ text: 'Plain prior reply.', toolCalls: [] }]);
+});
+
+test('distinct prior runs stay distinct roots in run order', () => {
+  const a1 = 'First part of run A.';
+  const a2 = 'Second part of run A.';
+  const b = 'Run B reply.';
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [
+      entry(RUN_A, assistant('history:run-a:1', a1)),
+      entry(RUN_A, assistant('history:run-a:2', a2)),
+      entry(RUN_B, assistant('history:run-b:1', b)),
+    ],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [],
+  });
+  assert.equal(transcript.prior.length, 2);
+  assert.equal(transcript.prior[0].text, combinedRendered([a1, a2]));
+  assert.equal(transcript.prior[1].text, b);
+});
+
+test('a child-attributed assistant history entry is excluded from the prior root text', () => {
+  const first = 'Root preamble.';
+  const final = 'Root final answer.';
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [
+      entry(RUN_A, assistant('history:run-a:1', first)),
+      entry(RUN_A, assistant('history:run-a:child', 'CHILD_SCOPED_CHATTER', {
+        subagentRunId: 'child-run-proof',
+      })),
+      entry(RUN_A, assistant('history:run-a:2', final)),
+    ],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [],
+  });
+  assert.equal(transcript.prior.length, 1);
+  assert.equal(transcript.prior[0].text, combinedRendered([first, final]));
+  assert.equal(transcript.ordered.some((message) => message.text.includes('CHILD_SCOPED_CHATTER')), false);
+});
+
+test('ordered tool signatures combine across same-run entries in record order', () => {
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [
+      entry(RUN_A, assistant('history:run-a:1', 'I will check the wardrobe.', {
+        toolCalls: [{ id: 'call-task', type: 'function', function: { name: 'task', arguments: '{}' } }],
+      })),
+      entry(RUN_A, assistant('history:run-a:2', '', {
+        toolCalls: [{
+          id: 'call-show',
+          type: 'function',
+          function: { name: 'show_wardrobe_images', arguments: '{}' },
+        }],
+      })),
+    ],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [],
+  });
+  assert.equal(transcript.prior.length, 1);
+  assert.deepEqual(transcript.prior[0].toolCalls, ['task', 'show_wardrobe_images']);
+  assert.equal(transcript.prior[0].text, 'I will check the wardrobe.');
+});
+
+test('current parked snapshot messages keep their per-message signatures after the coalesced prior roots', () => {
+  const snapshot = [
+    { id: 'snap-user', role: 'user', content: 'Please try it on.' },
+    assistant('snap-tool', 'Waiting for approval.', {
+      toolCalls: [{ id: 'call-start', type: 'function', function: { name: 'start_vto', arguments: '{}' } }],
+    }),
+    assistant('snap-final', 'Second parked snapshot message.'),
+  ];
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [
+      entry(RUN_A, assistant('history:run-a:1', 'Prior preamble.')),
+      entry(RUN_A, assistant('history:run-a:2', 'Prior final.')),
+    ],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: parkedSnapshot(snapshot),
+  });
+  assert.equal(transcript.prior.length, 1);
+  assert.equal(transcript.current.length, 2);
+  assert.deepEqual(transcript.current[0], { text: 'Waiting for approval.', toolCalls: ['start_vto'] });
+  assert.deepEqual(transcript.current[1], { text: 'Second parked snapshot message.', toolCalls: [] });
+  assert.deepEqual(transcript.ordered, [...transcript.prior, ...transcript.current]);
+});
+
+test('the exact ordered transcript still distinguishes omissions, duplicates, reorders and substitutions', () => {
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [
+      entry(RUN_A, assistant('history:run-a:1', 'Prior part one.')),
+      entry(RUN_A, assistant('history:run-a:2', 'Prior part two.')),
+      entry(RUN_B, assistant('history:run-b:1', 'Other prior reply.')),
+    ],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: parkedSnapshot([assistant('snap-tool', 'Waiting for approval.')]),
+  });
+  const ordered = transcript.ordered;
+  assert.equal(ordered.length, 3);
+  assert.notDeepEqual(ordered.slice(1), ordered, 'an omitted root must not compare equal');
+  assert.notDeepEqual([ordered[0], ...ordered], ordered, 'a duplicated root must not compare equal');
+  assert.notDeepEqual([ordered[1], ordered[0], ordered[2]], ordered, 'reordered roots must not compare equal');
+  assert.notDeepEqual(
+    [{ ...ordered[0], text: `${ordered[0].text} substituted` }, ordered[1], ordered[2]],
+    ordered,
+    'a text substitution must not compare equal',
+  );
+  assert.notDeepEqual(
+    [ordered[0], { ...ordered[1], toolCalls: ['other_tool'] }, ordered[2]],
+    ordered,
+    'a tool-call substitution must not compare equal',
+  );
+});

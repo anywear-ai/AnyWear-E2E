@@ -491,7 +491,7 @@ export function snapshotMessagesOf(events: readonly AguiEvent[]): readonly unkno
   return [];
 }
 
-/** One assistant message's stable, render-normalized transcript identity. */
+/** One assistant reply root's stable, render-normalized transcript identity. */
 export interface AssistantTranscriptMessage {
   /** Rendered prose after markdown formatting is removed and whitespace is normalized. */
   readonly text: string;
@@ -501,7 +501,7 @@ export interface AssistantTranscriptMessage {
 
 /** The expected rebuilt assistant transcript, grouped by source and in display order. */
 export interface ExpectedAssistantTranscript {
-  /** Completed assistant messages restored from prior runs by the conversation-wide history read. */
+  /** One coalesced committed root per prior run, restored by the conversation-wide history read. */
   readonly prior: readonly AssistantTranscriptMessage[];
   /** Assistant messages of the active parked run from its journal's last snapshot. */
   readonly current: readonly AssistantTranscriptMessage[];
@@ -568,14 +568,26 @@ function assistantTranscriptOfMessage(message: unknown, where: string): Assistan
 }
 
 /**
- * Build the complete expected assistant transcript for a cold rebuild during a park:
- * conversation-history assistant messages of every prior run (the active durable run is
- * excluded, exactly as the Client does), followed in order by the active run's assistant
- * messages from its journal's last `MESSAGES_SNAPSHOT`.
+ * Build the complete expected assistant transcript for a cold rebuild during a park.
  *
+ * The conversation-history read returns one assistant message per committed root step of
+ * every prior run (the active durable run is excluded, exactly as the Client does). #509's
+ * approved same-run coalescing renders those steps as ONE committed root per run: the Client
+ * converts each run's history records together and joins adjacent assistant steps. This
+ * helper therefore groups prior-run assistant entries by run id, in first-seen run order,
+ * concatenating their rendered text in record order (joined and normalized exactly like the
+ * DOM transcript comparator) and their ordered tool names. Distinct runs remain distinct
+ * roots in order.
+ *
+ * The canonical history read omits child-scope steps server-side. A child-attributed
+ * assistant record carrying the standard optional `subagentRunId` is not a root reply
+ * message and is skipped as well — no product-specific scope field is invented here.
+ *
+ * The active parked run's snapshot messages are kept as separate signatures in snapshot
+ * order (the parked snapshot is the one pending reply, not canonical history per-step rows).
  * Each signature carries normalized text plus ordered tool names, so the earlier completed
- * reply and the current tool-only gated reply have distinct identities. Comparing the ordered
- * array rejects a duplicate of either message, either omission, reordering and text or
+ * reply and the current tool-only gated reply have distinct identities. Comparing the
+ * ordered array rejects a duplicate of any root, either omission, reordering and text or
  * tool-call substitution rather than merely bounding the total count.
  */
 export function expectedAssistantTranscript(input: {
@@ -586,13 +598,31 @@ export function expectedAssistantTranscript(input: {
   readonly currentRunId: string;
   readonly parkedEvents: readonly AguiEvent[];
 }): ExpectedAssistantTranscript {
-  const prior: AssistantTranscriptMessage[] = [];
+  const priorRuns: { readonly texts: string[]; readonly toolCalls: string[] }[] = [];
+  const priorRunIndex = new Map<string, number>();
   for (const entry of input.historyEntries) {
     if (entry.runId === input.currentRunId) continue;
     if (entry.message.role !== 'assistant') continue;
+    if (textOf(entry.message.subagentRunId) !== undefined) continue;
     const id = typeof entry.message.id === 'string' ? entry.message.id : '(no id)';
-    prior.push(assistantTranscriptOfMessage(entry.message, `History assistant message ${id} of run ${entry.runId}`));
+    const signature = assistantTranscriptOfMessage(
+      entry.message,
+      `History assistant message ${id} of run ${entry.runId}`,
+    );
+    let index = priorRunIndex.get(entry.runId);
+    if (index === undefined) {
+      index = priorRuns.length;
+      priorRunIndex.set(entry.runId, index);
+      priorRuns.push({ texts: [], toolCalls: [] });
+    }
+    const root = priorRuns[index];
+    root.texts.push(signature.text);
+    root.toolCalls.push(...signature.toolCalls);
   }
+  const prior: AssistantTranscriptMessage[] = priorRuns.map((root) => ({
+    text: normalizeTranscriptWhitespace(root.texts.join('\n')),
+    toolCalls: root.toolCalls,
+  }));
   const current: AssistantTranscriptMessage[] = [];
   for (const [index, message] of snapshotMessagesOf(input.parkedEvents).entries()) {
     if (!isRecord(message) || message.role !== 'assistant') continue;
