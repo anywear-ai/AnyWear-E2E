@@ -126,6 +126,11 @@ import {
 } from './support/agent-delegated.js';
 import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
 import { rootFigureLoadState } from './support/root-figure-load.js';
+import {
+  wardrobeImageCaption,
+  wardrobeImageName,
+  wardrobeItemLabel,
+} from './support/wardrobe-item-name.js';
 
 /**
  * The chat agent inside the Beta release gate, on the AG-UI wire (#460).
@@ -393,10 +398,11 @@ async function readOutfit(
  * Create one garment through the real Client wardrobe flow and wait for auto-tagging to reach
  * terminal `ready`.
  *
- * Auto-tagging names the item, so the item's own terminal body carries the label the Fitting
- * Room's `Wardrobe` area lists; `ready` is also what gives the item the stored image the add
- * path requires. The flow is the same one `tests/vto.spec.ts` drives and stays local to the
- * spec: it is the Client's own surface, and no other file needs it.
+ * Auto-tagging may finish `ready` with a null name (the Service stores `name || null`), so the
+ * label the Fitting Room's `Wardrobe` area lists falls back to `name || category || 'wardrobe
+ * item'`, exactly as the shared prompt/accessible-name label does. `ready` is also what gives
+ * the item the stored image the add path requires. The flow is the same one `tests/vto.spec.ts`
+ * drives and stays local to the spec: it is the Client's own surface, and no other file needs it.
  */
 async function uploadTaggedGarment(
   page: Page,
@@ -430,7 +436,7 @@ async function uploadTaggedGarment(
     lastTaggingVersion = latestItem.taggingStateVersion;
     return latestItem.taggingStatus;
   }, { timeout: 600_000, intervals: [1_000, 2_000, 5_000] }).toBe('ready');
-  const label = latestItem?.name || latestItem?.category || 'wardrobe item';
+  const label = wardrobeItemLabel(latestItem?.name, latestItem?.category);
   return { id: accepted.itemId, label };
 }
 
@@ -3953,10 +3959,12 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
     captured.push({ kind: 'wardrobe_item', id: seed.id });
     const item = await waitForWardrobeItemReady(page, serviceUrl, headers, seed.id, 'The delegated reply wardrobe item');
     const primary = primaryImageOf(item, 'The delegated reply wardrobe item');
-    const itemName = item.name;
-    if (itemName === null || itemName.trim() === '') {
-      throw new Error('The auto-tagged wardrobe item must carry a non-empty name for the root image caption');
-    }
+    // Service WearableItemSchema.name is nullable and auto-tagging stores `name || null` while
+    // still reaching ready. The Agent encodes a non-string name as '' and the Client renderer
+    // omits the figcaption for '' (and trims any other caption). Treat a trimmed non-empty name
+    // as the named case and accept null/blank names as legitimate ready items.
+    const itemImageName = wardrobeImageName(item.name);
+    const itemCaption = wardrobeImageCaption(item.name);
 
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
@@ -4005,12 +4013,12 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       const shown = expectRootWardrobeImages(firstEvents, 'The delegated protocol run', {
         itemId: item.id,
         imageId: primary.imageId,
-        name: itemName,
+        name: itemImageName,
       });
       expect(shown.images, 'the show result carries an item association for the root image').toContainEqual({
         imageId: primary.imageId,
         itemId: item.id,
-        name: itemName,
+        name: itemImageName,
       });
       const expectedRootText = delegatedRootReplyText(firstEvents);
       expect(expectedRootText.length, 'the delegated reply has root-authored text').toBeGreaterThan(0);
@@ -4040,7 +4048,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(live.moreButtons, 'the root reply has exactly one More/Export control').toBe(1);
       expect(live.tasks, 'the one root reply owns the single delegated task card').toHaveLength(1);
       expect(live.imageIds, 'the root wardrobe image belongs to the one root reply').toEqual([primary.imageId]);
-      expect(live.figures[0]?.caption, 'the root image keeps its item name caption').toBe(itemName);
+      expect(live.figures[0]?.caption, 'the root image keeps its item name caption').toBe(itemCaption);
       const liveFigure = await expectRootFigureLoaded(
         page,
         0,
@@ -4048,7 +4056,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         'The live delegated root wardrobe image',
       );
       expect(liveFigure.imageId, 'the live root image keeps the wardrobe image id').toBe(primary.imageId);
-      expect(liveFigure.caption, 'the live root image keeps its item name caption once loaded').toBe(itemName);
+      expect(liveFigure.caption, 'the live root image keeps its item name caption once loaded').toBe(itemCaption);
       const liveTaskToken = live.order.indexOf('task');
       expect(liveTaskToken, 'the task card is an ordered root content part').toBeGreaterThanOrEqual(0);
       expect(live.order.indexOf('image'), 'the root image activity follows the task card in the one reply')
@@ -4150,7 +4158,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .toBe(expectedRootText);
       const historyImages = historyDescriptorsOf(firstHistory, firstRunId, (entry) => historyActivityOf(entry));
       expect(historyImages, 'canonical history carries the root show image once with its item association').toEqual([
-        { imageId: primary.imageId, name: itemName, itemId: item.id },
+        { imageId: primary.imageId, name: itemImageName, itemId: item.id },
       ]);
       expect(
         firstHistory.entries.filter((entry) => entry.runId === firstRunId && entry.message.role === 'assistant')
@@ -4183,7 +4191,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         'The reloaded delegated root wardrobe image',
       );
       expect(reloadedFigure.imageId, 'the reloaded root image keeps the wardrobe image id').toBe(primary.imageId);
-      expect(reloadedFigure.caption, 'the reloaded root image keeps its item name caption').toBe(itemName);
+      expect(reloadedFigure.caption, 'the reloaded root image keeps its item name caption').toBe(itemCaption);
       expect(reloaded.order.indexOf('task'), 'the rebuilt reply keeps the task card in its ordered content')
         .toBeGreaterThanOrEqual(0);
       expect(reloaded.order.indexOf('image'), 'the rebuilt reply keeps the root image after the task card')
