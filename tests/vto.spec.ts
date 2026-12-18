@@ -646,8 +646,9 @@ test.describe('Virtual try-on @regression @full-stack', () => {
       expect(await dailyCredits(page, serviceUrl, headers)).toBe(baselineCredits);
 
       // The card this outfit produces. `latestGeneration` and `look` are both null, so the
-      // card paints the Client's bundled placeholder and `Generate look`; that is a
-      // different state from image-unavailable, and it needs no image of its own.
+      // card paints the Client's bundled placeholder with no look-generation action; the
+      // applicable `Generate look` action lives inside Edit Outfit. That is a different
+      // state from image-unavailable, and it needs no image of its own.
       const requests: { method: string; url: string }[] = [];
       const recordRequest = (request: Request) => requests.push({ method: request.method(), url: request.url() });
       page.on('request', recordRequest);
@@ -662,9 +663,22 @@ test.describe('Virtual try-on @regression @full-stack', () => {
         const placeholder = outfitCard.getByTestId('outfit-cover-placeholder');
         await expect(placeholder).toBeVisible();
         await expect(placeholder).toContainText('No look yet');
-        await expect(outfitCard.getByRole('button', { name: `Generate look for ${outfitName}`, exact: true }))
-          .toBeVisible({ timeout: 15_000 });
+        // The approved contract puts no look-generation action on My Outfits cards in any
+        // state: the card's only interactive control is its Edit Outfit opener.
+        const opener = outfitCard.getByRole('button', { name: `Edit ${outfitName}`, exact: true });
+        await expect(opener).toBeVisible();
+        await expect(outfitCard.getByRole('button')).toHaveCount(1);
+        await expect(outfitCard.getByRole('button', { name: /Generate look|New look|Retry/ })).toHaveCount(0);
         await expect(page.getByText('Image unavailable')).toHaveCount(0);
+
+        // The applicable look action lives inside Edit Outfit, which opens from the live
+        // `/outfits` row through the card's own opener.
+        await opener.click();
+        const editDialog = page.getByRole('dialog', { name: 'Edit Outfit', exact: true });
+        await expect(editDialog).toBeVisible();
+        const generateLook = editDialog.getByRole('button', { name: 'Generate look', exact: true });
+        await expect(generateLook).toBeVisible();
+        await expect(generateLook).toBeEnabled();
       } finally {
         page.off('request', recordRequest);
       }
@@ -672,10 +686,13 @@ test.describe('Virtual try-on @regression @full-stack', () => {
       const pathOf = (url: string) => {
         try { return new URL(url).pathname; } catch { return ''; }
       };
-      // The card was read from the outfits list, and the page asked for no single outfit of
-      // its own while painting it.
+      // The card and Edit Outfit were read from the outfits list, and the page asked for no
+      // single outfit of its own while painting the card or opening its dialog.
       expect(requests.some((request) => request.method === 'GET' && pathOf(request.url) === '/outfits')).toBe(true);
       expect(requests.filter((request) => pathOf(request.url) === `/outfits/${saved.id}`)).toEqual([]);
+      // Opening the card and its editor starts no generation: only explicit confirmation
+      // in the standalone dialog may send the Mode A request.
+      expect(requests.filter((request) => request.method === 'POST' && pathOf(request.url) === '/vto/generations')).toEqual([]);
       // No image was fetched for a look this outfit does not have: the placeholder is a
       // bundled resource, and a generated-look object would travel under this prefix.
       expect(requests.filter((request) => request.url.includes('/outfit-generations/'))).toEqual([]);
