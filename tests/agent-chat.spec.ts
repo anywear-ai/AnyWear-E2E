@@ -1176,6 +1176,11 @@ async function renderedStartVtoGate(
  * excluded from the committed count, the committed action bar (Copy/Export/Refresh), the
  * BranchPicker and the Refresh anchors.
  *
+ * The retired separate pending banner (`aui_reply-refresh-pending` / `Refreshing the reply...`)
+ * must not render beside the one pending reply slot. The pending root's presence and the
+ * absence of committed anchors inside it are read in one `evaluate` on the root, and the root
+ * is asserted present again afterwards, so a detached slot cannot pass vacuously.
+ *
  * `committedReplies` is the number of committed `aui_assistant-message-root` replies the
  * scenario expects beside the pending slot: the prior canonical prefix in the ordinary parked
  * reload, or zero when a replacement has temporarily withheld the old target reply and the
@@ -1188,22 +1193,48 @@ async function expectOnePendingReply(
 ): Promise<Locator> {
   const pending = pendingReplySlot(page);
   await expect(pending, `${description}: exactly one pending reply slot is rendered`).toHaveCount(1);
+  await expect(
+    page.locator('[data-slot="aui_reply-refresh-pending"]'),
+    `${description}: the retired separate pending banner is not rendered beside the one pending reply slot`,
+  ).toHaveCount(0);
+  await expect(
+    page.getByText('Refreshing the reply...', { exact: true }),
+    `${description}: the retired separate pending wording is not rendered beside the one pending reply slot`,
+  ).toHaveCount(0);
+  // Read the root's own slot and committed-anchor counts in one evaluation: a missing or
+  // detached pending root makes the evaluation fail instead of letting descendant counts pass.
+  const pendingAnchors = await pending.evaluate((node) => {
+    const buttonName = (button: Element): string => (
+      button.getAttribute('aria-label') ?? button.textContent ?? ''
+    ).replace(/\s+/g, ' ').trim();
+    return {
+      slot: node.getAttribute('data-slot'),
+      actionBarRoots: node.querySelectorAll('.aui-assistant-action-bar-root').length,
+      branchPickerRoots: node.querySelectorAll('.aui-branch-picker-root').length,
+      refreshAnchors: Array.from(node.querySelectorAll('button'))
+        .filter((button) => buttonName(button) === 'Refresh').length,
+    };
+  });
   expect(
-    await pending.evaluate((node) => node.getAttribute('data-slot')),
+    pendingAnchors.slot,
     `${description}: the pending root is aui_assistant-message-pending, never aui_assistant-message-root`,
   ).toBe('aui_assistant-message-pending');
-  await expect(
-    pending.locator('.aui-assistant-action-bar-root'),
+  expect(
+    pendingAnchors.actionBarRoots,
     `${description}: the pending reply carries no committed action bar (Copy/Export/Refresh)`,
-  ).toHaveCount(0);
-  await expect(
-    pending.locator('.aui-branch-picker-root'),
+  ).toBe(0);
+  expect(
+    pendingAnchors.branchPickerRoots,
     `${description}: the pending reply carries no committed BranchPicker`,
-  ).toHaveCount(0);
-  await expect(
-    pending.getByRole('button', { name: 'Refresh', exact: true }),
+  ).toBe(0);
+  expect(
+    pendingAnchors.refreshAnchors,
     `${description}: the pending reply is not a committed Refresh anchor`,
-  ).toHaveCount(0);
+  ).toBe(0);
+  await expect(
+    pending,
+    `${description}: the pending reply slot remains attached while its committed anchors are checked`,
+  ).toHaveCount(1);
   await expect.poll(async () => await renderedTopLevelReplyCount(page), {
     timeout: DELEGATED_UI_WAIT_MS,
     intervals: [100, 250, 500, 1_000],
@@ -1214,6 +1245,45 @@ async function expectOnePendingReply(
     `${description}: the pending slot is not counted among the committed aui_assistant-message-root replies`,
   ).toBe(committedReplies);
   return pending;
+}
+
+/**
+ * The rendered assistant reply positions in DOM order, as committed `aui_assistant-message-root`
+ * replies or the one `aui_assistant-message-pending` slot. Used to prove the ordered committed
+ * prefix renders before the pending slot rather than the whole history being hidden.
+ */
+async function renderedAssistantReplyKinds(page: Page): Promise<readonly string[]> {
+  return await page.evaluate(() => Array.from(document.querySelectorAll(
+    '[data-slot="aui_assistant-message-root"][data-role="assistant"], '
+    + '[data-slot="aui_assistant-message-pending"]',
+  )).map((node) => (
+    node.getAttribute('data-slot') === 'aui_assistant-message-pending' ? 'pending' : 'committed'
+  )));
+}
+
+/**
+ * The visible page text outside the one pending reply slot, whitespace-normalized.
+ *
+ * The pending root is hidden for the duration of the `innerText` read and its inline display
+ * restored in `finally`, so text that still lives inside the slot can never satisfy an
+ * "old reply text is absent" assertion. A missing pending slot is a named failure.
+ */
+async function visibleTextOutsidePendingSlot(page: Page): Promise<string> {
+  const raw = await page.evaluate(() => {
+    const pending = document.querySelector('[data-slot="aui_assistant-message-pending"]');
+    if (!(pending instanceof HTMLElement)) return null;
+    const previous = pending.style.display;
+    pending.style.display = 'none';
+    try {
+      return document.body.innerText;
+    } finally {
+      pending.style.display = previous;
+    }
+  });
+  if (raw === null) {
+    throw new Error('the pending assistant reply slot is not rendered, so its text cannot be excluded');
+  }
+  return normalizedRenderedText(raw);
 }
 
 /**
@@ -2056,6 +2126,18 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         async () => await renderedAssistantTranscript(page),
         { timeout: REBUILD_READ_WAIT_MS, intervals: [250, 500, 1_000] },
       ).toEqual(expectedTranscript.ordered);
+      expect(
+        await renderedAssistantReplyKinds(page),
+        'the committed prior history renders in order before the one pending slot; the whole history is never hidden',
+      ).toEqual([...expectedTranscript.prior.map(() => 'committed'), 'pending']);
+      const rebuiltOutsidePending = await visibleTextOutsidePendingSlot(page);
+      for (const priorReply of expectedTranscript.prior) {
+        if (priorReply.text.length === 0) continue;
+        expect(
+          rebuiltOutsidePending,
+          'the unaffected earlier committed reply text remains visible outside the pending reply slot',
+        ).toContain(priorReply.text);
+      }
 
       // ---- The continuation: one covered `resume[]` on the same thread. --------------------
       // Proof 2b: the rebuilt gate's Allow press is a covered `RunAgentInput.resume[]` on the
@@ -4067,23 +4149,94 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(historyReplyText(nextHistory, followRunId), 'the follow-up tail reply is canonical before the Refresh')
         .toBe(followReplyText);
 
-      // ---- Whole-reply Refresh: the successful replacement retires the selected reply + tail. -
+      // ---- A further ordinary turn: the delegated reply stays an unaffected committed prefix,
+      // ---- the follow-up reply becomes the Refresh target and this turn its old-branch tail. ---
+      const tailTurn = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(DELEGATED_TAIL_PROMPT);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The ordinary old-branch tail turn the attempt sent',
+      );
+      expect(tailTurn.status, 'the tail turn must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(tailTurn.stream, 'The ordinary tail-turn protocol run');
+      const tailIdentity = protocolIdentityOf(tailTurn.stream, 'The ordinary tail-turn protocol run');
+      expect(tailIdentity.threadId, 'the tail turn stays in the same conversation').toBe(threadId);
+      const tailRunId = tailIdentity.durableRunId;
+      expect(tailRunId, 'the tail turn creates its own durable run').not.toBe(firstRunId);
+      expect(tailRunId, 'the tail turn is not the follow-up reply run').not.toBe(followRunId);
+      const tailPage = await waitForAgentRunPage(
+        page.request,
+        serviceUrl,
+        headers,
+        tailRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+        {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The tail turn must reach its terminal status',
+        },
+      );
+      expect(tailPage.status, 'the tail turn succeeds terminally').toBe('succeeded');
+      expect(
+        wireEventsOf(tailPage).filter((event) => (
+          event.type === 'TOOL_CALL_START' && event.payload.toolCallName === 'task'
+        )),
+        'the ordinary tail turn does not create another delegated task',
+      ).toHaveLength(0);
+      await expect.poll(async () => {
+        const replies = await renderedRootReplies(page);
+        return replies.length === 3
+          && replies[0].text === expectedRootText
+          && replies[1].text === followReplyText
+          && replies[2].text.length > 0;
+      }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
+      const afterTail = await renderedRootReplies(page);
+      const tailReplyText = afterTail[2].text;
+      expect(tailReplyText.length, 'the tail turn renders one new non-empty committed reply').toBeGreaterThan(0);
+      expect(afterTail[0].imageIds, 'the first delegated reply keeps its root image after the tail turn')
+        .toEqual([primary.imageId]);
+      for (const needle of needles) {
+        expect(tailReplyText, 'the tail turn never adopts the earlier child answer').not.toContain(needle);
+      }
+      const tailHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(
+        [...new Set(tailHistory.entries
+          .filter((entry) => entry.message.role === 'assistant')
+          .map((entry) => entry.runId))].sort(),
+        'the tail turn leaves three canonical assistant reply runs before the Refresh',
+      ).toEqual([firstRunId, followRunId, tailRunId].sort());
+      expect(historyReplyText(tailHistory, firstRunId), 'the first reply is canonical before the Refresh')
+        .toBe(expectedRootText);
+      expect(historyReplyText(tailHistory, followRunId), 'the Refresh target reply is canonical before the Refresh')
+        .toBe(followReplyText);
+      expect(historyReplyText(tailHistory, tailRunId), 'the old-branch tail reply is canonical before the Refresh')
+        .toBe(tailReplyText);
+
+      // ---- Whole-reply Refresh of the follow-up reply: the first delegated reply is the
+      // ---- unaffected committed prefix; the selected reply + tail are withheld, then retired. ---
       const firstForwarded = delegatedForwardedProps(firstTurn.requestBody);
       const followForwarded = delegatedForwardedProps(followTurn.requestBody);
+      const tailForwarded = delegatedForwardedProps(tailTurn.requestBody);
       const refreshTurn = await chatTurnFrom(
         page,
         agentOrigin,
         serviceUrl,
         headers,
         async () => {
-          const firstReply = page.locator('[data-slot="aui_assistant-message-root"][data-role="assistant"]').first();
-          await firstReply.hover();
-          await firstReply.getByRole('button', { name: 'Refresh', exact: true }).click();
-          // #508 I+B: while the replacement is pending the rendered view shows exactly one
-          // pending replacement slot at the target position and temporarily withholds the old
-          // target reply and the affected old-branch tail reply from the committed stack. The
-          // withholding is view-only: canonical GET still carries both old replies for rollback
-          // until terminal success retires them.
+          const targetReply = page.locator('[data-slot="aui_assistant-message-root"][data-role="assistant"]').nth(1);
+          await targetReply.hover();
+          await targetReply.getByRole('button', { name: 'Refresh', exact: true }).click();
+          // #508 I+B: while the replacement is pending the rendered view keeps the unaffected
+          // committed prefix (the first delegated reply), shows exactly one pending replacement
+          // slot at the target position, and temporarily withholds the old target reply and the
+          // affected old-branch tail reply from the rendered view. The withholding is view-only:
+          // canonical GET still carries all three old replies for rollback until terminal success.
           const pending = pendingReplySlot(page);
           await expect(
             pending,
@@ -4093,22 +4246,52 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
             .toContainText(UPDATING_REPLY_PENDING_LABEL, { timeout: DELEGATED_UI_WAIT_MS });
           await expect(pending, 'the pending replacement carries the hidden-not-deleted restore notice')
             .toContainText(UPDATING_REPLY_RESTORE_NOTICE, { timeout: DELEGATED_UI_WAIT_MS });
-          await expectOnePendingReply(page, 0, 'The pending whole-reply Refresh');
+          await expectOnePendingReply(page, 1, 'The pending whole-reply Refresh');
+          const committedPrefix = await renderedRootReplies(page);
+          expect(
+            committedPrefix.map((reply) => reply.text),
+            'the unaffected first delegated reply is the only committed reply before the pending replacement slot',
+          ).toEqual([expectedRootText]);
+          expect(
+            committedPrefix[0].imageIds,
+            'the unaffected earlier committed reply keeps its root image while the replacement is pending',
+          ).toEqual([primary.imageId]);
+          expect(
+            await renderedAssistantReplyKinds(page),
+            'the ordered committed prefix renders before the one pending replacement slot; the whole history is not hidden',
+          ).toEqual(['committed', 'pending']);
+          const outsidePending = await visibleTextOutsidePendingSlot(page);
+          expect(
+            outsidePending,
+            'the unaffected first delegated reply text remains visible outside the pending replacement slot',
+          ).toContain(expectedRootText);
+          expect(
+            outsidePending,
+            'the withheld old target reply text is absent outside the pending replacement slot',
+          ).not.toContain(followReplyText);
+          expect(
+            outsidePending,
+            'the withheld old-branch tail reply text is absent outside the pending replacement slot',
+          ).not.toContain(tailReplyText);
           const historyWhilePending = await readThreadHistory(page.request, serviceUrl, headers, threadId);
           expect(
             historyReplyText(historyWhilePending, firstRunId),
-            'canonical history still carries the withheld target reply for rollback while the replacement is pending',
+            'canonical history still carries the unaffected first reply for rollback while the replacement is pending',
           ).toBe(expectedRootText);
           expect(
             historyReplyText(historyWhilePending, followRunId),
-            'canonical history still carries the withheld old-branch tail reply for rollback while the replacement is pending',
+            'canonical history still carries the withheld target reply for rollback while the replacement is pending',
           ).toBe(followReplyText);
+          expect(
+            historyReplyText(historyWhilePending, tailRunId),
+            'canonical history still carries the withheld old-branch tail reply for rollback while the replacement is pending',
+          ).toBe(tailReplyText);
           expect(
             [...new Set(historyWhilePending.entries
               .filter((entry) => entry.message.role === 'assistant')
               .map((entry) => entry.runId))].sort(),
             'the old branch remains the canonical assistant branch while the replacement is pending',
-          ).toEqual([firstRunId, followRunId].sort());
+          ).toEqual([firstRunId, followRunId, tailRunId].sort());
         },
         'The whole-reply Refresh turn the attempt sent',
       );
@@ -4117,7 +4300,8 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       const refreshIdentity = protocolIdentityOf(refreshTurn.stream, 'The whole-reply Refresh protocol run');
       expect(refreshIdentity.threadId, 'Refresh stays on the same conversation').toBe(threadId);
       const refreshRunId = refreshIdentity.durableRunId;
-      expect([firstRunId, followRunId], 'Refresh opens a new durable run for the replacement').not.toContain(refreshRunId);
+      expect([firstRunId, followRunId, tailRunId], 'Refresh opens a new durable run for the replacement')
+        .not.toContain(refreshRunId);
 
       const refreshBody = delegatedRequestBody(refreshTurn.requestBody);
       const refreshForwarded = delegatedForwardedProps(refreshTurn.requestBody);
@@ -4126,6 +4310,8 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .not.toBe(firstForwarded.turnId);
       expect(refreshForwarded.turnId, 'Refresh mints a fresh forwardedProps.turnId')
         .not.toBe(followForwarded.turnId);
+      expect(refreshForwarded.turnId, 'Refresh mints a fresh forwardedProps.turnId')
+        .not.toBe(tailForwarded.turnId);
       expect(refreshForwarded.turnId, 'Refresh carries a non-empty fresh turnId').toEqual(expect.any(String));
       const runConfig = refreshForwarded.runConfig;
       expect(recordOf(runConfig), 'Refresh carries forwardedProps.runConfig').toBe(true);
@@ -4171,18 +4357,29 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         return [...new Set(history.entries
           .filter((entry) => entry.message.role === 'assistant')
           .map((entry) => entry.runId))].sort().join(',');
-      }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [500, 1_000, 2_000] }).toBe(refreshRunId);
+      }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [500, 1_000, 2_000] })
+        .toBe([firstRunId, refreshRunId].sort().join(','));
       const activeHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(
         activeHistory.entries.some((entry) => entry.runId === refreshRunId && entry.message.role === 'assistant'),
-        'canonical history activates only the replacement reply after terminal success',
+        'canonical history activates the replacement reply after terminal success',
       ).toBe(true);
       const replacementText = historyReplyText(activeHistory, refreshRunId);
       expect(
+        historyReplyText(activeHistory, firstRunId),
+        'terminal-success Refresh keeps the unaffected earlier committed reply',
+      ).toBe(expectedRootText);
+      expect(
         activeHistory.entries.some((entry) => entry.message.role === 'assistant'
-          && (entry.runId === firstRunId || entry.runId === followRunId)),
+          && (entry.runId === followRunId || entry.runId === tailRunId)),
         'terminal-success Refresh retires the whole selected reply and the old-branch tail',
       ).toBe(false);
+      expect(
+        [...new Set(activeHistory.entries
+          .filter((entry) => entry.message.role === 'assistant')
+          .map((entry) => entry.runId))].sort(),
+        'the active canonical branch is the untouched first reply plus the replacement reply',
+      ).toEqual([firstRunId, refreshRunId].sort());
       const replacementDescriptors = historyDescriptorsOf(activeHistory, refreshRunId, (entry) => historyActivityOf(entry));
       expect(
         replacementText.length > 0 || replacementDescriptors.length > 0,
@@ -4191,30 +4388,44 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
 
       await expect.poll(async () => {
         const replies = await renderedRootReplies(page);
-        return replies.length === 1 && replies[0].text === replacementText;
+        return replies.length === 2
+          && replies[0].text === expectedRootText
+          && replies[1].text === replacementText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       await expect(
         pendingReplySlot(page),
         'terminal success clears the pending replacement slot once the committed reply is imported',
       ).toHaveCount(0, { timeout: DELEGATED_UI_WAIT_MS });
       const afterRefresh = await renderedRootReplies(page);
-      expect(afterRefresh[0].text, 'the visible reply is the canonical active-branch replacement text')
+      expect(afterRefresh, 'the committed prefix plus the one activated replacement reply are the two visible replies')
+        .toHaveLength(2);
+      expect(afterRefresh[0].text, 'the unaffected first delegated reply stays the committed prefix after terminal success')
+        .toBe(expectedRootText);
+      expect(afterRefresh[0].imageIds.slice().sort(), 'the unaffected first reply keeps its root image')
+        .toEqual([primary.imageId]);
+      expect(afterRefresh[1].text, 'the visible replacement reply is the canonical active-branch replacement text')
         .toBe(replacementText);
-      expect(afterRefresh[0].imageIds.slice().sort(), 'the replacement reply shows exactly the canonical active-branch images')
+      expect(afterRefresh[1].imageIds.slice().sort(), 'the replacement reply shows exactly the canonical active-branch images')
         .toEqual(replacementDescriptors.map((descriptor) => descriptor.imageId).sort());
-      expect(afterRefresh[0].tasks.length, 'the replacement reply holds at most its own one task card')
+      expect(afterRefresh[1].tasks.length, 'the replacement reply holds at most its own one task card')
         .toBeLessThanOrEqual(1);
 
       await page.reload();
       await expect(messageInput(page)).toBeVisible({ timeout: DELEGATED_UI_WAIT_MS });
       await expect.poll(async () => {
         const replies = await renderedRootReplies(page);
-        return replies.length === 1 && replies[0].text === replacementText;
+        return replies.length === 2
+          && replies[0].text === expectedRootText
+          && replies[1].text === replacementText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       await expect(
         pendingReplySlot(page),
         'after reload the activated replacement is a committed reply, not a pending slot',
       ).toHaveCount(0);
+      expect(
+        await renderedAssistantReplyKinds(page),
+        'after reload the active branch is two committed replies in order: the untouched prefix then the replacement',
+      ).toEqual(['committed', 'committed']);
 
       // The product assertion stands on its own; DirectTeardown runs separately in afterEach.
       productResult = 'passed';
@@ -4457,6 +4668,19 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       expect((await renderedRootReplies(page)).map((reply) => reply.text),
         'the old target reply and the old-branch tail are temporarily withheld while the replacement is pending')
         .toEqual([]);
+      expect(
+        await renderedAssistantReplyKinds(page),
+        'with both old replies withheld, only the one pending replacement slot renders',
+      ).toEqual(['pending']);
+      const outsideRefreshPending = await visibleTextOutsidePendingSlot(page);
+      expect(
+        outsideRefreshPending,
+        'the withheld old target reply text is absent outside the pending replacement slot',
+      ).not.toContain(oldReplyText);
+      expect(
+        outsideRefreshPending,
+        'the withheld old-branch tail reply text is absent outside the pending replacement slot',
+      ).not.toContain(tailReplyText);
       const historyWhileRefreshPending = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
       expect(historyReplyText(historyWhileRefreshPending, oldRunId),
         'canonical history still holds the withheld old target reply for rollback').toBe(oldReplyText);
