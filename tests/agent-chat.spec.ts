@@ -122,8 +122,10 @@ import {
   pendingReplySlot,
   renderedRootReplies,
   renderedTopLevelReplyCount,
+  type RootReplyFigure,
 } from './support/agent-delegated.js';
 import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
+import { rootFigureLoadState } from './support/root-figure-load.js';
 
 /**
  * The chat agent inside the Beta release gate, on the AG-UI wire (#460).
@@ -3090,6 +3092,53 @@ async function expectLatestUserBubbleImage(
   })).toBe(true);
 }
 
+/**
+ * Wait, bounded, for one figure of one committed root reply to be a real loaded image.
+ *
+ * `renderedRootReplies` computes `loaded` from `img.complete && naturalWidth > 0` at the
+ * sampling instant. Immediately after a reload the official image element can still be in
+ * its normal loading placeholder while the reply text has already rendered, so a synchronous
+ * `loaded` read is a sampling race. Poll the same root snapshot with the scene's UI budget
+ * until the figure is loaded, fail immediately when the official
+ * `anywear-image-unavailable` (retry) state renders, and fail clearly at the timeout with
+ * the last observed state instead of accepting any terminal figure state.
+ */
+async function expectRootFigureLoaded(
+  page: Page,
+  replyIndex: number,
+  figureIndex: number,
+  description: string,
+): Promise<RootReplyFigure> {
+  let last: RootReplyFigure | undefined;
+  let lastState = rootFigureLoadState(undefined);
+  try {
+    await expect.poll(async () => {
+      const replies = await renderedRootReplies(page);
+      last = replies[replyIndex]?.figures[figureIndex];
+      lastState = rootFigureLoadState(last);
+      if (lastState === 'unavailable') {
+        throw new Error(
+          `${description}: the root image reached the official unavailable/retry state: ${JSON.stringify(last)}`,
+        );
+      }
+      return lastState === 'loaded';
+    }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
+  } catch (error) {
+    throw new Error(
+      `${description}: the root image was not loaded within ${DELEGATED_UI_WAIT_MS} ms; `
+      + `last state ${lastState} ${JSON.stringify(last ?? null)}`,
+      { cause: error },
+    );
+  }
+  expect(last, `${description}: the polled root figure is present`).toBeDefined();
+  expect(last?.unavailable, `${description}: the loaded root image is not in the unavailable/retry state`).toBe(false);
+  expect(last?.loaded, `${description}: the root image is actually loaded`).toBe(true);
+  if (last === undefined) {
+    throw new Error(`${description}: the loaded root figure disappeared after the poll`);
+  }
+  return last;
+}
+
 /** The one official `ToolFallback` gate for the approval-gated image copy. */
 async function renderedAddWardrobeItemGate(page: Page): Promise<{ readonly gate: Locator; readonly tool: Locator }> {
   const promptGates = page.locator(TOOL_FALLBACK_APPROVAL).filter({ hasText: IMAGE_APPROVAL_PROMPT });
@@ -3988,7 +4037,14 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(live.tasks, 'the one root reply owns the single delegated task card').toHaveLength(1);
       expect(live.imageIds, 'the root wardrobe image belongs to the one root reply').toEqual([primary.imageId]);
       expect(live.figures[0]?.caption, 'the root image keeps its item name caption').toBe(itemName);
-      expect(live.figures[0]?.loaded, 'the root wardrobe image is loaded through the existing image path').toBe(true);
+      const liveFigure = await expectRootFigureLoaded(
+        page,
+        0,
+        0,
+        'The live delegated root wardrobe image',
+      );
+      expect(liveFigure.imageId, 'the live root image keeps the wardrobe image id').toBe(primary.imageId);
+      expect(liveFigure.caption, 'the live root image keeps its item name caption once loaded').toBe(itemName);
       const liveTaskToken = live.order.indexOf('task');
       expect(liveTaskToken, 'the task card is an ordered root content part').toBeGreaterThanOrEqual(0);
       expect(live.order.indexOf('image'), 'the root image activity follows the task card in the one reply')
@@ -4116,7 +4172,14 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(reloaded.copyButtons, 'reload keeps one root Copy action bar').toBe(1);
       expect(reloaded.refreshButtons, 'reload keeps one root Refresh control').toBe(1);
       expect(reloaded.imageIds, 'reload keeps the root show image on the one reply').toEqual([primary.imageId]);
-      expect(reloaded.figures[0]?.loaded, 'the reloaded root image loads through the image path').toBe(true);
+      const reloadedFigure = await expectRootFigureLoaded(
+        page,
+        0,
+        0,
+        'The reloaded delegated root wardrobe image',
+      );
+      expect(reloadedFigure.imageId, 'the reloaded root image keeps the wardrobe image id').toBe(primary.imageId);
+      expect(reloadedFigure.caption, 'the reloaded root image keeps its item name caption').toBe(itemName);
       expect(reloaded.order.indexOf('task'), 'the rebuilt reply keeps the task card in its ordered content')
         .toBeGreaterThanOrEqual(0);
       expect(reloaded.order.indexOf('image'), 'the rebuilt reply keeps the root image after the task card')
