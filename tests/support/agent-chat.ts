@@ -70,6 +70,16 @@ export const APPROVAL_RESPONSE_SCHEMA = Object.freeze({
 export const KEEPALIVE_COMMENT = 'anywear-keepalive';
 
 /**
+ * The distinct root of the one-slot pending reply (#508 I+B).
+ *
+ * A pending reply is a reply position, not a committed reply: its root is
+ * `aui_assistant-message-pending`, never `aui_assistant-message-root`, and every committed
+ * count, action bar, BranchPicker and Refresh anchor excludes it. Readers that look for a
+ * committed reply root (`aui_assistant-message-root`) therefore never count it.
+ */
+export const PENDING_ASSISTANT_REPLY_SLOT = '[data-slot="aui_assistant-message-pending"]';
+
+/**
  * The agent origin: the Service origin, because the edge routes `/chat` and `/chat/*` to the
  * agent target group. There is no separate `AGENT_URL` variable to add or read.
  */
@@ -596,6 +606,14 @@ export function expectedAssistantTranscript(input: {
  * Read the deployed Thread's rendered assistant messages in DOM order as the same stable
  * signature as {@link expectedAssistantTranscript}.
  *
+ * The rendered DOM includes the #508 I+B one-slot pending reply
+ * (`aui_assistant-message-pending`) at its reply position: a cold rebuild paints the parked
+ * current run there while canonical history holds only prior runs. This transcript reader
+ * therefore includes that pending slot (in DOM order, after the committed prefix) so the
+ * rebuilt transcript can be compared with prior history plus the parked snapshot. It is not a
+ * committed reply root — the committed reply readers (`renderedRootReplies`,
+ * `renderedTopLevelReplyCount`) still select only `aui_assistant-message-root`.
+ *
  * Prose comes only from the official Markdown renderer's `.aui-md` wrappers via the browser's
  * rendered `innerText`, so paragraph/emphasis markup follows the display output. Tool identity
  * comes from the official `ToolFallback` trigger's `<b>` name, which is the tool name the
@@ -604,7 +622,7 @@ export function expectedAssistantTranscript(input: {
  */
 export async function renderedAssistantTranscript(page: Page): Promise<readonly AssistantTranscriptMessage[]> {
   const raw = await page.locator(
-    '[data-slot="aui_assistant-message-root"][data-role="assistant"]',
+    `[data-slot="aui_assistant-message-root"][data-role="assistant"], ${PENDING_ASSISTANT_REPLY_SLOT}`,
   ).evaluateAll((roots) => roots.map((root) => {
     const content = root.querySelector('[data-slot="aui_assistant-message-content"]');
     if (!(content instanceof HTMLElement)) {
