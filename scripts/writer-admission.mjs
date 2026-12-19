@@ -57,11 +57,18 @@ export const NONTERMINAL_RUN_STATUSES = Object.freeze([
 // #358 renamed `mutate.yml`'s gate job from its retired spelling to `e2e-hold` through this
 // same reader-first move. #491 repeats it: Step A (this map) accepts the old and the new gate-job
 // name for both workflows — `e2e-hold` and `e2e-gate` for `mutate.yml`, `hold` and `e2e-gate`
-// for `schedule.yml` — so neither side of the Infra rename is invisible to this read. The Infra
-// rename (Step B) must not merge until Gate B passes and must merge after this change. Gate C
-// (the linked follow-up) retires the old names, pins `['e2e-gate']` for both workflows and adds
-// `e2e-hold` to the retired-literal guards. The map stays a list of accepted names per
-// workflow because that is the shape the rule reads and the shape the retirement shrinks.
+// for `schedule.yml` — so neither side of the Infra rename is invisible to this read. Step B
+// (Infra #222) merged after Step A once the qualifying pre-Step-A `manual`/`release-gate` runs
+// were terminal and none was queued. The user cancelled the internal, Analysis-proposed Gate B
+// 31-day calendar wait on 2026-12-19 and accepted the residual legacy-map risk: while the legacy
+// names remain, operators must not re-run those eight pre-Step-A runs (a re-run uses the old
+// single-name map), and a new gate must be a fresh `beta-e2e.yml` run from current `main`.
+// Gate C (the linked follow-up) retires the old names only at least 31 days after Step B's merge
+// and when no nonterminal pre-Step-B `mutate.yml`/`schedule.yml` run exists; it then pins
+// `['e2e-gate']` for both workflows and adds `e2e-hold` to the retired-literal guards. The map
+// stays a list of accepted names per workflow because that is the shape the rule reads and the
+// shape the retirement shrinks. No Gate B or Gate C condition is enforced here: the map only
+// accepts the names listed.
 export const INFRA_WRITER_HOLD_JOBS = Object.freeze({
   'mutate.yml': Object.freeze(['e2e-hold', 'e2e-gate']),
   'schedule.yml': Object.freeze(['hold', 'e2e-gate']),
