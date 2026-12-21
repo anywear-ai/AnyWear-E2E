@@ -126,6 +126,7 @@ import {
 } from './support/agent-delegated.js';
 import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
 import { rootFigureLoadState } from './support/root-figure-load.js';
+import { showWardrobeImagePrompt } from './support/show-wardrobe-prompt.js';
 import {
   wardrobeImageCaption,
   wardrobeImageName,
@@ -2808,10 +2809,6 @@ const IMAGE_CHAT_UI_WAIT_MS = 120_000;
 const IMAGE_CHAT_TAGGING_WAIT_MS = 600_000;
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function showWardrobeImagePrompt(item: { id: string; name: string }): string {
-  return `Please call show_wardrobe_images with items [{"itemId":"${item.id}"}] to show me the picture of my ${item.name} wardrobe item.`;
-}
-
 async function readWardrobeList(
   page: Page,
   serviceUrl: string,
@@ -3518,6 +3515,9 @@ test.describe('Stylist chat exchanges images in both directions across turns, re
       )), 'a browser POST /images/urls answer returned a fresh signed URL for the new wardrobe image').toBe(true);
 
       // ---- Turn 3: show the pre-existing wardrobe item; require a fresh signing and its caption. ----
+      // The seeded item is already in the wardrobe and valid by its exact id even though no
+      // earlier tool result carried it; the prompt asks for one show call now with only that
+      // itemId. Tool selection is still model-owned, and a missing or substituted call stays red.
       const showPrompt = showWardrobeImagePrompt({ id: seed.id, name: seedName });
       const exchangesBeforeShow = await imageTraffic.exchanges();
       const seedUrlRequestsBefore = imageUrlRequestCount(exchangesBeforeShow, seedImage.imageId);
