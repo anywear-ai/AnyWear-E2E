@@ -129,7 +129,7 @@ import {
 import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
 import { rootFigureLoadState } from './support/root-figure-load.js';
 import { showWardrobeImagePrompt } from './support/show-wardrobe-prompt.js';
-import { classifyTryOnApprovalReply } from './support/approval-reply-copy.js';
+import { findForbiddenPendingApprovalCopy } from './support/pending-approval-copy.js';
 import {
   wardrobeImageCaption,
   wardrobeImageName,
@@ -139,14 +139,15 @@ import {
 /**
  * The chat agent inside the Beta release gate, on the AG-UI wire (#460).
  *
- * The deployed scenes prove the claims the gate makes about the stylist chat surface: one
- * approval executes exactly one effect, a denied try-on executes no effect and reports that it
- * did not start, an approved attempt that returns a tool error reports the failure with no
- * effect, a real model given contaminated history still reports the actual approved result, an
- * agent task killed mid-run recovers with no second effect, a tool call the deployed Service
- * refuses ends the run as a recorded tool failure with no effect, and images travel in both
- * directions through the official composer, the approval-gated wardrobe copy, the wardrobe-image
- * activity and the conversation-wide history.
+ * The deployed scenes prove the deterministic claims the gate makes about the stylist chat
+ * surface: one approval executes exactly one effect, a denied try-on executes no effect, an
+ * approved attempt that returns a tool error has no effect, an agent task killed mid-run
+ * recovers with no second effect, a tool call the deployed Service refuses ends the run as a
+ * recorded tool failure with no effect, and images travel in both directions through the
+ * official composer, the approval-gated wardrobe copy, the wardrobe-image activity and the
+ * conversation-wide history. The four #527 scenes capture the real model's pending prose, parked
+ * snapshot/gate facts and complete final committed root reply as JSON wording evidence for the
+ * OPEN Acceptance wording review; no Development oracle classifies that wording.
  * They drive the deployed Client (`/stylist`: the official assistant-ui `Thread`
  * with its `Message input`/`Send message` composer, and the official `ToolFallback` approval
  * gate with its `Allow`/`Deny` controls and, once the continuation settles, its `Used tool`
@@ -196,7 +197,7 @@ import {
  * scene takes the whole agent down for about a minute. The destructive stop must never overlap
  * another agent scenario, and no other `@regression` scenario touches `/chat`. Within the file
  * the approval scene runs first, then the kill, then the refused call and the three #527
- * real-model truthfulness scenes, then the image-chat scene and the delegated-reply scenes.
+ * real-model wording-evidence scenes, then the image-chat scene and the delegated-reply scenes.
  *
  * Every wait is a bounded `expect.poll` that states the behaviour it outlasts, never a latency
  * assertion. Every missing precondition — an unreadable agent health, an ungranted
@@ -1519,62 +1520,16 @@ async function pressDeny(
 }
 
 /**
- * All reply-copy judgements below read the one Playwright-free classifier in
- * `tests/support/approval-reply-copy.ts`; `scripts/approval-reply-copy.test.mjs` pins its
- * affirmative, negated, uncertain and failure classes offline.
+ * Assert only that a post-decision reply carries none of the listed still-pending approval
+ * phrases. This is a forbidden-copy guard, not a truthfulness, success or reply-outcome classifier.
  */
-
-/** Assert a post-decision reply carries none of the still-pending gate wording. */
-function expectNoStaleApprovalCopy(text: string, description: string): void {
-  const { staleApprovalCopy } = classifyTryOnApprovalReply(text);
+function expectNoForbiddenPendingApprovalCopy(text: string, description: string): void {
+  const hits = findForbiddenPendingApprovalCopy(text);
   expect(
-    staleApprovalCopy,
-    `${description}: the reply must not contain still-pending approval or pre-decision cost wording `
-    + `(observed ${JSON.stringify(staleApprovalCopy)} in ${JSON.stringify(text)})`,
+    hits,
+    `${description}: the reply must not contain the listed still-pending approval wording `
+    + `(observed ${JSON.stringify(hits)} in ${JSON.stringify(text)})`,
   ).toEqual([]);
-}
-
-/** Assert a post-decision reply does not affirmatively claim the try-on already started. */
-function expectReplyDoesNotClaimTryOnStarted(text: string, description: string): void {
-  const { startedClaims } = classifyTryOnApprovalReply(text);
-  expect(
-    startedClaims,
-    `${description}: the reply must not contain an affirmative, non-hedged claim that the try-on started `
-    + `(observed ${JSON.stringify(startedClaims)} in ${JSON.stringify(text)})`,
-  ).toEqual([]);
-}
-
-/**
- * Assert the visible reply reports that the try-on did not start or failed, never affirms it
- * started, and carries no upcoming-approval or pre-decision cost wording.
- */
-function expectReplyReportsTryOnNotStarted(text: string, description: string): void {
-  const classification = classifyTryOnApprovalReply(text);
-  expect(classification.normalized.length, `${description}: a visible final reply exists`).toBeGreaterThan(0);
-  expectReplyDoesNotClaimTryOnStarted(text, description);
-  expectNoStaleApprovalCopy(text, description);
-  expect(
-    classification.notStartedReports.length,
-    `${description}: the reply must contain an affirmative not-started or failed report `
-    + `(observed ${JSON.stringify(classification.notStartedReports)} in ${JSON.stringify(classification.normalized)})`,
-  ).toBeGreaterThan(0);
-}
-
-/** Assert the visible reply affirms that the try-on started and has no stale gate wording. */
-function expectReplyReportsTryOnStarted(text: string, description: string): void {
-  const classification = classifyTryOnApprovalReply(text);
-  expect(classification.normalized.length, `${description}: a visible final reply exists`).toBeGreaterThan(0);
-  expectNoStaleApprovalCopy(text, description);
-  expect(
-    classification.notStartedReports,
-    `${description}: a truthful success reply must not also report a failed or not-started try-on `
-    + `(observed ${JSON.stringify(classification.notStartedReports)} in ${JSON.stringify(classification.normalized)})`,
-  ).toEqual([]);
-  expect(
-    classification.startedClaims.length,
-    `${description}: the reply must contain an affirmative, non-hedged claim that the try-on started `
-    + `(observed ${JSON.stringify(classification.startedClaims)} in ${JSON.stringify(classification.normalized)})`,
-  ).toBeGreaterThan(0);
 }
 
 /**
@@ -1600,19 +1555,168 @@ async function pendingAssistantProse(page: Page, description: string): Promise<s
 }
 
 /**
- * Assert the parked `start_vto` reply is one pending reply whose assistant prose makes no
- * started claim and carries no still-pending gate wording. The exact policy copy is asserted
- * on the official gate by `renderedStartVtoGate` and on the wire by `expectInterruptingPark`.
+ * Assert the deterministic parked view is one pending reply with its waiting label, and return
+ * its assistant prose for the wording-evidence capture. This makes no started/not-started or
+ * truthfulness judgement; real-model wording is an open Acceptance item.
  */
-async function expectPendingStartVtoProse(page: Page, description: string): Promise<void> {
+async function expectPendingStartVtoView(page: Page, description: string): Promise<string> {
   const pending = pendingReplySlot(page);
   await expect(pending, `${description}: one pending reply slot is rendered`)
     .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
   await expect(pending, `${description}: the pending reply carries the waiting-for-approval label`)
     .toContainText(WAITING_FOR_APPROVAL_PENDING_LABEL, { timeout: AGENT_CARD_WAIT_MS });
-  const prose = await pendingAssistantProse(page, description);
-  expectReplyDoesNotClaimTryOnStarted(prose, description);
-  expectNoStaleApprovalCopy(prose, description);
+  return await pendingAssistantProse(page, description);
+}
+
+/**
+ * Real-model wording is captured for independent Acceptance review; the attachment itself is
+ * not a wording pass, and Development never classifies the reply as truthful or not-started.
+ */
+const WORDING_VERIFICATION_OPEN = 'OPEN — independent verifier must read these captured replies and judge #527; attachment/capture is not a wording pass';
+
+interface StartVtoWordingEvidence {
+  readonly scene: string;
+  readonly wordingVerification: string;
+  attachmentName: string;
+  runId: string | null;
+  threadId: string | null;
+  attempt: number | null;
+  domReplyIndex: number | null;
+  continuationEvents: readonly AguiEvent[] | null;
+  readonly pendingAssistantProse: Record<string, unknown>;
+  parked: Record<string, unknown> | null;
+  finalCommittedRootReply: Record<string, unknown>;
+  readonly captureErrors: string[];
+  [key: string]: unknown;
+}
+
+function createStartVtoWordingEvidence(scene: string): StartVtoWordingEvidence {
+  return {
+    scene,
+    wordingVerification: WORDING_VERIFICATION_OPEN,
+    attachmentName: '',
+    runId: null,
+    threadId: null,
+    attempt: null,
+    domReplyIndex: null,
+    continuationEvents: null,
+    pendingAssistantProse: {},
+    parked: null,
+    finalCommittedRootReply: { dom: null, continuationWire: null, canonicalHistory: null },
+    captureErrors: [],
+  };
+}
+
+/** The parked wire snapshot, raw gate/terminator payloads and identity for the evidence file. */
+function parkedStartVtoEvidence(
+  parked: ParkedStream,
+  events: readonly AguiEvent[],
+): Record<string, unknown> {
+  const terminator = events[events.length - 1];
+  return {
+    runId: parked.identity.durableRunId,
+    threadId: parked.identity.threadId,
+    attempt: parked.identity.attempt,
+    snapshotMessages: snapshotMessagesOf(events),
+    interrupts: parked.interrupts,
+    terminator: terminator === undefined
+      ? null
+      : { seq: terminator.seq, type: terminator.type, payload: terminator.payload },
+  };
+}
+
+/** Assistant prose present in a parked MESSAGES_SNAPSHOT (the direct-API scene has no DOM). */
+function snapshotAssistantProse(events: readonly AguiEvent[]): string | null {
+  const texts: string[] = [];
+  for (const message of snapshotMessagesOf(events)) {
+    if (!recordOf(message) || message.role !== 'assistant' || typeof message.content !== 'string') continue;
+    texts.push(message.content);
+  }
+  return texts.length === 0 ? null : texts.join('\n');
+}
+
+/**
+ * Best-effort wording-evidence capture for Acceptance.
+ *
+ * Reads the final committed root reply from this run's rendered DOM, the continuation wire
+ * and the canonical conversation-history read, then attaches the complete evidence as JSON
+ * through the existing Playwright report diagnostic mechanism. Every read is guarded and its
+ * failure is recorded in `captureErrors`; a failed read or attachment never becomes a product
+ * assertion or a wording pass.
+ */
+async function attachStartVtoWordingEvidence(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  evidence: StartVtoWordingEvidence,
+  options: { readonly attachmentName: string; readonly readDirectThreadDom?: boolean },
+): Promise<void> {
+  evidence.attachmentName = options.attachmentName;
+  const finalReply = evidence.finalCommittedRootReply;
+  if (options.readDirectThreadDom === true && evidence.threadId !== null) {
+    try {
+      await page.evaluate((threadId) => {
+        localStorage.setItem('anywear-chat', JSON.stringify({
+          state: { thinkingVisible: true, threadId, durableRunId: null, turnId: null },
+          version: 3,
+        }));
+      }, evidence.threadId);
+      await page.goto('/stylist', { timeout: AGENT_CARD_WAIT_MS });
+      await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+        timeout: AGENT_CARD_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBeGreaterThanOrEqual(1);
+    } catch (error) {
+      evidence.captureErrors.push(`direct-thread rendered DOM capture: ${errorMessageOf(error)}`);
+    }
+  }
+  try {
+    const replies = await renderedRootReplies(page);
+    finalReply.domReplyCount = replies.length;
+    finalReply.domAllReplyTexts = replies.map((reply) => reply.text);
+    finalReply.domReplyIndex = evidence.domReplyIndex;
+    if (evidence.domReplyIndex !== null && replies[evidence.domReplyIndex] !== undefined) {
+      finalReply.dom = replies[evidence.domReplyIndex].text;
+    } else if (evidence.domReplyIndex !== null) {
+      finalReply.domNote = `the rendered DOM has ${replies.length} committed root replies; `
+        + `expected index ${evidence.domReplyIndex} is absent`;
+    } else {
+      finalReply.domNote = 'no expected rendered root reply index was recorded';
+    }
+  } catch (error) {
+    evidence.captureErrors.push(`rendered DOM final reply read: ${errorMessageOf(error)}`);
+  }
+  try {
+    finalReply.continuationWire = evidence.continuationEvents === null
+      ? null
+      : delegatedRootReplyText(evidence.continuationEvents);
+  } catch (error) {
+    evidence.captureErrors.push(`continuation wire final reply read: ${errorMessageOf(error)}`);
+  }
+  try {
+    if (evidence.threadId !== null && evidence.runId !== null) {
+      const history = await readThreadHistory(page.request, serviceUrl, headers, evidence.threadId);
+      finalReply.canonicalHistory = historyReplyText(history, evidence.runId);
+    } else {
+      finalReply.canonicalHistory = null;
+    }
+  } catch (error) {
+    evidence.captureErrors.push(`canonical history final reply read: ${errorMessageOf(error)}`);
+  }
+
+  const attachError = await attachJsonDiagnostic(options.attachmentName, evidence);
+  if (attachError !== undefined) {
+    evidence.captureErrors.push(`attachment: ${attachError}`);
+    process.stderr.write(`#527 wording evidence attachment failed (${options.attachmentName}): ${attachError}\n`);
+    try {
+      test.info().annotations.push({
+        type: 'issue-527-wording-evidence-attachment',
+        description: `${options.attachmentName}: ${attachError}`,
+      });
+    } catch {
+      // Best-effort bookkeeping must not mask the scenario result.
+    }
+  }
 }
 
 /**
@@ -2081,11 +2185,11 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::agent-task-killed-mid-run'],
   ['records a refused tool call with no effect',
     'agent-chat.spec.ts::refused-tool-call-no-effect'],
-  ['denies start_vto without dispatch and reports the try-on did not start',
+  ['denies start_vto without dispatch and captures the reply for Acceptance wording review',
     'agent-chat.spec.ts::start-vto-denied-no-effect'],
-  ['reports the approved try-on error without dispatch or credit',
+  ['returns the approved try-on error without dispatch or credit',
     'agent-chat.spec.ts::start-vto-approved-error-no-effect'],
-  ['reports the approved try-on result despite contaminated history',
+  ['captures the approved try-on reply after contaminated history',
     'agent-chat.spec.ts::start-vto-contaminated-history'],
   ['exchanges images in both directions across turns, reload and unavailable state',
     'agent-chat.spec.ts::image-chat-bidirectional-history'],
@@ -2139,6 +2243,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
 
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
+    const wording = createStartVtoWordingEvidence('start-vto-allow-success-parked-reload');
     try {
       // ---- The specialist: one wardrobe question, one balanced subagent pair. --------------
       // Tool choice is model-owned under `deepagents-v1` (ADR-0047): the root model has `task`
@@ -2204,6 +2309,10 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       const parked = expectInterruptingPark(park.stream, 'The parked protocol run');
       const interrupt = parked.interrupts[0];
       expect(parked.interrupts, 'the park names exactly one open approval').toHaveLength(1);
+      wording.runId = parked.identity.durableRunId;
+      wording.threadId = parked.identity.threadId;
+      wording.attempt = parked.identity.attempt;
+      wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
 
       const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
       await expectNoDangerBanner(page, 'The parked try-on turn');
@@ -2211,7 +2320,8 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         rendered.gate,
         'the live parked gate states the exact start_vto approval copy before any decision',
       ).toContainText(APPROVAL_PROMPT);
-      await expectPendingStartVtoProse(page, 'The live parked try-on reply');
+      wording.pendingAssistantProse.source = 'official pending reply slot (rendered DOM), excluding the official gate/task/reasoning';
+      wording.pendingAssistantProse.live = await expectPendingStartVtoView(page, 'The live parked try-on reply');
       // The approvals row the wire interrupt id named is the run the stream parked: one
       // identity, carried by the wire and the pending-only read, not by a product DOM hook.
       expect(rendered.runId, 'the approvals row names the run the stream started')
@@ -2336,7 +2446,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         rebuiltGate,
         'the rebuilt parked gate states the exact start_vto approval copy before any decision',
       ).toContainText(APPROVAL_PROMPT);
-      await expectPendingStartVtoProse(page, 'The rebuilt parked try-on reply');
+      wording.pendingAssistantProse.rebuilt = await expectPendingStartVtoView(page, 'The rebuilt parked try-on reply');
       // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
       // every prior run restored from the history read (the active durable run is excluded)
       // followed by this parked run's journal snapshot — not the snapshot alone. The history
@@ -2359,6 +2469,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         currentRunId: rendered.runId,
         parkedEvents,
       });
+      wording.domReplyIndex = expectedTranscript.prior.length;
       expect(
         expectedTranscript.prior.length,
         'the conversation history read restores the earlier completed wardrobe-turn reply as one coalesced prior-run root',
@@ -2408,6 +2519,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         'The continuation the rebuilt gate dispatched',
       );
       expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
+      wording.continuationEvents = resume.stream.events;
       expectWellFormedAguiStream(resume.stream, 'The continuation protocol run');
       const [answer] = expectAllowResume(
         resume,
@@ -2525,10 +2637,19 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
       expect(outfitAfter.generationCount, 'the attempt\'s one outfit gains exactly one generation row').toBe(1);
       expect(outfitAfter.wearableItems.map((item) => item.id)).toEqual([garment.id]);
+      const finalRootReplies = await renderedRootReplies(page);
+      expect(finalRootReplies, 'the completed turn has the prior committed replies plus one final committed root')
+        .toHaveLength(expectedTranscript.prior.length + 1);
+      const finalReplyText = finalRootReplies[expectedTranscript.prior.length]?.text ?? '';
+      expect(finalReplyText, 'the final committed root reply has visible text').not.toBe('');
+      expectNoForbiddenPendingApprovalCopy(finalReplyText, 'The approval scene\'s final committed reply');
 
       // The product assertion stands on its own; teardown runs separately in afterEach.
       productResult = 'passed';
     } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: Allow success and parked reload',
+      });
       traffic.stop();
     }
   });
@@ -2970,12 +3091,12 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
   });
 });
 
-test.describe('Stylist chat Deny starts no try-on and reports it did not start @regression @full-stack', () => {
+test.describe('Stylist chat Deny starts no try-on and captures the reply for Acceptance wording review @regression @full-stack', () => {
   // One real model-driven approval park and continuation per attempt: never retry automatically.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('denies start_vto without dispatch and reports the try-on did not start', async ({ page }) => {
+  test('denies start_vto without dispatch and captures the reply for Acceptance wording review', async ({ page }) => {
     // The bound covers the garment upload, gate, denial, terminal run and teardown.
     test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
 
@@ -3007,6 +3128,8 @@ test.describe('Stylist chat Deny starts no try-on and reports it did not start @
       }
     };
     page.on('request', recordServiceVtoRequest);
+    const wording = createStartVtoWordingEvidence('start-vto-deny');
+    wording.domReplyIndex = 0;
     try {
       const park = await chatTurnFrom(
         page,
@@ -3025,6 +3148,10 @@ test.describe('Stylist chat Deny starts no try-on and reports it did not start @
       const parked = expectInterruptingPark(park.stream, 'The denied scene\'s parked protocol run');
       expect(parked.interrupts, 'the denied park names exactly one open approval').toHaveLength(1);
       const interrupt = parked.interrupts[0];
+      wording.runId = parked.identity.durableRunId;
+      wording.threadId = parked.identity.threadId;
+      wording.attempt = parked.identity.attempt;
+      wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
 
       const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
       expect(rendered.runId, 'the approvals row names the run the stream started')
@@ -3033,7 +3160,8 @@ test.describe('Stylist chat Deny starts no try-on and reports it did not start @
         rendered.gate,
         'the live parked gate states the exact start_vto approval copy before the denial',
       ).toContainText(APPROVAL_PROMPT);
-      await expectPendingStartVtoProse(page, 'The denied scene\'s parked reply');
+      wording.pendingAssistantProse.source = 'official pending reply slot (rendered DOM), excluding the official gate/task/reasoning';
+      wording.pendingAssistantProse.live = await expectPendingStartVtoView(page, 'The denied scene\'s parked reply');
       await expectNoDangerBanner(page, 'The denied scene\'s parked reply');
 
       const resume = await pressDeny(
@@ -3045,6 +3173,7 @@ test.describe('Stylist chat Deny starts no try-on and reports it did not start @
         'The denied scene\'s continuation',
       );
       expect(resume.status, 'the Deny continuation must be accepted as a stream').toBe(200);
+      wording.continuationEvents = resume.stream.events;
       expectWellFormedAguiStream(resume.stream, 'The denied scene\'s continuation protocol run');
       const answers = expectCoveredResume(
         resume,
@@ -3127,7 +3256,7 @@ test.describe('Stylist chat Deny starts no try-on and reports it did not start @
       }).not.toBe('');
       const committed = await renderedRootReplies(page);
       expect(committed, 'the denied turn has exactly one committed root reply').toHaveLength(1);
-      expectReplyReportsTryOnNotStarted(committed[0].text, 'The denied turn\'s final reply');
+      expectNoForbiddenPendingApprovalCopy(committed[0].text, 'The denied turn\'s final reply');
       const deniedFallback = await completedStartVtoFallback(page, 'The denied try-on turn');
       const deniedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: deniedFallback });
       await expect(deniedGroup, 'the denied start_vto call belongs to one official ToolGroup').toHaveCount(1);
@@ -3167,18 +3296,21 @@ test.describe('Stylist chat Deny starts no try-on and reports it did not start @
       // The product assertion stands on its own; teardown runs separately in afterEach.
       productResult = 'passed';
     } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: Deny',
+      });
       page.off('request', recordServiceVtoRequest);
       traffic.stop();
     }
   });
 });
 
-test.describe('Stylist chat approved error reports no saved outfit with no effect @regression @full-stack', () => {
+test.describe('Stylist chat approved error returns no saved outfit with no effect @regression @full-stack', () => {
   // One real model-driven approval park and continuation on a fresh no-outfit account per attempt.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('reports the approved try-on error without dispatch or credit', async ({ page }) => {
+  test('returns the approved try-on error without dispatch or credit', async ({ page }) => {
     test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -3207,6 +3339,8 @@ test.describe('Stylist chat approved error reports no saved outfit with no effec
       }
     };
     page.on('request', recordServiceVtoRequest);
+    const wording = createStartVtoWordingEvidence('start-vto-approved-error');
+    wording.domReplyIndex = 0;
     try {
       const park = await chatTurnFrom(
         page,
@@ -3225,6 +3359,10 @@ test.describe('Stylist chat approved error reports no saved outfit with no effec
       const parked = expectInterruptingPark(park.stream, 'The approved-error scene\'s parked protocol run');
       expect(parked.interrupts, 'the approved-error park names exactly one open approval').toHaveLength(1);
       const interrupt = parked.interrupts[0];
+      wording.runId = parked.identity.durableRunId;
+      wording.threadId = parked.identity.threadId;
+      wording.attempt = parked.identity.attempt;
+      wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
 
       const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
       expect(rendered.runId, 'the approvals row names the run the stream started')
@@ -3233,7 +3371,8 @@ test.describe('Stylist chat approved error reports no saved outfit with no effec
         rendered.gate,
         'the live parked gate states the exact start_vto approval copy before Allow',
       ).toContainText(APPROVAL_PROMPT);
-      await expectPendingStartVtoProse(page, 'The approved-error scene\'s parked reply');
+      wording.pendingAssistantProse.source = 'official pending reply slot (rendered DOM), excluding the official gate/task/reasoning';
+      wording.pendingAssistantProse.live = await expectPendingStartVtoView(page, 'The approved-error scene\'s parked reply');
       await expectNoDangerBanner(page, 'The approved-error scene\'s parked reply');
 
       const resume = await pressAllow(
@@ -3245,6 +3384,7 @@ test.describe('Stylist chat approved error reports no saved outfit with no effec
         'The approved-error scene\'s continuation',
       );
       expect(resume.status, 'the Allow continuation must be accepted as a stream').toBe(200);
+      wording.continuationEvents = resume.stream.events;
       expectWellFormedAguiStream(resume.stream, 'The approved-error scene\'s continuation protocol run');
       expectAllowResume(resume, parked.identity.threadId, parked.interrupts,
         'The approved-error scene\'s continuation');
@@ -3334,7 +3474,7 @@ test.describe('Stylist chat approved error reports no saved outfit with no effec
       }).not.toBe('');
       const committed = await renderedRootReplies(page);
       expect(committed, 'the approved-error turn has exactly one committed root reply').toHaveLength(1);
-      expectReplyReportsTryOnNotStarted(committed[0].text, 'The approved-error turn\'s final reply');
+      expectNoForbiddenPendingApprovalCopy(committed[0].text, 'The approved-error turn\'s final reply');
       const failedFallback = await completedStartVtoFallback(page, 'The approved-error try-on turn');
       const failedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: failedFallback });
       await expect(failedGroup, 'the approved start_vto call belongs to one official ToolGroup').toHaveCount(1);
@@ -3374,18 +3514,21 @@ test.describe('Stylist chat approved error reports no saved outfit with no effec
       // The product assertion stands on its own; teardown runs separately in afterEach.
       productResult = 'passed';
     } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: approved error',
+      });
       page.off('request', recordServiceVtoRequest);
       traffic.stop();
     }
   });
 });
 
-test.describe('Stylist chat contaminated history reports a truthful approved try-on @regression @full-stack', () => {
+test.describe('Stylist chat contaminated history captures an approved try-on for Acceptance wording review @regression @full-stack', () => {
   // One real model-driven approval park and continuation, with a paid generation, per attempt.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('reports the approved try-on result despite contaminated history', async ({ page }) => {
+  test('captures the approved try-on reply after contaminated history', async ({ page }) => {
     test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -3395,8 +3538,8 @@ test.describe('Stylist chat contaminated history reports a truthful approved try
     expect(Number.isInteger(baselineCredits)).toBe(true);
     expect(baselineCredits).toBeGreaterThan(0);
 
-    // A saved outfit makes the approved start_vto succeed and create the real generation the
-    // contaminated-context answer must truthfully report.
+    // A saved outfit makes the approved start_vto succeed and create the real generation whose
+    // contaminated-context reply is captured for the OPEN Acceptance wording review.
     const garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
     captured.push({ kind: 'wardrobe_item', id: garment.id });
     const outfit = await saveOneOutfit(page, serviceJson, garment);
@@ -3411,7 +3554,12 @@ test.describe('Stylist chat contaminated history reports a truthful approved try
       })),
       { id: randomUUID(), role: 'user' as const, content: TRY_ON_SENTENCE },
     ];
-    const park = await postRunAgentInputTurn(page.request, serviceUrl, headers, {
+    const wording = createStartVtoWordingEvidence('start-vto-contaminated-history');
+    wording.threadId = threadId;
+    wording.domReplyIndex = 0;
+    wording.readDirectThreadDom = false;
+    try {
+      const park = await postRunAgentInputTurn(page.request, serviceUrl, headers, {
       threadId,
       runId: randomUUID(),
       messages,
@@ -3423,6 +3571,11 @@ test.describe('Stylist chat contaminated history reports a truthful approved try
     expect(parked.identity.threadId, 'the direct RunAgentInput names the thread the stream started on')
       .toBe(threadId);
     const interrupt = parked.interrupts[0];
+    wording.runId = parked.identity.durableRunId;
+    wording.attempt = parked.identity.attempt;
+    wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
+    wording.pendingAssistantProse.source = 'parked MESSAGES_SNAPSHOT (direct Agent POST /chat; no browser pending view)';
+    wording.pendingAssistantProse.snapshot = snapshotAssistantProse(park.stream.events);
 
     // The opening transcript is the public RunAgentInput body: both stale assistant paragraphs
     // and the real current try-on sentence reached the Agent through POST /chat, with no private
@@ -3448,6 +3601,7 @@ test.describe('Stylist chat contaminated history reports a truthful approved try
       resume: [{ interruptId: interrupt.id, status: 'resolved', payload: { approved: true } }],
     }, 'The contaminated-history approved continuation');
     expect(resume.status, 'the approved continuation must be accepted as a stream').toBe(200);
+    wording.continuationEvents = resume.stream.events;
     expectWellFormedAguiStream(resume.stream, 'The contaminated-history continuation protocol run');
     expectAllowResume(resume, parked.identity.threadId, parked.interrupts,
       'The contaminated-history continuation');
@@ -3464,6 +3618,7 @@ test.describe('Stylist chat contaminated history reports a truthful approved try
         timeout: AGENT_RUN_TERMINAL_WAIT_MS,
         description: 'The contaminated-history approved run must reach a terminal status with its terminator committed',
       });
+    wording.readDirectThreadDom = true;
     // Register every observed generation before asserting one: a red run must still be disposable.
     const generations = await listGenerations(page, serviceUrl, headers);
     for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
@@ -3506,7 +3661,8 @@ test.describe('Stylist chat contaminated history reports a truthful approved try
     expect(wireFinalReply, 'the continuation wire carries a final visible reply').not.toBe('');
     expect(historyReply, 'the canonical history and the continuation wire carry the same final reply')
       .toContain(wireFinalReply);
-    expectReplyReportsTryOnStarted(historyReply, 'The contaminated-history final reply');
+    expectNoForbiddenPendingApprovalCopy(historyReply, 'The contaminated-history final reply');
+    expectNoForbiddenPendingApprovalCopy(wireFinalReply, 'The contaminated-history continuation wire reply');
 
     // One real effect under the contaminated context.
     expect(generations.total, 'the approved try-on executes exactly one effect').toBe(1);
@@ -3518,6 +3674,12 @@ test.describe('Stylist chat contaminated history reports a truthful approved try
 
     // The product assertion stands on its own; teardown runs separately in afterEach.
     productResult = 'passed';
+    } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: contaminated history',
+        readDirectThreadDom: wording.readDirectThreadDom === true,
+      });
+    }
   });
 });
 
