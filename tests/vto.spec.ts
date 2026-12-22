@@ -655,6 +655,9 @@ test.describe('Virtual try-on @regression @full-stack', () => {
       try {
         const outfitsList = page.waitForResponse(serviceJson({ method: 'GET', path: '/outfits' }));
         await page.goto('/wardrobe');
+        const myOutfitsTab = page.getByRole('tab', { name: 'My Outfits', exact: true });
+        await myOutfitsTab.click();
+        await expect(myOutfitsTab).toHaveAttribute('aria-selected', 'true');
         expect((await outfitsList).status()).toBe(200);
         const outfitName = saved.name || 'outfit';
         const outfitCard = page.locator('article')
