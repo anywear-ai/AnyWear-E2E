@@ -519,12 +519,58 @@ export function normalizeTranscriptWhitespace(value: string): string {
     .trim();
 }
 
+/** The cells of one pipe-delimited GFM table row; a pipe-less line is one cell. */
+function gfmTableRowCells(line: string): readonly string[] | null {
+  const trimmed = line.trim();
+  if (trimmed === '') return null;
+  if (!trimmed.includes('|')) return [trimmed];
+  return trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|');
+}
+
+/** Whether every cell is GFM delimiter syntax: optional spaces, optional colons and hyphens. */
+function isGfmTableDelimiterRow(line: string): boolean {
+  if (!line.includes('|')) return false;
+  const cells = gfmTableRowCells(line);
+  return cells !== null && cells.length > 0
+    && cells.every((cell) => /^:?-+:?$/.test(cell.trim()));
+}
+
+/**
+ * Remove only GFM table delimiter rows, before the bare horizontal-rule removal and the
+ * pipe-to-space cell separator pass. A delimiter row is structural only when the immediately
+ * preceding line is a header with the same cell count and that header was not itself a removed
+ * delimiter row; ordinary prose containing pipes is left for the normal pipe replacement.
+ */
+function removeGfmTableDelimiterRows(value: string): string {
+  const lines = value.split('\n');
+  const kept: string[] = [];
+  let previousLineRemoved = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const headerCells = index > 0 ? gfmTableRowCells(lines[index - 1]) : null;
+    const delimiterCells = isGfmTableDelimiterRow(line) ? gfmTableRowCells(line) : null;
+    if (
+      !previousLineRemoved
+      && delimiterCells !== null
+      && headerCells !== null
+      && headerCells.length === delimiterCells.length
+    ) {
+      previousLineRemoved = true;
+      continue;
+    }
+    previousLineRemoved = false;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
 /**
  * Approximate the visible text CommonMark/GFM produces for the subset used by an Assistant
- * reply: paragraphs, emphasis/strong, inline code, links, headings, quotes and simple lists.
- * The DOM comparator uses the browser's rendered `innerText`; normalizing the wire's markdown
- * source to the same whitespace-collapsed text keeps formatting (not content) out of the
- * signature while any changed words still fail the comparison.
+ * reply: paragraphs, emphasis/strong, inline code, links, headings, quotes, simple lists and
+ * GFM tables. The DOM comparator uses the browser's rendered `innerText`; normalizing the
+ * wire's markdown source to the same whitespace-collapsed text keeps formatting (not content)
+ * out of the signature while any changed words still fail the comparison. Table header and
+ * data cells keep their visible text; the `| --- |` delimiter row renders nothing and is removed.
  */
 export function assistantMarkdownAsRenderedText(source: string): string {
   let value = source.replace(/\r\n?/g, '\n');
@@ -538,6 +584,7 @@ export function assistantMarkdownAsRenderedText(source: string): string {
   value = value.replace(/^\s{0,3}#{1,6}\s+/gm, '');
   value = value.replace(/^\s{0,3}>\s?/gm, '');
   value = value.replace(/^\s{0,3}(?:[-+*]|\d+[.)])\s+/gm, '');
+  value = removeGfmTableDelimiterRows(value);
   value = value.replace(/^\s*:?-{3,}:?\s*$/gm, '');
   value = value.replace(/\|/g, ' ');
   value = value.replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1');

@@ -168,3 +168,92 @@ test('the exact ordered transcript still distinguishes omissions, duplicates, re
     'a tool-call substitution must not compare equal',
   );
 });
+
+test('GFM table separator rows with outer pipes and alignment colons are structural, while cell text stays', () => {
+  const source = [
+    '| Variant | Price | Notes |',
+    '| :--- | ---: | :---: |',
+    '| Rain coat | 120 | warm |',
+    '| Light scarf | 18 | soft |',
+  ].join('\n');
+  const rendered = assistantMarkdownAsRenderedText(source);
+  assert.equal(rendered, 'Variant Price Notes Rain coat 120 warm Light scarf 18 soft');
+  assert.equal(rendered.includes('---'), false);
+});
+
+test('GFM table separator rows without outer pipes and with spaces normalize to visible cell text', () => {
+  const source = [
+    '  Item  |  Color  ',
+    '  :---  |  ---:  ',
+    '  Wide coat  |  navy  ',
+  ].join('\n');
+  assert.equal(assistantMarkdownAsRenderedText(source), 'Item Color Wide coat navy');
+  assert.equal(
+    assistantMarkdownAsRenderedText(['| Only |', '| --- |', '| cell |'].join('\n')),
+    'Only cell',
+  );
+});
+
+test('GFM tables keep every header and data row while only matching separators are dropped', () => {
+  const source = [
+    'Lead paragraph with A | B prose.',
+    '',
+    '| Name | Stock |',
+    '| :--- | ---: |',
+    '| Coat | 3 |',
+    '',
+    'Size | Fit',
+    '--- | :---:',
+    'M | loose',
+    '',
+    'Tail **text**.',
+  ].join('\n');
+  assert.equal(
+    assistantMarkdownAsRenderedText(source),
+    'Lead paragraph with A B prose. Name Stock Coat 3 Size Fit M loose Tail text.',
+  );
+});
+
+test('a delimiter-shaped row without a matching table header is not treated as structural', () => {
+  assert.equal(assistantMarkdownAsRenderedText('alpha\n--- | ---\nbeta'), 'alpha --- --- beta');
+});
+
+test('headings, lists, quotes and a bare horizontal rule keep the existing rendered-text normalization', () => {
+  const source = [
+    '# Heading',
+    '',
+    '- first item',
+    '- second item',
+    '',
+    '---',
+    '',
+    '1. ordered one',
+    '2. ordered two',
+    '',
+    '> quoted text',
+  ].join('\n');
+  assert.equal(
+    assistantMarkdownAsRenderedText(source),
+    'Heading first item second item ordered one ordered two quoted text',
+  );
+});
+
+test('a child answer with a GFM table has no separator artifacts and matches the rendered cell text', () => {
+  const childAnswer = [
+    'Here is the wardrobe comparison:',
+    '',
+    '| Garment | Fit |',
+    '| :--- | ---: |',
+    '| Coat | loose |',
+  ].join('\n');
+  const renderedTranscript = 'Here is the wardrobe comparison: Garment Fit Coat loose';
+  assert.equal(assistantMarkdownAsRenderedText(childAnswer), renderedTranscript);
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [entry(RUN_A, assistant('history:run-a:table', childAnswer))],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [],
+  });
+  assert.equal(transcript.prior.length, 1);
+  assert.equal(transcript.prior[0].text, renderedTranscript);
+  assert.equal(transcript.prior[0].text.includes('---'), false);
+});
