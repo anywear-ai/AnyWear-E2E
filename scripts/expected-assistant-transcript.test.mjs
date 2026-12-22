@@ -257,3 +257,48 @@ test('a child answer with a GFM table has no separator artifacts and matches the
   assert.equal(transcript.prior[0].text, renderedTranscript);
   assert.equal(transcript.prior[0].text.includes('---'), false);
 });
+
+test('fenced code keeps delimiter-shaped and markdown-looking text literally visible', () => {
+  const fencedTable = ['```text', 'a | b', '--- | ---', '```'].join('\n');
+  assert.equal(assistantMarkdownAsRenderedText(fencedTable), 'a | b --- | ---');
+  assert.equal(
+    assistantMarkdownAsRenderedText(['```', '| a | b |', '| --- | --- |', '```'].join('\n')),
+    '| a | b | | --- | --- |',
+  );
+  const fencedMarkdown = [
+    '```',
+    '# literal heading',
+    '**literal emphasis**',
+    '`literal code`',
+    '```',
+  ].join('\n');
+  assert.equal(
+    assistantMarkdownAsRenderedText(fencedMarkdown),
+    '# literal heading **literal emphasis** `literal code`',
+  );
+});
+
+test('four-space-indented code keeps delimiter-shaped text; a non-code indented row is never a table delimiter', () => {
+  assert.equal(
+    assistantMarkdownAsRenderedText(['    a | b', '    --- | ---'].join('\n')),
+    'a | b --- | ---',
+  );
+  assert.equal(
+    assistantMarkdownAsRenderedText(['Intro.', '', '    a | b', '    --- | ---', '', 'Outro.'].join('\n')),
+    'Intro. a | b --- | --- Outro.',
+  );
+  assert.equal(
+    assistantMarkdownAsRenderedText('Lead | text\n    --- | ---'),
+    'Lead text --- ---',
+  );
+});
+
+test('escaped pipes are literal cell content and do not shift the GFM table cell count', () => {
+  const source = [
+    '| A \\| B | C |',
+    '| --- | --- |',
+    '| x \\| y | z |',
+  ].join('\n');
+  assert.equal(assistantMarkdownAsRenderedText(source), 'A | B C x | y z');
+  assert.equal(assistantMarkdownAsRenderedText('prose \\| pipe'), 'prose | pipe');
+});

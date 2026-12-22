@@ -519,12 +519,44 @@ export function normalizeTranscriptWhitespace(value: string): string {
     .trim();
 }
 
-/** The cells of one pipe-delimited GFM table row; a pipe-less line is one cell. */
+const MARKDOWN_CODE_START = '\uE000';
+const MARKDOWN_CODE_END = '\uE001';
+const ESCAPED_PIPE_TOKEN = '\uE002';
+
+/** Whether the character at `index` is preceded by an odd run of backslashes. */
+function isBackslashEscaped(value: string, index: number): boolean {
+  let backslashes = 0;
+  for (let at = index - 1; at >= 0 && value[at] === '\\'; at -= 1) backslashes += 1;
+  return backslashes % 2 === 1;
+}
+
+/**
+ * The cells of one pipe-delimited GFM table row. A pipe-less line is one cell, a leading or
+ * trailing unescaped pipe is an optional outer boundary, and `\|` is literal cell content
+ * rather than a separator. Indented-code lines (four spaces or a tab) are not table rows.
+ */
 function gfmTableRowCells(line: string): readonly string[] | null {
+  if (/^(?: {4}|\t)/.test(line)) return null;
+  if (line.includes(MARKDOWN_CODE_START) || line.includes(MARKDOWN_CODE_END)) return null;
   const trimmed = line.trim();
   if (trimmed === '') return null;
   if (!trimmed.includes('|')) return [trimmed];
-  return trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|');
+  const start = trimmed.startsWith('|') ? 1 : 0;
+  let end = trimmed.length;
+  if (trimmed.endsWith('|') && !isBackslashEscaped(trimmed, trimmed.length - 1)) end -= 1;
+  const cells: string[] = [];
+  let current = '';
+  for (let index = start; index < end; index += 1) {
+    const character = trimmed[index];
+    if (character === '|' && !isBackslashEscaped(trimmed, index)) {
+      cells.push(current);
+      current = '';
+    } else {
+      current += character;
+    }
+  }
+  cells.push(current);
+  return cells;
 }
 
 /** Whether every cell is GFM delimiter syntax: optional spaces, optional colons and hyphens. */
@@ -565,6 +597,105 @@ function removeGfmTableDelimiterRows(value: string): string {
 }
 
 /**
+ * Protect fenced and four-space/tab-indented code from markdown normalization and return a
+ * restore function. The fence lines themselves are not visible in rendered text; the content
+ * is, literally, including pipes, dashes and markdown-looking punctuation. Indented code
+ * starts only at a block boundary (document start or after a blank line), not as a paragraph
+ * continuation.
+ */
+function protectMarkdownCode(value: string): {
+  readonly text: string;
+  readonly restore: (input: string) => string;
+} {
+  const lines = value.split('\n');
+  const kept: string[] = [];
+  const snippets: string[] = [];
+  const protect = (content: string): string => {
+    const token = `${MARKDOWN_CODE_START}${snippets.length}${MARKDOWN_CODE_END}`;
+    snippets.push(content);
+    return token;
+  };
+  let index = 0;
+  let previousProtectedBlock = false;
+  while (index < lines.length) {
+    const line = lines[index];
+    const openingFence = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openingFence !== null && (openingFence[2][0] !== '`' || !openingFence[3].includes('`'))) {
+      const fence = openingFence[2];
+      const fenceCharacter = fence[0];
+      const closingFence = new RegExp(
+        `^ {0,3}${fenceCharacter === '`' ? '`' : '~'}{${fence.length},}[ \\t]*$`,
+      );
+      index += 1;
+      const content: string[] = [];
+      while (index < lines.length && !closingFence.test(lines[index])) {
+        content.push(lines[index]);
+        index += 1;
+      }
+      if (index < lines.length) index += 1;
+      kept.push(protect(content.join('\n')));
+      previousProtectedBlock = true;
+      continue;
+    }
+    const indentedCodeStart = /^(?: {4}|\t)/.test(line)
+      && (index === 0 || lines[index - 1].trim() === '' || previousProtectedBlock);
+    if (indentedCodeStart) {
+      const content: string[] = [];
+      while (index < lines.length) {
+        const codeLine = lines[index];
+        if (codeLine.trim() === '') {
+          let next = index + 1;
+          while (next < lines.length && lines[next].trim() === '') next += 1;
+          if (next >= lines.length || !/^(?: {4}|\t)/.test(lines[next])) break;
+          content.push('');
+          index += 1;
+          continue;
+        }
+        if (!/^(?: {4}|\t)/.test(codeLine)) break;
+        content.push(codeLine.replace(/^(?: {4}|\t)/, ''));
+        index += 1;
+      }
+      kept.push(protect(content.join('\n')));
+      previousProtectedBlock = true;
+      continue;
+    }
+    kept.push(line);
+    previousProtectedBlock = false;
+    index += 1;
+  }
+  return {
+    text: kept.join('\n'),
+    restore: (input: string) => input.replace(/\uE000(\d+)\uE001/g, (_, raw: string) => snippets[Number(raw)] ?? ''),
+  };
+}
+
+/**
+ * Protect backslash-escaped pipes outside code until after the cell-separator pass, so the
+ * visible `|` survives. An even backslash run leaves the pipe unescaped for that pass.
+ */
+function protectEscapedPipes(value: string, replacement: string): string {
+  let result = '';
+  let index = 0;
+  while (index < value.length) {
+    if (value[index] !== '\\') {
+      result += value[index];
+      index += 1;
+      continue;
+    }
+    let run = 1;
+    while (value[index + run] === '\\') run += 1;
+    if (value[index + run] === '|' && run % 2 === 1) {
+      result += '\\'.repeat(run - 1) + replacement;
+      index += run + 1;
+      continue;
+    }
+    result += '\\'.repeat(run);
+    index += run;
+  }
+  return result;
+}
+
+/**
  * Approximate the visible text CommonMark/GFM produces for the subset used by an Assistant
  * reply: paragraphs, emphasis/strong, inline code, links, headings, quotes, simple lists and
  * GFM tables. The DOM comparator uses the browser's rendered `innerText`; normalizing the
@@ -574,7 +705,8 @@ function removeGfmTableDelimiterRows(value: string): string {
  */
 export function assistantMarkdownAsRenderedText(source: string): string {
   let value = source.replace(/\r\n?/g, '\n');
-  value = value.replace(/^\s{0,3}```[^\n]*\n([\s\S]*?)^\s{0,3}```\s*$/gm, '$1');
+  const code = protectMarkdownCode(value);
+  value = code.text;
   value = value.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
   value = value.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
   value = value.replace(/`([^`]*)`/g, '$1');
@@ -586,8 +718,11 @@ export function assistantMarkdownAsRenderedText(source: string): string {
   value = value.replace(/^\s{0,3}(?:[-+*]|\d+[.)])\s+/gm, '');
   value = removeGfmTableDelimiterRows(value);
   value = value.replace(/^\s*:?-{3,}:?\s*$/gm, '');
+  value = protectEscapedPipes(value, ESCAPED_PIPE_TOKEN);
   value = value.replace(/\|/g, ' ');
   value = value.replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1');
+  value = value.split(ESCAPED_PIPE_TOKEN).join('|');
+  value = code.restore(value);
   return normalizeTranscriptWhitespace(value);
 }
 
