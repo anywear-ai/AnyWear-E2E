@@ -1,5 +1,8 @@
 import { expect } from '@playwright/test';
 import type { APIRequestContext, APIResponse, Page, Response } from '@playwright/test';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
 import { isJsonContentType } from './service-json-response.mjs';
 
 /**
@@ -519,29 +522,67 @@ export function normalizeTranscriptWhitespace(value: string): string {
     .trim();
 }
 
+interface MarkdownNode {
+  readonly type: string;
+  readonly value?: string;
+  readonly alt?: string | null;
+  readonly children?: readonly MarkdownNode[];
+}
+
+const markdownProcessor = unified().use(remarkParse).use(remarkGfm);
+
 /**
- * Approximate the visible text CommonMark/GFM produces for the subset used by an Assistant
- * reply: paragraphs, emphasis/strong, inline code, links, headings, quotes and simple lists.
- * The DOM comparator uses the browser's rendered `innerText`; normalizing the wire's markdown
- * source to the same whitespace-collapsed text keeps formatting (not content) out of the
- * signature while any changed words still fail the comparison.
+ * Approximate the visible text a GFM renderer paints for an Assistant reply: paragraphs,
+ * emphasis/strong/delete, inline code, links, images (alt), headings, quotes, simple lists,
+ * code blocks (fenced and indented, including inside blockquote/list containers) and GFM
+ * tables. The AST comes from remark-parse + remark-gfm, so code and table block context is
+ * decided before any marker is stripped: literal pipes and delimiter-shaped lines inside code
+ * stay visible, prose pipes are not table separators, and a GFM table delimiter row (absent
+ * from the AST) never reaches the text while every header/data cell does (escaped pipes too).
  */
 export function assistantMarkdownAsRenderedText(source: string): string {
-  let value = source.replace(/\r\n?/g, '\n');
-  value = value.replace(/^\s{0,3}```[^\n]*\n([\s\S]*?)^\s{0,3}```\s*$/gm, '$1');
-  value = value.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
-  value = value.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
-  value = value.replace(/`([^`]*)`/g, '$1');
-  value = value.replace(/(\*\*|__)(.+?)\1/gs, '$2');
-  value = value.replace(/~~(.+?)~~/gs, '$1');
-  value = value.replace(/(?<!\w)([*_])(?=\S)(.+?)(?<=\S)\1(?!\w)/gs, '$2');
-  value = value.replace(/^\s{0,3}#{1,6}\s+/gm, '');
-  value = value.replace(/^\s{0,3}>\s?/gm, '');
-  value = value.replace(/^\s{0,3}(?:[-+*]|\d+[.)])\s+/gm, '');
-  value = value.replace(/^\s*:?-{3,}:?\s*$/gm, '');
-  value = value.replace(/\|/g, ' ');
-  value = value.replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1');
-  return normalizeTranscriptWhitespace(value);
+  const tree = markdownProcessor.parse(source) as unknown as MarkdownNode;
+  return normalizeTranscriptWhitespace(renderedTextOfMarkdownNode(tree));
+}
+
+/** Concatenate the visible text of one mdast node: inline children join tightly, blocks spaced. */
+function renderedTextOfMarkdownNode(node: MarkdownNode): string {
+  const children = node.children ?? [];
+  switch (node.type) {
+    case 'root':
+    case 'blockquote':
+    case 'list':
+    case 'listItem':
+    case 'table':
+    case 'tableRow':
+      return children.map(renderedTextOfMarkdownNode).filter((text) => text.length > 0).join(' ');
+    case 'paragraph':
+    case 'heading':
+    case 'tableCell':
+    case 'emphasis':
+    case 'strong':
+    case 'delete':
+    case 'link':
+    case 'linkReference':
+      return children.map(renderedTextOfMarkdownNode).join('');
+    case 'text':
+    case 'inlineCode':
+    case 'code':
+    case 'html':
+      return node.value ?? '';
+    case 'image':
+    case 'imageReference':
+      return node.alt ?? '';
+    case 'break':
+      return ' ';
+    case 'thematicBreak':
+    case 'definition':
+    case 'footnoteDefinition':
+      return '';
+    default:
+      if (children.length > 0) return children.map(renderedTextOfMarkdownNode).join('');
+      return node.value ?? '';
+  }
 }
 
 function assistantTranscriptOfMessage(message: unknown, where: string): AssistantTranscriptMessage {
