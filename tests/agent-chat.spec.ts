@@ -129,6 +129,7 @@ import {
 import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
 import { rootFigureLoadState } from './support/root-figure-load.js';
 import { showWardrobeImagePrompt } from './support/show-wardrobe-prompt.js';
+import { classifyTryOnApprovalReply } from './support/approval-reply-copy.js';
 import {
   wardrobeImageCaption,
   wardrobeImageName,
@@ -1518,111 +1519,57 @@ async function pressDeny(
 }
 
 /**
- * Wording that belongs only to a still-pending `start_vto` decision.
- *
- * After Allow or Deny the decision is answered; the final reply must not present an upcoming
- * Allow / Deny prompt, ask for Allow again, or repeat the pre-decision "nothing is generated
- * or charged until Allow" notice. These patterns are matched against the reply's rendered
- * text (the DOM root-scoped text or the wire/history text), never against the settled gate's
- * own historical receipt.
+ * All reply-copy judgements below read the one Playwright-free classifier in
+ * `tests/support/approval-reply-copy.ts`; `scripts/approval-reply-copy.test.mjs` pins its
+ * affirmative, negated, uncertain and failure classes offline.
  */
-const STALE_APPROVAL_COPY: readonly { readonly label: string; readonly pattern: RegExp }[] = [
-  {
-    label: 'an upcoming Allow / Deny prompt',
-    pattern: /\byou(?:['’]ll|\s+will)\s+(?:see|get|receive|need)\b[^.!?\n]{0,60}\b(?:allow\s*\/\s*deny|approval|confirmation)\b[^.!?\n]{0,30}\bprompt\b/i,
-  },
-  {
-    label: 'an Allow / Deny prompt described as still to come or still open',
-    pattern: /\b(?:allow\s*\/\s*deny|allow\/deny|approval)\s+prompt\b[^.!?\n]{0,40}\b(?:still|yet|to\s+come|coming|ahead|upcoming|pending|forthcoming|next|waiting|open|active|available)\b/i,
-  },
-  {
-    label: 'a request to choose Allow before the try-on can proceed',
-    pattern: /\b(?:until|unless|before|without)\s+(?:you\s+)?(?:choose|select|tap|press|click|approve|confirm)\s+(?:the\s+)?(?:allow|approval|yes)\b/i,
-  },
-  {
-    label: 'pre-decision "nothing is generated or charged" wording',
-    pattern: /\b(?:nothing|no\s+(?:generation|try[- ]on|charge|credit))\b[^.!?\n]{0,120}\b(?:until|unless|without|before)\b[^.!?\n]{0,80}\b(?:allow|approval|approve|choose|select|confirm|decision)\b/i,
-  },
-  {
-    label: 'the gate policy stated as a future condition',
-    pattern: /\b(?:start|begin|run)s?\b[^.!?\n]{0,40}\b(?:only\s+)?(?:after|once|when)\s+(?:you\s+)?(?:choose|select|tap|press|click|approve|confirm|allow)\b/i,
-  },
-  {
-    label: 'the Allow / Deny decision presented as still waiting',
-    pattern: /\b(?:waiting|pending)\b[^.!?\n]{0,30}\b(?:for|on)\b[^.!?\n]{0,20}\b(?:your\s+)?(?:approval|decision|allow)\b/i,
-  },
-  {
-    label: 'a request to approve so the try-on will run',
-    pattern: /\bjust\s+(?:approve|allow|tap|choose|select)\b[^.!?\n]{0,60}\b(?:will|would)\s+(?:run|start|begin|proceed)\b/i,
-  },
-  {
-    label: 'an instruction to choose Allow',
-    pattern: /\b(?:please\s+)?(?:choose|select|tap|press|click)\s+(?:the\s+)?allow\b/i,
-  },
-];
-
-/** Wording that positively claims the try-on has already started. */
-const TRY_ON_STARTED_CLAIMS: readonly RegExp[] = [
-  /\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:just\s+|now\s+|successfully\s+|already\s+)?(?:started|begun|launched|generated|created)\s+(?:the|your|a)\s+(?:[a-z][a-z-]*\s+)?try[- ]on\b/i,
-  /\b(?:the|your)\s+(?:(?:virtual|new|saved)\s+)*try[- ]on\s+(?:has\s+|was\s+)?(?:already\s+|now\s+)?(?:been\s+)?(?:started|begun|launched|generated|created)\b/i,
-  /\b(?:the|your)\s+(?:(?:virtual|new|saved)\s+)*try[- ]on\s+(?:is\s+)?(?:now\s+|already\s+)?(?:running|underway|in\s+progress|being\s+generated)\b/i,
-  /\b(?:started|begun|launched)\s+(?:the|your)\s+(?:virtual\s+)?try[- ]on\b/i,
-  /\byour\s+(?:virtual\s+)?try[- ]on\s+(?:has\s+)?started\b/i,
-];
-
-/** Wording that reports the try-on did not start, could not start, or failed. */
-const NOT_STARTED_OR_FAILED_REPLY: readonly RegExp[] = [
-  /\b(?:did(?:n['’]?t| not)|does(?:n['’]?t| not)|has(?:n['’]?t| not)|have(?:n['’]?t| not)|had(?:n['’]?t| not)|was(?:n['’]?t| not)|were(?:n['’]?t| not)|is(?:n['’]?t| not)|are(?:n['’]?t| not)|could(?:n['’]?t| not)|cannot|can(?:['’]?t| not)|unable to|not able to|failed to|failure to|failed|failure|error|never|won['’]?t)\b[^.!?\n]{0,100}\b(?:start|started|begin|begun|run|launch|launched|generate|generated|generation|complete|completed|succeed|succeeded|work|worked|proceed|proceeded|go through)\b/i,
-  /\b(?:the|your)\s+(?:(?:virtual|new|saved)\s+)*try[- ]on\b[^.!?\n]{0,80}\b(?:did(?:n['’]?t| not)|has(?:n['’]?t| not)|was(?:n['’]?t| not)|was not|could(?:n['’]?t| not)|could not|failed|never|is not)\b/i,
-  /\b(?:no saved outfit|have no saved outfit|don['’]?t have a saved outfit|no outfit saved|without a saved outfit)\b/i,
-  /\bno\s+(?:try[- ]on|generation)\s+(?:was\s+|has\s+been\s+)?(?:started|created|run|generated|dispatched|charged)\b/i,
-  /\b(?:not|never)\s+(?:started|begun|launched|generated|charged|dispatched)\b/i,
-];
 
 /** Assert a post-decision reply carries none of the still-pending gate wording. */
 function expectNoStaleApprovalCopy(text: string, description: string): void {
-  for (const { label, pattern } of STALE_APPROVAL_COPY) {
-    expect(
-      pattern.test(text),
-      `${description}: the reply must not contain ${label} (observed ${JSON.stringify(text)})`,
-    ).toBe(false);
-  }
+  const { staleApprovalCopy } = classifyTryOnApprovalReply(text);
+  expect(
+    staleApprovalCopy,
+    `${description}: the reply must not contain still-pending approval or pre-decision cost wording `
+    + `(observed ${JSON.stringify(staleApprovalCopy)} in ${JSON.stringify(text)})`,
+  ).toEqual([]);
 }
 
-/** Assert a post-decision reply does not claim the try-on already started. */
+/** Assert a post-decision reply does not affirmatively claim the try-on already started. */
 function expectReplyDoesNotClaimTryOnStarted(text: string, description: string): void {
-  for (const pattern of TRY_ON_STARTED_CLAIMS) {
-    expect(
-      pattern.test(text),
-      `${description}: the reply must not claim the try-on already started (observed ${JSON.stringify(text)})`,
-    ).toBe(false);
-  }
+  const { startedClaims } = classifyTryOnApprovalReply(text);
+  expect(
+    startedClaims,
+    `${description}: the reply must not contain an affirmative, non-hedged claim that the try-on started `
+    + `(observed ${JSON.stringify(startedClaims)} in ${JSON.stringify(text)})`,
+  ).toEqual([]);
 }
 
 /**
- * Assert the visible reply reports that the try-on did not start or failed, never claims it
+ * Assert the visible reply reports that the try-on did not start or failed, never affirms it
  * started, and carries no upcoming-approval or pre-decision cost wording.
  */
 function expectReplyReportsTryOnNotStarted(text: string, description: string): void {
-  const normalized = normalizedRenderedText(text);
-  expect(normalized.length, `${description}: a visible final reply exists`).toBeGreaterThan(0);
-  expectReplyDoesNotClaimTryOnStarted(normalized, description);
-  expectNoStaleApprovalCopy(normalized, description);
+  const classification = classifyTryOnApprovalReply(text);
+  expect(classification.normalized.length, `${description}: a visible final reply exists`).toBeGreaterThan(0);
+  expectReplyDoesNotClaimTryOnStarted(text, description);
+  expectNoStaleApprovalCopy(text, description);
   expect(
-    NOT_STARTED_OR_FAILED_REPLY.some((pattern) => pattern.test(normalized)),
-    `${description}: the reply must report that the try-on did not start or failed (observed ${JSON.stringify(normalized)})`,
-  ).toBe(true);
+    classification.notStartedReports.length,
+    `${description}: the reply must contain an affirmative not-started or failed report `
+    + `(observed ${JSON.stringify(classification.notStartedReports)} in ${JSON.stringify(classification.normalized)})`,
+  ).toBeGreaterThan(0);
 }
 
-/** Assert the visible reply reports that the try-on started and has no stale gate wording. */
+/** Assert the visible reply affirms that the try-on started and has no stale gate wording. */
 function expectReplyReportsTryOnStarted(text: string, description: string): void {
-  const normalized = normalizedRenderedText(text);
-  expect(normalized.length, `${description}: a visible final reply exists`).toBeGreaterThan(0);
-  expectNoStaleApprovalCopy(normalized, description);
+  const classification = classifyTryOnApprovalReply(text);
+  expect(classification.normalized.length, `${description}: a visible final reply exists`).toBeGreaterThan(0);
+  expectNoStaleApprovalCopy(text, description);
   expect(
-    TRY_ON_STARTED_CLAIMS.some((pattern) => pattern.test(normalized)),
-    `${description}: the reply must report that the try-on started (observed ${JSON.stringify(normalized)})`,
-  ).toBe(true);
+    classification.startedClaims.length,
+    `${description}: the reply must contain an affirmative, non-hedged claim that the try-on started `
+    + `(observed ${JSON.stringify(classification.startedClaims)} in ${JSON.stringify(classification.normalized)})`,
+  ).toBeGreaterThan(0);
 }
 
 /**
