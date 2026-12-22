@@ -1,10 +1,8 @@
 import { expect } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
-import { readFile } from 'node:fs/promises';
 import {
   AgentWireFailure,
   outcomeTypeOf,
-  PENDING_ASSISTANT_REPLY_SLOT,
   statusOfTerminator,
   subagentFactsOf,
   type AguiEvent,
@@ -16,13 +14,15 @@ import {
 import { imageActivitiesOf, type ImageDescriptor } from './agent-chat-images.js';
 
 /**
- * The delegated `/stylist` turn's public evidence (#509).
+ * The delegated turn's public evidence (#509) in the summoned Stylist layer.
  *
  * The Client and the Agent stay black boxes. Every fact below is read from one of three
  * published surfaces: the AG-UI events the Agent wrote to the run's journal (also the live
- * stream), the official assistant-ui DOM the deployed `/stylist` Thread renders (through its
- * public `data-slot` hooks and accessible names), and the native browser download the official
- * `ExportMarkdown` action produces.
+ * stream), the official assistant-ui DOM the summoned layer's Thread renders (through its
+ * public `data-slot` hooks and accessible names), and the conversation-wide canonical history
+ * read. The #517 summoned layer's pre-#528 session composition renders no pending reply slot,
+ * BranchPicker, Refresh/Reload, Export or earlier-user Edit control; the DOM readers here count
+ * only the assistant message roots the session transcript actually renders.
  *
  * The focus is the ownership boundary that #509 introduced: one root-owned task call, one
  * attributed child run, one transport-only task result, and a task card whose nested transcript
@@ -542,9 +542,10 @@ export interface RootReplySnapshot {
  * fallbacks) and the reasoning disclosures, so a leaked child answer or a reasoning block can
  * never satisfy the root-reply text assertion.
  *
- * Only committed replies (`aui_assistant-message-root`) are read. The #508 I+B one-slot
- * pending reply renders under its distinct `aui_assistant-message-pending` root and is never
- * a committed reply: it is excluded from every count, text, task and image field here.
+ * Only `aui_assistant-message-root` assistant messages are read. In the #517 summoned layer's
+ * pre-#528 session transcript that includes the live, parked and settled replies; the
+ * delivered #508 I+B one-slot pending marker (`aui_assistant-message-pending`) is not rendered
+ * by that composition and is excluded from every count, text, task and image field here.
  */
 export async function renderedRootReplies(page: Page): Promise<readonly RootReplySnapshot[]> {
   return await page.evaluate(() => {
@@ -655,16 +656,6 @@ export async function renderedTopLevelReplyCount(page: Page): Promise<number> {
   return await page.locator('[data-slot="aui_assistant-message-root"][data-role="assistant"]').count();
 }
 
-/**
- * The distinct #508 I+B one-slot pending reply root (`aui_assistant-message-pending`).
- *
- * A pending reply position — ordinary, replacement or continuing — is never counted as a
- * committed reply root and carries no committed actions, BranchPicker or Refresh anchor.
- */
-export function pendingReplySlot(page: Page): Locator {
-  return page.locator(PENDING_ASSISTANT_REPLY_SLOT);
-}
-
 /** The live task-card containers in DOM order (each owns one official TaskCard). */
 export function delegatedTaskCards(page: Page): Locator {
   return page.locator('[data-slot="stylist-task"]');
@@ -734,58 +725,6 @@ export async function observedTaskCardStates(
     };
     return holder.__anywearE2ETaskStates ?? [];
   });
-}
-
-/**
- * Open the root reply's official More menu and read the Markdown export it downloads.
- *
- * `ActionBarPrimitive.ExportMarkdown` writes `aui.message.getCopyText()` (the message's own
- * top-level text parts) to a Blob download. Reading the real downloaded bytes is the root-copy
- * contract without any DOM test hook: child text nested in a tool-call part is excluded by the
- * official primitive, and a leaked child reply merged into the root message is not.
- */
-export async function exportRootReplyMarkdown(page: Page, replyIndex: number): Promise<string> {
-  const root = page.locator('[data-slot="aui_assistant-message-root"][data-role="assistant"]').nth(replyIndex);
-  await expect(root, 'the root reply exists before its Markdown export').toHaveCount(1);
-  await root.hover();
-  await root.getByRole('button', { name: 'More', exact: true }).click();
-  const item = page.getByText('Export as Markdown', { exact: true });
-  await expect(item, 'the official action bar More menu offers Export as Markdown').toBeVisible();
-  const [download] = await Promise.all([
-    page.waitForEvent('download'),
-    item.click(),
-  ]);
-  const path = await download.path();
-  if (path === null) throw new Error('the Markdown export produced no downloaded file');
-  return await readFile(path, 'utf8');
-}
-
-/**
- * Assert the root reply's exported Markdown includes the root-authored text once and excludes
- * every child-attributed text the live stream exposed.
- */
-export function expectExportRootOnly(
-  markdown: string,
-  input: { readonly rootText: string; readonly childTexts: readonly { readonly raw: string; readonly rendered: string }[] },
-  where: string,
-): void {
-  const normalizedExport = normalizeTranscriptWhitespace(
-    assistantMarkdownAsRenderedText(markdown),
-  );
-  expect(normalizedExport, `${where}: the export contains the root-authored reply text`)
-    .toContain(input.rootText);
-  const firstSentence = input.rootText.split(' ').slice(0, 6).join(' ');
-  if (firstSentence.length >= 12) {
-    expect(normalizedExport.split(firstSentence).length - 1, `${where}: the root text appears once in the export`)
-      .toBe(1);
-  }
-  for (const child of input.childTexts) {
-    const rendered = child.rendered.length > 0 ? child.rendered : normalizeTranscriptWhitespace(child.raw);
-    const needle = rendered.split(' ').slice(0, 12).join(' ');
-    if (needle.length < 12) continue;
-    expect(normalizedExport, `${where}: the exported root reply excludes child-attributed text`)
-      .not.toContain(needle);
-  }
 }
 
 /** The rendered assistant text of one history run, joined per entry the same way the UI joins them. */

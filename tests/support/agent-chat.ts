@@ -70,12 +70,12 @@ export const APPROVAL_RESPONSE_SCHEMA = Object.freeze({
 export const KEEPALIVE_COMMENT = 'anywear-keepalive';
 
 /**
- * The distinct root of the one-slot pending reply (#508 I+B).
+ * The distinct root of the delivered #508 I+B one-slot pending reply.
  *
- * A pending reply is a reply position, not a committed reply: its root is
- * `aui_assistant-message-pending`, never `aui_assistant-message-root`, and every committed
- * count, action bar, BranchPicker and Refresh anchor excludes it. Readers that look for a
- * committed reply root (`aui_assistant-message-root`) therefore never count it.
+ * The #517 summoned layer's pre-#528 session transcript renders live, parked and settled
+ * assistant replies as `aui_assistant-message-root` and does not render this marker. The
+ * selector survives because `renderedAssistantTranscript` reads both shapes and the delivered
+ * `/stylist` route still uses the pending slot until the Client rollout replaces it.
  */
 export const PENDING_ASSISTANT_REPLY_SLOT = '[data-slot="aui_assistant-message-pending"]';
 
@@ -636,13 +636,14 @@ export function expectedAssistantTranscript(input: {
  * Read the deployed Thread's rendered assistant messages in DOM order as the same stable
  * signature as {@link expectedAssistantTranscript}.
  *
- * The rendered DOM includes the #508 I+B one-slot pending reply
- * (`aui_assistant-message-pending`) at its reply position: a cold rebuild paints the parked
- * current run there while canonical history holds only prior runs. This transcript reader
- * therefore includes that pending slot (in DOM order, after the committed prefix) so the
- * rebuilt transcript can be compared with prior history plus the parked snapshot. It is not a
- * committed reply root — the committed reply readers (`renderedRootReplies`,
- * `renderedTopLevelReplyCount`) still select only `aui_assistant-message-root`.
+ * The reader accepts both the delivered #508 I+B one-slot pending reply
+ * (`aui_assistant-message-pending`) and the #517 summoned layer's pre-#528 session transcript,
+ * which renders the live/parked/settled assistant reply as
+ * `aui_assistant-message-root`. In DOM order the reader therefore covers either the parked
+ * pending slot after the committed prefix or the session's own root, so the rebuilt transcript
+ * can be compared with prior history plus the parked snapshot. The committed reply readers
+ * (`renderedRootReplies`, `renderedTopLevelReplyCount`) still select only
+ * `aui_assistant-message-root`.
  *
  * Prose comes only from the official Markdown renderer's `.aui-md` wrappers via the browser's
  * rendered `innerText`, so paragraph/emphasis markup follows the display output. Tool identity

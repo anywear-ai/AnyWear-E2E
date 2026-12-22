@@ -6,7 +6,7 @@ import {
 } from './agent-chat.js';
 
 /**
- * The image-chat vocabulary shared by the deployed /stylist scenes (#500).
+ * The image-chat vocabulary shared by the deployed Stylist layer scenes (#500).
  *
  * The Agent, Service and Client remain black boxes: these helpers read only the
  * published AG-UI messages and activities, the owner-scoped conversation
