@@ -3187,6 +3187,12 @@ test.describe('Stylist chat Deny starts no try-on and reports it did not start @
         .toContainText('denied', { timeout: AGENT_DECISION_WAIT_MS });
       await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the denied gate leaves no open approval controls')
         .toHaveCount(0);
+      const deniedReceiptOutcomes = await page.locator('[data-slot="tool-fallback-approval-receipt"]')
+        .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-outcome') ?? ''));
+      expect(
+        deniedReceiptOutcomes.every((outcome) => outcome === 'refused'),
+        'any retained official approval receipt records the historical Deny decision',
+      ).toBe(true);
       const deniedReplyRoot = assistantReplyRoot(page, 0);
       await expect(deniedReplyRoot.getByRole('button', { name: ALLOW_LABEL, exact: true }),
         'the settled denied reply offers no Allow control').toHaveCount(0);
@@ -3388,6 +3394,12 @@ test.describe('Stylist chat approved error reports no saved outfit with no effec
         .toContainText('no saved outfit', { timeout: AGENT_DECISION_WAIT_MS });
       await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the approved gate settles with no open approval controls')
         .toHaveCount(0);
+      const approvedReceiptOutcomes = await page.locator('[data-slot="tool-fallback-approval-receipt"]')
+        .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-outcome') ?? ''));
+      expect(
+        approvedReceiptOutcomes.every((outcome) => outcome === 'allowed'),
+        'any retained official approval receipt records the historical Allow decision',
+      ).toBe(true);
       const failedReplyRoot = assistantReplyRoot(page, 0);
       await expect(failedReplyRoot.getByRole('button', { name: ALLOW_LABEL, exact: true }),
         'the settled approved-error reply offers no Allow control').toHaveCount(0);
