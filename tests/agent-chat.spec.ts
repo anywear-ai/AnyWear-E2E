@@ -5759,11 +5759,14 @@ test.describe('Chat sessions share one account conversation across signed-in con
       await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
       const dialog = page.getByRole('dialog');
       await expect(dialog, 'row Delete opens the official confirmation Dialog').toBeVisible();
-      await expect(dialog).toContainText(`Delete “${SESSION_RENAMED_TITLE}”?`);
-      await expect(dialog).toContainText('Messages and reply history will be removed from AnyWear\'s chat records.');
-      await expect(dialog).toContainText('Uploaded images, wardrobe items and actions that already completed are not deleted or undone.');
-      await expect(dialog).toContainText('Limited internal safety and audit records may be kept.');
-      await expect(dialog).toContainText('If cleanup does not finish, a notice with Retry will appear in Chats.');
+      await expect(dialog).toContainText('Delete this chat?');
+      await expect(dialog).toContainText(
+        `“${SESSION_RENAMED_TITLE}” will be removed from your chats on all your signed-in devices and can’t be reopened.`,
+      );
+      await expect(dialog).toContainText(
+        'Messages and reply history are removed from AnyWear’s chat records. Limited internal safety and audit records may be kept. Uploaded images, wardrobe items and actions that already completed are not deleted or undone.',
+      );
+      await expect(dialog).toContainText('If cleanup doesn’t finish, a notice with Retry will appear in Chats.');
       await expect(dialog).not.toContainText('permanently erased');
       await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
       await expect(dialog).toHaveCount(0);
