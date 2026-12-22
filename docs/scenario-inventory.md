@@ -285,7 +285,7 @@ They run in one file under `test.describe.configure({ mode: 'serial' })` because
 service runs `desiredCount: 1` and the recovery scene's stop takes the whole agent down for
 about a minute: the destructive stop never overlaps another agent scenario, and no other
 `@regression` scenario touches `/chat`. The three #527 visible-reply checks share the
-Playwright-free clause-scoped classifier in `tests/support/approval-reply-copy.ts`, whose
+Playwright-free sentence-scoped classifier in `tests/support/approval-reply-copy.ts`, whose
 affirmative-success, negated, uncertain/hedged and truthful not-started/failure classes are
 pinned offline by `scripts/approval-reply-copy.test.mjs`; the classifier distinguishes an
 affirmative claim from a negated, uncertain or hypothetical mention, and a real failure report

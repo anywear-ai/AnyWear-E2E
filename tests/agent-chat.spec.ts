@@ -1566,6 +1566,11 @@ function expectReplyReportsTryOnStarted(text: string, description: string): void
   expect(classification.normalized.length, `${description}: a visible final reply exists`).toBeGreaterThan(0);
   expectNoStaleApprovalCopy(text, description);
   expect(
+    classification.notStartedReports,
+    `${description}: a truthful success reply must not also report a failed or not-started try-on `
+    + `(observed ${JSON.stringify(classification.notStartedReports)} in ${JSON.stringify(classification.normalized)})`,
+  ).toEqual([]);
+  expect(
     classification.startedClaims.length,
     `${description}: the reply must contain an affirmative, non-hedged claim that the try-on started `
     + `(observed ${JSON.stringify(classification.startedClaims)} in ${JSON.stringify(classification.normalized)})`,
