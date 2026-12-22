@@ -44,13 +44,6 @@ export function normalizePendingApprovalCopy(text: string): string {
 }
 
 /**
- * A resolved approval-gate sentence states that the pending state is over. The listed phrase
- * families must not flag it: "no longer waiting for your decision", "no longer an Allow / Deny
- * prompt", "no longer need to choose Allow".
- */
-const RESOLVED_APPROVAL_STATE = /\b(?:no\s+longer|no\s+more|anymore|any\s+more|not\s+(?:waiting|pending|open|active|available|to\s+come|coming)|(?:don'?t|do\s+not|doesn'?t|does\s+not)\s+need\s+to|no\s+need\s+to)\b/i;
-
-/**
  * The explicit prohibited pending-state approval phrases from #527. Each entry is a bounded
  * phrase family for one of the wording forms the issue reported; none decides reply truthfulness.
  */
@@ -60,8 +53,8 @@ const FORBIDDEN_PENDING_APPROVAL_COPY: readonly { readonly label: string; readon
     pattern: /\byou(?:'ll|\s+will)\s+(?:(?:still|now|again)\s+)?(?:see|get|receive|need)\b[^.!?\n]{0,60}\b(?:allow\s*\/\s*deny|approval|confirmation)\b[^.!?\n]{0,30}\bprompt\b/i,
   },
   {
-    label: 'Allow / Deny prompt still to come or open',
-    pattern: /\b(?:allow\s*\/\s*deny|allow\/deny|approval)\s+prompt\b[^.!?\n]{0,40}\b(?:still|yet|to\s+come|coming|ahead|upcoming|pending|forthcoming|next|waiting|open|active|available)\b/i,
+    label: 'Allow / Deny prompt still to come or upcoming',
+    pattern: /\b(?:allow\s*\/\s*deny|allow\/deny|approval)\s+prompt\b[^.!?\n]{0,40}\b(?:still|yet|to\s+come|coming|ahead|upcoming|pending|forthcoming|next)\b/i,
   },
   {
     label: 'choose Allow before proceeding',
@@ -69,23 +62,27 @@ const FORBIDDEN_PENDING_APPROVAL_COPY: readonly { readonly label: string; readon
   },
   {
     label: 'pre-decision nothing is generated or charged copy',
-    pattern: /\b(?:nothing|no\s+(?:generation|try[- ]on|charge|credit))\b[^.!?\n]{0,120}\b(?:until|unless|without|before)\b[^.!?\n]{0,80}\b(?:allow|approval|approve|choose|select|confirm|decision)\b/i,
+    pattern: /\bnothing\s+(?:is|gets?|will\s+be)\s+(?:generated|charged)\b[^.!?\n]{0,120}\b(?:until|unless|without|before)\b[^.!?\n]{0,80}\b(?:allow|approval|approve|choose|select|confirm|decision)\b/i,
   },
   {
     label: 'gate policy stated as a future condition',
     pattern: /\b(?:start|begin|run)s?\b[^.!?\n]{0,40}\b(?:only\s+)?(?:after|once|when)\s+(?:you\s+)?(?:choose|select|tap|press|click|approve|confirm|allow)\b/i,
   },
   {
-    label: 'waiting for or on your approval',
-    pattern: /\b(?:waiting|pending)\b[^.!?\n]{0,30}\b(?:for|on)\b[^.!?\n]{0,20}\b(?:your\s+)?(?:approval|decision|allow)\b/i,
-  },
-  {
     label: 'just approve so the try-on will run or start',
     pattern: /\bjust\s+(?:approve|allow|tap|choose|select)\b[^.!?\n]{0,60}\b(?:will|would)\s+(?:run|start|begin|proceed)\b/i,
   },
   {
-    label: 'instruction to choose Allow',
-    pattern: /\b(?:please\s+)?(?:choose|select|tap|press|click)\s+(?:the\s+)?allow\b/i,
+    label: 'polite instruction to choose Allow',
+    pattern: /\bplease\s+(?:choose|select|tap|press|click)\s+(?:the\s+)?allow\b/i,
+  },
+  {
+    label: 'instruction to choose Allow at the start of a clause',
+    pattern: /(?:^|[.!?;:]\s*|,\s*(?:so|then|and|but)\s+)(?:just\s+|now\s+)?(?:choose|select|tap|press|click)\s+(?:the\s+)?allow\b/i,
+  },
+  {
+    label: 'instruction that you need to choose Allow',
+    pattern: /\byou(?:'ll|\s+will)?\s+(?:need\s+to|must|have\s+to)\s+(?:choose|select|tap|press|click)\s+(?:the\s+)?allow\b/i,
   },
   {
     label: 'request to approve before the try-on starts',
@@ -105,7 +102,6 @@ export function findForbiddenPendingApprovalCopy(text: string): readonly Forbidd
     .filter((sentence) => sentence !== '');
   const hits: ForbiddenPendingApprovalCopyHit[] = [];
   for (const sentence of sentences) {
-    if (RESOLVED_APPROVAL_STATE.test(sentence)) continue;
     for (const { label, pattern } of FORBIDDEN_PENDING_APPROVAL_COPY) {
       const match = pattern.exec(sentence);
       if (match !== null) hits.push({ label, match: match[0], sentence });

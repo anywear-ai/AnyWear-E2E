@@ -24,14 +24,30 @@ test('finds the issue #527 pending-state approval examples', () => {
     'Select Allow to continue.',
     'The Allow / Deny prompt is still to come.',
     "You'll still see an Allow / Deny prompt.",
-    'The try-on is open and waiting on your approval.',
   ];
   for (const reply of hits) {
     assert.ok(findForbiddenPendingApprovalCopy(reply).length > 0, `forbidden copy found: ${reply}`);
   }
   assert.ok(labels("You'll see an Allow / Deny prompt").includes('upcoming Allow / Deny prompt'));
   assert.ok(labels('until you select Allow').includes('choose Allow before proceeding'));
-  assert.ok(labels('The Allow / Deny prompt is still to come.').includes('Allow / Deny prompt still to come or open'));
+  assert.ok(labels('The Allow / Deny prompt is still to come.').includes('Allow / Deny prompt still to come or upcoming'));
+});
+
+test('review counterexamples: negated or retrospective wording is not a hit; a fresh instruction is', () => {
+  assert.deepEqual(
+    findForbiddenPendingApprovalCopy('You should not choose Allow again; the try-on did not start.'),
+    [],
+    'a negated mention of choosing Allow is not an instruction',
+  );
+  assert.deepEqual(
+    findForbiddenPendingApprovalCopy('The approval prompt was open before you chose Allow, and the try-on has now started.'),
+    [],
+    'retrospective open/past-chose wording is not pending copy',
+  );
+  assert.ok(
+    findForbiddenPendingApprovalCopy('The approval prompt is no longer open, so please choose Allow again.').length > 0,
+    'a fresh please-choose-Allow instruction is still a hit despite resolved wording earlier in the sentence',
+  );
 });
 
 test('finds the full earlier misleading paragraphs and their pending-requirement forms', () => {

@@ -285,10 +285,14 @@ They run in one file under `test.describe.configure({ mode: 'serial' })` because
 service runs `desiredCount: 1` and the recovery scene's stop takes the whole agent down for
 about a minute: the destructive stop never overlaps another agent scenario, and no other
 `@regression` scenario touches `/chat`. The #527 scenes use the Playwright-free forbidden-copy
-guard in `tests/support/pending-approval-copy.ts`: a small explicit list of the still-pending
-approval phrases from #527 (for example `You'll see an Allow / Deny prompt`, `until you choose
-Allow`, and pre-decision cost wording), with exact hits and resolved-state/ordinary non-hits
-pinned offline by `scripts/pending-approval-copy.test.mjs`. The guard is not a truthfulness,
+guard in `tests/support/pending-approval-copy.ts`: a small explicit list of literal or tightly
+bounded still-pending approval phrase forms from #527 (for example `You'll see an Allow / Deny
+prompt`, `until you choose Allow`, and pre-decision “nothing is generated or charged” wording).
+An actual instruction to choose/select Allow is matched only in bounded instruction forms (for
+example `please choose Allow`), not on any bare occurrence; retrospective open/past-chose and
+negated mentions are not hits, while a fresh instruction after resolved wording is still a hit.
+Exact hits, those counterexamples, resolved-state and ordinary non-hits are pinned offline by
+`scripts/pending-approval-copy.test.mjs`. The guard is not a truthfulness,
 success or not-started classifier; absence of those listed phrases is not evidence of truthful
 wording. Each of the four real-model scenes — the existing Allow success + parked reload scene,
 Deny, the approved error and contaminated history — attaches JSON wording evidence to the
