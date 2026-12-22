@@ -5479,28 +5479,6 @@ async function listChatThreads(
   return threads;
 }
 
-async function listChatDeletions(
-  page: Page,
-  serviceUrl: string,
-  headers: Record<string, string>,
-): Promise<ChatDeletionReceipt[]> {
-  const response = await page.request.get(agentURLOf(serviceUrl, '/deletions?limit=50'), {
-    headers: { ...headers, Accept: 'application/json' },
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  expect(response.status(), 'GET /chat/deletions must list the signed-in account unresolved receipts').toBe(200);
-  const body: unknown = await response.json();
-  if (!recordOf(body) || !Array.isArray(body.deletions)) {
-    throw new Error('GET /chat/deletions answered a malformed receipt page');
-  }
-  const receipts = body.deletions as ChatDeletionReceipt[];
-  expect(
-    receipts.every((receipt) => recordOf(receipt) && typeof receipt.thread_id === 'string' && recordOf(receipt.cleanup)),
-    'every GET /chat/deletions receipt carries a thread_id and a cleanup object',
-  ).toBe(true);
-  return receipts;
-}
-
 async function expectDeletedThreadNotFound(
   page: Page,
   serviceUrl: string,
@@ -5607,7 +5585,7 @@ test.describe('Chat sessions share one account conversation across signed-in con
       expect(thread.title.length, 'the automatic title is non-empty').toBeGreaterThan(0);
       const initialTitle = thread.title;
       await expect(
-        page.locator('[data-slot="conversation-title"]'),
+        stylistLayer(page).getByRole('heading', { name: initialTitle, level: 3, exact: true }),
         'the first context shows the admitted conversation title',
       ).toHaveText(initialTitle, { timeout: SESSION_UI_WAIT_MS });
       const pageOneChats = page.getByRole('list', { name: 'Chats' });
@@ -5631,7 +5609,7 @@ test.describe('Chat sessions share one account conversation across signed-in con
         'the second signed-in context lists the same newly admitted conversation',
       ).toHaveCount(1, { timeout: SESSION_UI_WAIT_MS });
       await expect(
-        secondPage.locator('[data-slot="conversation-title"]'),
+        stylistLayer(secondPage).getByRole('heading', { name: initialTitle, level: 3, exact: true }),
         'the second context selects the shared conversation',
       ).toHaveText(initialTitle, { timeout: SESSION_UI_WAIT_MS });
       await expect.poll(
@@ -5675,7 +5653,7 @@ test.describe('Chat sessions share one account conversation across signed-in con
         },
       });
       await expect(
-        page.locator('[data-slot="conversation-title"]'),
+        stylistLayer(page).getByRole('heading', { name: SESSION_RENAMED_TITLE, level: 3, exact: true }),
         'the first context paints the manual title',
       ).toHaveText(SESSION_RENAMED_TITLE, { timeout: SESSION_UI_WAIT_MS });
       await expect(
@@ -5701,7 +5679,7 @@ test.describe('Chat sessions share one account conversation across signed-in con
       await expect(secondChats.getByRole('button', { name: initialTitle, exact: true })).toHaveCount(0);
       await secondChats.getByRole('button', { name: SESSION_RENAMED_TITLE, exact: true }).click();
       await expect(
-        secondPage.locator('[data-slot="conversation-title"]'),
+        stylistLayer(secondPage).getByRole('heading', { name: SESSION_RENAMED_TITLE, level: 3, exact: true }),
         'selecting the renamed row re-reads the detail and shows the new title',
       ).toHaveText(SESSION_RENAMED_TITLE, { timeout: SESSION_UI_WAIT_MS });
       await expect.poll(
@@ -5790,25 +5768,70 @@ test.describe('Chat sessions share one account conversation across signed-in con
         `/runs/${encodeURIComponent(runId)}/events?after_seq=0`,
       );
 
-      // ---- The cleanup footer states only what the owner receipt currently says. -------------
+      // ---- The cleanup footer renders the exact owner receipt response the Client read. --------
       const cleanupIssuesButton = page.getByRole('button', { name: 'Cleanup issues', exact: true });
       await expect(cleanupIssuesButton).toBeVisible();
+      const cleanupRead = page.waitForResponse(
+        agentResponseMatcher(agentOrigin, { method: 'GET', path: '/chat/deletions' }),
+        { timeout: SESSION_UI_WAIT_MS },
+      );
       await cleanupIssuesButton.click();
+      const cleanupResponse = await cleanupRead;
+      expect(cleanupResponse.status(), 'the Cleanup issues footer reads the owner receipt list').toBe(200);
+      const cleanupBody: unknown = await cleanupResponse.json();
+      if (!recordOf(cleanupBody) || !Array.isArray(cleanupBody.deletions)) {
+        throw new Error('GET /chat/deletions answered a malformed receipt page');
+      }
+      const cleanupReceipts = cleanupBody.deletions as ChatDeletionReceipt[];
+      expect(
+        cleanupReceipts.every((receipt) => recordOf(receipt) && typeof receipt.thread_id === 'string'
+          && recordOf(receipt.cleanup)),
+        'every GET /chat/deletions receipt carries a thread_id and a cleanup object',
+      ).toBe(true);
       await expect(cleanupIssuesButton).toHaveAttribute('aria-expanded', 'true');
-      await expect.poll(async () => {
-        const receipts = await listChatDeletions(page, serviceUrl, headers);
-        const receipt = receipts.find((candidate) => candidate.thread_id === threadId);
+      const cleanupReceipt = cleanupReceipts.find((candidate) => candidate.thread_id === threadId);
+      if (cleanupReceipt === undefined) {
+        await expect(
+          page.getByText('No cleanup issues', { exact: true }),
+          'the footer renders no issue when the response the UI read listed no unresolved receipt',
+        ).toBeVisible({ timeout: SESSION_UI_WAIT_MS });
+        await expect(
+          page.locator('[data-slot="cleanup-receipt"]'),
+          'no cleanup receipt row is rendered for that empty UI response',
+        ).toHaveCount(0);
+      } else {
+        expect(
+          ['pending_cleanup', 'waiting_retention', 'failed'],
+          'GET /chat/deletions lists only unresolved receipts',
+        ).toContain(cleanupReceipt.cleanup.state);
+        expect(
+          cleanupReceipt.cleanup.retryable,
+          'the owner receipt marks only a failed cleanup retryable',
+        ).toBe(cleanupReceipt.cleanup.state === 'failed');
         const shown = page.locator('[data-slot="cleanup-receipt"]');
-        if (receipt === undefined) {
-          return await shown.count() === 0
-            && await page.getByText('No cleanup issues', { exact: true }).isVisible().catch(() => false);
-        }
-        if (await shown.count() !== 1) return false;
+        await expect(
+          shown,
+          'the footer renders the one unresolved receipt from the exact response the UI read',
+        ).toHaveCount(1, { timeout: SESSION_UI_WAIT_MS });
         const text = (await shown.first().innerText()).replace(/\s+/g, ' ');
-        const retry = await shown.first().getByRole('button', { name: 'Retry cleanup', exact: true }).count();
-        return text.includes(cleanupLabelFor(receipt.cleanup.state))
-          && retry === (receipt.cleanup.state === 'failed' && receipt.cleanup.retryable ? 1 : 0);
-      }, { timeout: SESSION_UI_WAIT_MS, intervals: [250, 500, 1_000, 2_000] }).toBe(true);
+        expect(text, 'the cleanup receipt names the deleted chat').toContain('Deleted chat');
+        expect(
+          text,
+          'the cleanup receipt renders the state from the exact response the UI read',
+        ).toContain(cleanupLabelFor(cleanupReceipt.cleanup.state));
+        const retry = shown.first().getByRole('button', { name: 'Retry cleanup', exact: true });
+        if (cleanupReceipt.cleanup.state === 'failed' && cleanupReceipt.cleanup.retryable) {
+          await expect(
+            retry,
+            'a failed retryable receipt exposes Retry cleanup',
+          ).toBeVisible({ timeout: SESSION_UI_WAIT_MS });
+        } else {
+          await expect(
+            retry,
+            'only a failed retryable receipt exposes Retry cleanup',
+          ).toHaveCount(0);
+        }
+      }
 
       // ---- The attachment and wardrobe item survive the conversation deletion. ----------------
       const wardrobeAfter = await page.request.get(`${serviceUrl}/wardrobe/items/${garment.id}`, { headers });
