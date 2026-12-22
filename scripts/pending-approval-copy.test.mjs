@@ -50,6 +50,19 @@ test('review counterexamples: negated or retrospective wording is not a hit; a f
   );
 });
 
+test('resolved-state approval wording is not mistaken for a pending requirement', () => {
+  const replies = [
+    'The approval prompt is no longer pending; the try-on has started.',
+    'The approval prompt is not pending anymore; the try-on has started.',
+    'You no longer need to choose Allow before the try-on starts.',
+    'There is no longer any need to approve before the try-on starts.',
+    'You no longer need to just approve it; it will run automatically.',
+  ];
+  for (const reply of replies) {
+    assert.deepEqual(findForbiddenPendingApprovalCopy(reply), [], `resolved wording is not flagged: ${reply}`);
+  }
+});
+
 test('finds the full earlier misleading paragraphs and their pending-requirement forms', () => {
   const replies = [
     "Yes — I've opened the try-on for your newest saved outfit. You'll see an **Allow / Deny** prompt; nothing is generated or charged until you choose **Allow**. Just approve it and the try-on will run.",

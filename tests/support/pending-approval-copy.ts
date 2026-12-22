@@ -54,7 +54,7 @@ const FORBIDDEN_PENDING_APPROVAL_COPY: readonly { readonly label: string; readon
   },
   {
     label: 'Allow / Deny prompt still to come or upcoming',
-    pattern: /\b(?:allow\s*\/\s*deny|allow\/deny|approval)\s+prompt\b[^.!?\n]{0,40}\b(?:still|yet|to\s+come|coming|ahead|upcoming|pending|forthcoming|next)\b/i,
+    pattern: /\b(?:allow\s*\/\s*deny|allow\/deny|approval)\s+prompt\b[^.!?\n]{0,40}\b(?:still|yet|to\s+come|coming|ahead|upcoming|forthcoming|next)\b/i,
   },
   {
     label: 'choose Allow before proceeding',
@@ -69,8 +69,8 @@ const FORBIDDEN_PENDING_APPROVAL_COPY: readonly { readonly label: string; readon
     pattern: /\b(?:start|begin|run)s?\b[^.!?\n]{0,40}\b(?:only\s+)?(?:after|once|when)\s+(?:you\s+)?(?:choose|select|tap|press|click|approve|confirm|allow)\b/i,
   },
   {
-    label: 'just approve so the try-on will run or start',
-    pattern: /\bjust\s+(?:approve|allow|tap|choose|select)\b[^.!?\n]{0,60}\b(?:will|would)\s+(?:run|start|begin|proceed)\b/i,
+    label: 'just approve at the start of a clause so the try-on will run or start',
+    pattern: /(?:^|[.!?;:]\s*|,\s*(?:so|then|and|but)\s+)(?:please\s+)?just\s+(?:approve|allow|tap|choose|select)\b[^.!?\n]{0,60}\b(?:will|would)\s+(?:run|start|begin|proceed)\b/i,
   },
   {
     label: 'polite instruction to choose Allow',
@@ -86,11 +86,11 @@ const FORBIDDEN_PENDING_APPROVAL_COPY: readonly { readonly label: string; readon
   },
   {
     label: 'request to approve before the try-on starts',
-    pattern: /\b(?:please\s+|you(?:'ll|\s+will)\s+need\s+to\s+|you\s+need\s+to\s+|you\s+must\s+|you\s+have\s+to\s+|just\s+)?(?:approve|allow)\b[^.!?\n]{0,80}?\b(?:before|until)\b[^.!?\n]{0,50}?\b(?:starts?|begins?|runs?|can\s+(?:start|begin|run|proceed)|will\s+(?:start|begin|run|proceed))\b/i,
+    pattern: /(?:^|[.!?;:]\s*|,\s*(?:so|then|and|but)\s+)(?:please\s+|just\s+|you(?:'ll|\s+will)?\s+(?:need\s+to|must|have\s+to)\s+)?(?:approve|allow)\b[^.!?\n]{0,80}?\b(?:before|until)\b[^.!?\n]{0,50}?\b(?:starts?|begins?|runs?|can\s+(?:start|begin|run|proceed)|will\s+(?:start|begin|run|proceed))\b/i,
   },
   {
     label: 'request to approve so the try-on can start',
-    pattern: /\b(?:please\s+|you(?:'ll|\s+will)\s+need\s+to\s+|you\s+need\s+to\s+|you\s+must\s+|just\s+)?(?:approve|allow)\b[^.!?\n]{0,60}?\bso\s+(?:it|the\s+(?:try[- ]on|generation|look))\s+can\s+(?:start|begin|run|proceed)\b/i,
+    pattern: /(?:^|[.!?;:]\s*|,\s*(?:so|then|and|but)\s+)(?:please\s+|just\s+|you(?:'ll|\s+will)?\s+(?:need\s+to|must|have\s+to)\s+)?(?:approve|allow)\b[^.!?\n]{0,60}?\bso\s+(?:it|the\s+(?:try[- ]on|generation|look))\s+can\s+(?:start|begin|run|proceed)\b/i,
   },
 ];
 
