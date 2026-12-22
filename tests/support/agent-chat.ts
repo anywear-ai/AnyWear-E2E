@@ -1313,6 +1313,89 @@ export async function postRunAgentInput(
   return response.status();
 }
 
+/**
+ * One message of the synthetic opening transcript a direct new-thread run may carry.
+ *
+ * A brand-new AG-UI thread has no durable branch yet, and the deployed Agent's new-turn
+ * contract admits its opening transcript from the public `RunAgentInput.messages`. The
+ * synthetic history this suite seeds is therefore sent through the same public route the
+ * browser uses, with the ids AG-UI requires; it is never written to a database directly.
+ */
+export interface RunAgentInputSeedMessage {
+  readonly id: string;
+  readonly role: 'user' | 'assistant';
+  readonly content: string;
+}
+
+/**
+ * One complete direct `RunAgentInput` for `POST /chat`: the fields AG-UI requires
+ * (`threadId`, `runId`, `messages`) plus an optional approval resume and forwarded props.
+ */
+export interface DirectRunAgentInputBody {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly messages: readonly RunAgentInputSeedMessage[];
+  readonly resume?: readonly ResumeEntry[];
+  readonly forwardedProps?: Record<string, unknown>;
+}
+
+/** One direct `POST /chat` answer: its HTTP status, raw body, parsed stream and request body. */
+export interface DirectChatTurn {
+  readonly status: number;
+  readonly body: string;
+  readonly stream: ChatStream;
+  readonly requestBody: DirectRunAgentInputBody;
+}
+
+/**
+ * Post one complete AG-UI `RunAgentInput` and read the finite stream it answers.
+ *
+ * Unlike `postRunAgentInput` (the bounded wake whose body this helper does not read), this
+ * helper returns the parsed stream, so a direct new-thread approval scenario can read the
+ * interrupt id and the real final reply from the same public wire the browser receives. A
+ * non-200 answer or an unreadable stream is a named failure; every wait is bounded by the
+ * supplied timeout. The run's own journal and canonical history reads remain the durable
+ * record the caller polls.
+ */
+export async function postRunAgentInputTurn(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  body: DirectRunAgentInputBody,
+  description: string,
+  timeoutMs = AGENT_RUN_TERMINAL_WAIT_MS,
+): Promise<DirectChatTurn> {
+  const url = agentURLOf(serviceUrl, '');
+  const response = await request.post(url, {
+    headers: { ...headers, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+    data: JSON.stringify(body),
+    timeout: timeoutMs,
+  });
+  const status = response.status();
+  let raw: string;
+  try {
+    raw = await response.text();
+  } catch (error) {
+    throw new AgentWireFailure(`${description}: the direct POST /chat body could not be read (${messageOf(error)})`);
+  }
+  if (status !== 200) {
+    throw new AgentWaitFailure(
+      `${description}: the direct POST /chat answered HTTP ${status} instead of a stream `
+      + `(body ${raw.slice(0, 400)})`,
+    );
+  }
+  let stream: ChatStream;
+  try {
+    stream = chatStreamOf(raw);
+  } catch (error) {
+    if (error instanceof AgentWireFailure) throw error;
+    throw new AgentWireFailure(
+      `${description}: the direct POST /chat stream could not be parsed (${messageOf(error)})`,
+    );
+  }
+  return { status, body: raw, stream, requestBody: body };
+}
+
 // ---------------------------------------------------------------------------------------------
 // The bounded waits.
 // ---------------------------------------------------------------------------------------------

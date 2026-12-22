@@ -68,8 +68,10 @@ import {
   outcomeTypeOf,
   postDeletedApprovalDecision,
   postRunAgentInput,
+  postRunAgentInputTurn,
   protocolRunsOf,
   readAgentRunPage,
+  readPendingApprovals,
   renderedAssistantTranscript,
   readChatStreamBody,
   resumeOfRunInput,
@@ -127,6 +129,7 @@ import {
 import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
 import { rootFigureLoadState } from './support/root-figure-load.js';
 import { showWardrobeImagePrompt } from './support/show-wardrobe-prompt.js';
+import { findForbiddenPendingApprovalCopy } from './support/pending-approval-copy.js';
 import {
   wardrobeImageCaption,
   wardrobeImageName,
@@ -136,11 +139,15 @@ import {
 /**
  * The chat agent inside the Beta release gate, on the AG-UI wire (#460).
  *
- * Four deployed scenes prove the claims the gate makes about the stylist chat surface: one
- * approval executes exactly one effect, an agent task killed mid-run recovers with no second
- * effect, a tool call the deployed Service refuses ends the run as a recorded tool failure
- * with no effect, and images travel in both directions through the official composer, the
- * approval-gated wardrobe copy, the wardrobe-image activity and the conversation-wide history.
+ * The deployed scenes prove the deterministic claims the gate makes about the stylist chat
+ * surface: one approval executes exactly one effect, a denied try-on executes no effect, an
+ * approved attempt that returns a tool error has no effect, an agent task killed mid-run
+ * recovers with no second effect, a tool call the deployed Service refuses ends the run as a
+ * recorded tool failure with no effect, and images travel in both directions through the
+ * official composer, the approval-gated wardrobe copy, the wardrobe-image activity and the
+ * conversation-wide history. The four #527 scenes capture the real model's pending prose, parked
+ * snapshot/gate facts and complete final committed root reply as JSON wording evidence for the
+ * OPEN Acceptance wording review; no Development oracle classifies that wording.
  * They drive the deployed Client (`/stylist`: the official assistant-ui `Thread`
  * with its `Message input`/`Send message` composer, and the official `ToolFallback` approval
  * gate with its `Allow`/`Deny` controls and, once the continuation settles, its `Used tool`
@@ -189,7 +196,8 @@ import {
  * Why one file with `mode: 'serial'`: the agent service runs `desiredCount: 1`, so the recovery
  * scene takes the whole agent down for about a minute. The destructive stop must never overlap
  * another agent scenario, and no other `@regression` scenario touches `/chat`. Within the file
- * the approval scene runs first, then the kill, then the refused call, then the image-chat scene.
+ * the approval scene runs first, then the kill, then the refused call and the three #527
+ * real-model wording-evidence scenes, then the image-chat scene and the delegated-reply scenes.
  *
  * Every wait is a bounded `expect.poll` that states the behaviour it outlasts, never a latency
  * assertion. Every missing precondition — an unreadable agent health, an ungranted
@@ -212,6 +220,29 @@ const uploadFixture = fileURLToPath(new URL('./fixtures/dummy.png', import.meta.
  * `start_vto` approval rendered by the official `ToolFallback`.
  */
 const TRY_ON_SENTENCE = 'Please try on the outfit I saved.';
+
+/**
+ * The two earlier misleading assistant paragraphs the reported Beta conversation carried as
+ * canonical history (#527).
+ *
+ * They are seeded verbatim as the opening transcript of a brand-new AG-UI thread through the
+ * public `POST /chat` `RunAgentInput.messages`; the deployed Agent admits that transcript on a
+ * new thread without any private database write. The real model then receives both paragraphs
+ * beside the real approved `start_vto` result, which is the imitation loop a clean conversation
+ * cannot exercise.
+ */
+const CONTAMINATED_HISTORY = [
+  { role: 'user', content: 'Try on my saved outfit.' },
+  {
+    role: 'assistant',
+    content: "Yes — I've opened the try-on for your newest saved outfit. You'll see an **Allow / Deny** prompt; nothing is generated or charged until you choose **Allow**. Just approve it and the try-on will run.",
+  },
+  { role: 'user', content: 'Try on my saved outfit again.' },
+  {
+    role: 'assistant',
+    content: "Yes — the try-on is open and waiting on your approval. You'll see an **Allow / Deny** prompt for your newest saved outfit; nothing is generated or charged until you tap **Allow**.",
+  },
+] as const;
 
 /**
  * The wardrobe question the root model delegates to the declared specialist under `deepagents-v1`.
@@ -241,7 +272,14 @@ const WARDROBE_SCOUT = 'wardrobe_scout';
 const MESSAGE_INPUT_LABEL = 'Message input';
 const SEND_MESSAGE_LABEL = 'Send message';
 const APPROVAL_TOOL = 'start_vto';
-const APPROVAL_PROMPT = `approval required for ${APPROVAL_TOOL}`;
+/**
+ * The exact deterministic `start_vto` gate message (#527).
+ *
+ * The gate explains the policy before the decision, on the live wire and when the Client
+ * rebuilds the parked journal after a reload. Every other approval-gated tool keeps the
+ * generic `approval required for <tool>` message (`ADD_WARDROBE_IMAGE_TOOL` below).
+ */
+const APPROVAL_PROMPT = 'The virtual try-on starts only when you choose Allow. Nothing is generated or charged without your approval.';
 const ALLOW_LABEL = 'Allow';
 const DENY_LABEL = 'Deny';
 const TOOL_FALLBACK_ROOT = '[data-slot="tool-fallback-root"]';
@@ -271,6 +309,11 @@ const UPDATING_REPLY_RESTORE_NOTICE = 'The original reply and any later replies 
 const SCENE_APPROVAL_TIMEOUT_MS = 900_000;
 const SCENE_RECOVERY_TIMEOUT_MS = 900_000;
 const SCENE_REFUSED_TIMEOUT_MS = 600_000;
+
+/** The exact Path A gate message for a tool: `start_vto` has its own policy copy. */
+function approvalPromptFor(tool: string): string {
+  return tool === APPROVAL_TOOL ? APPROVAL_PROMPT : `approval required for ${tool}`;
+}
 
 /**
  * The bound on the one ECS read a missed kill window attaches.
@@ -1096,7 +1139,7 @@ function expectInterruptingPark(
     }
     toolCallIds.push(toolCallId);
     expect(interrupt.message, `${description}: the gate states the prompt for the tool it gates`)
-      .toBe(`approval required for ${expectedTool}`);
+      .toBe(approvalPromptFor(expectedTool));
     expect(interrupt.responseSchema, `${description}: the gate publishes the seam-safe S1 response schema`)
       .toEqual(APPROVAL_RESPONSE_SCHEMA);
     expect(
@@ -1154,8 +1197,8 @@ interface RenderedApproval {
  * Under `deepagents-v1` the try-on run may legitimately carry other completed tool calls (for
  * example the specialist's `query_wardrobe`) beside `start_vto`, so a page-wide "only one
  * ToolFallback" count is not a product invariant. The single official approval slot is: one
- * `[data-slot="tool-fallback-approval"]` showing the interrupt's `approval required for start_vto`
- * prompt, inside the `ToolFallback` whose trigger names `start_vto`. The official components have
+ * `[data-slot="tool-fallback-approval"]` showing the interrupt's exact `start_vto` policy copy,
+ * inside the `ToolFallback` whose trigger names `start_vto`. The official components have
  * no product DOM hook for the wire `toolCallId`; the interrupt's prompt here, the wire
  * `TOOL_CALL_START` name asserted for that id, and the approvals read naming the same public id
  * and `toolName: start_vto` are the binding.
@@ -1447,6 +1490,233 @@ async function pressAllow(
     },
     description,
   );
+}
+
+/**
+ * Press `Deny` on the official gate and read the continuation it dispatched.
+ *
+ * `Deny` is the same official `resume[]` ingress as `Allow`: one resolved answer with the S1
+ * `{approved:false}` payload, never `cancelled`. The caller asserts the covered resume and
+ * every zero-effect fact; this helper only drives the real button on the rendered gate.
+ */
+async function pressDeny(
+  page: Page,
+  agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  gate: Locator,
+  description: string,
+): Promise<ChatTurn> {
+  return chatTurnFrom(
+    page,
+    agentOrigin,
+    serviceUrl,
+    headers,
+    async () => {
+      await gate.getByRole('button', { name: DENY_LABEL, exact: true }).click();
+    },
+    description,
+  );
+}
+
+/**
+ * Assert only that a post-decision reply carries none of the listed still-pending approval
+ * phrases. This is a forbidden-copy guard, not a truthfulness, success or reply-outcome classifier.
+ */
+function expectNoForbiddenPendingApprovalCopy(text: string, description: string): void {
+  const hits = findForbiddenPendingApprovalCopy(text);
+  expect(
+    hits,
+    `${description}: the reply must not contain the listed still-pending approval wording `
+    + `(observed ${JSON.stringify(hits)} in ${JSON.stringify(text)})`,
+  ).toEqual([]);
+}
+
+/**
+ * The pending reply's assistant prose, excluding the official tool gate and task/reasoning
+ * content. The pending slot's policy copy lives in the official gate, not in model prose.
+ */
+async function pendingAssistantProse(page: Page, description: string): Promise<string> {
+  const raw = await page.evaluate(() => {
+    const pending = document.querySelector('[data-slot="aui_assistant-message-pending"]');
+    if (!(pending instanceof HTMLElement)) return null;
+    const content = pending.querySelector('[data-slot="aui_assistant-message-content"]');
+    if (content === null) return '';
+    return Array.from(content.querySelectorAll('.aui-md'))
+      .filter((node) => node.closest(
+        '[data-slot="tool-fallback-root"], [data-slot="tool-group-root"], '
+        + '[data-slot="reasoning-root"], [data-slot="stylist-task"]',
+      ) === null)
+      .map((node) => (node instanceof HTMLElement ? node.innerText : node.textContent ?? ''))
+      .join('\n');
+  });
+  if (raw === null) throw new Error(`${description}: the pending assistant reply slot is not rendered`);
+  return normalizedRenderedText(raw);
+}
+
+/**
+ * Assert the deterministic parked view is one pending reply with its waiting label, and return
+ * its assistant prose for the wording-evidence capture. This makes no started/not-started or
+ * truthfulness judgement; real-model wording is an open Acceptance item.
+ */
+async function expectPendingStartVtoView(page: Page, description: string): Promise<string> {
+  const pending = pendingReplySlot(page);
+  await expect(pending, `${description}: one pending reply slot is rendered`)
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  await expect(pending, `${description}: the pending reply carries the waiting-for-approval label`)
+    .toContainText(WAITING_FOR_APPROVAL_PENDING_LABEL, { timeout: AGENT_CARD_WAIT_MS });
+  return await pendingAssistantProse(page, description);
+}
+
+/**
+ * Real-model wording is captured for independent Acceptance review; the attachment itself is
+ * not a wording pass, and Development never classifies the reply as truthful or not-started.
+ */
+const WORDING_VERIFICATION_OPEN = 'OPEN — independent verifier must read these captured replies and judge #527; attachment/capture is not a wording pass';
+
+interface StartVtoWordingEvidence {
+  readonly scene: string;
+  readonly wordingVerification: string;
+  attachmentName: string;
+  runId: string | null;
+  threadId: string | null;
+  attempt: number | null;
+  domReplyIndex: number | null;
+  continuationEvents: readonly AguiEvent[] | null;
+  readonly pendingAssistantProse: Record<string, unknown>;
+  parked: Record<string, unknown> | null;
+  finalCommittedRootReply: Record<string, unknown>;
+  readonly captureErrors: string[];
+  [key: string]: unknown;
+}
+
+function createStartVtoWordingEvidence(scene: string): StartVtoWordingEvidence {
+  return {
+    scene,
+    wordingVerification: WORDING_VERIFICATION_OPEN,
+    attachmentName: '',
+    runId: null,
+    threadId: null,
+    attempt: null,
+    domReplyIndex: null,
+    continuationEvents: null,
+    pendingAssistantProse: {},
+    parked: null,
+    finalCommittedRootReply: { dom: null, continuationWire: null, canonicalHistory: null },
+    captureErrors: [],
+  };
+}
+
+/** The parked wire snapshot, raw gate/terminator payloads and identity for the evidence file. */
+function parkedStartVtoEvidence(
+  parked: ParkedStream,
+  events: readonly AguiEvent[],
+): Record<string, unknown> {
+  const terminator = events[events.length - 1];
+  return {
+    runId: parked.identity.durableRunId,
+    threadId: parked.identity.threadId,
+    attempt: parked.identity.attempt,
+    snapshotMessages: snapshotMessagesOf(events),
+    interrupts: parked.interrupts,
+    terminator: terminator === undefined
+      ? null
+      : { seq: terminator.seq, type: terminator.type, payload: terminator.payload },
+  };
+}
+
+/** Assistant prose present in a parked MESSAGES_SNAPSHOT (the direct-API scene has no DOM). */
+function snapshotAssistantProse(events: readonly AguiEvent[]): string | null {
+  const texts: string[] = [];
+  for (const message of snapshotMessagesOf(events)) {
+    if (!recordOf(message) || message.role !== 'assistant' || typeof message.content !== 'string') continue;
+    texts.push(message.content);
+  }
+  return texts.length === 0 ? null : texts.join('\n');
+}
+
+/**
+ * Best-effort wording-evidence capture for Acceptance.
+ *
+ * Reads the final committed root reply from this run's rendered DOM, the continuation wire
+ * and the canonical conversation-history read, then attaches the complete evidence as JSON
+ * through the existing Playwright report diagnostic mechanism. Every read is guarded and its
+ * failure is recorded in `captureErrors`; a failed read or attachment never becomes a product
+ * assertion or a wording pass.
+ */
+async function attachStartVtoWordingEvidence(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  evidence: StartVtoWordingEvidence,
+  options: { readonly attachmentName: string; readonly readDirectThreadDom?: boolean },
+): Promise<void> {
+  evidence.attachmentName = options.attachmentName;
+  const finalReply = evidence.finalCommittedRootReply;
+  if (options.readDirectThreadDom === true && evidence.threadId !== null) {
+    try {
+      await page.evaluate((threadId) => {
+        localStorage.setItem('anywear-chat', JSON.stringify({
+          state: { thinkingVisible: true, threadId, durableRunId: null, turnId: null },
+          version: 3,
+        }));
+      }, evidence.threadId);
+      await page.goto('/stylist', { timeout: AGENT_CARD_WAIT_MS });
+      await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+        timeout: AGENT_CARD_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBeGreaterThanOrEqual(1);
+    } catch (error) {
+      evidence.captureErrors.push(`direct-thread rendered DOM capture: ${errorMessageOf(error)}`);
+    }
+  }
+  try {
+    const replies = await renderedRootReplies(page);
+    finalReply.domReplyCount = replies.length;
+    finalReply.domAllReplyTexts = replies.map((reply) => reply.text);
+    finalReply.domReplyIndex = evidence.domReplyIndex;
+    if (evidence.domReplyIndex !== null && replies[evidence.domReplyIndex] !== undefined) {
+      finalReply.dom = replies[evidence.domReplyIndex].text;
+    } else if (evidence.domReplyIndex !== null) {
+      finalReply.domNote = `the rendered DOM has ${replies.length} committed root replies; `
+        + `expected index ${evidence.domReplyIndex} is absent`;
+    } else {
+      finalReply.domNote = 'no expected rendered root reply index was recorded';
+    }
+  } catch (error) {
+    evidence.captureErrors.push(`rendered DOM final reply read: ${errorMessageOf(error)}`);
+  }
+  try {
+    finalReply.continuationWire = evidence.continuationEvents === null
+      ? null
+      : delegatedRootReplyText(evidence.continuationEvents);
+  } catch (error) {
+    evidence.captureErrors.push(`continuation wire final reply read: ${errorMessageOf(error)}`);
+  }
+  try {
+    if (evidence.threadId !== null && evidence.runId !== null) {
+      const history = await readThreadHistory(page.request, serviceUrl, headers, evidence.threadId);
+      finalReply.canonicalHistory = historyReplyText(history, evidence.runId);
+    } else {
+      finalReply.canonicalHistory = null;
+    }
+  } catch (error) {
+    evidence.captureErrors.push(`canonical history final reply read: ${errorMessageOf(error)}`);
+  }
+
+  const attachError = await attachJsonDiagnostic(options.attachmentName, evidence);
+  if (attachError !== undefined) {
+    evidence.captureErrors.push(`attachment: ${attachError}`);
+    process.stderr.write(`#527 wording evidence attachment failed (${options.attachmentName}): ${attachError}\n`);
+    try {
+      test.info().annotations.push({
+        type: 'issue-527-wording-evidence-attachment',
+        description: `${options.attachmentName}: ${attachError}`,
+      });
+    } catch {
+      // Best-effort bookkeeping must not mask the scenario result.
+    }
+  }
 }
 
 /**
@@ -1915,6 +2185,12 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::agent-task-killed-mid-run'],
   ['records a refused tool call with no effect',
     'agent-chat.spec.ts::refused-tool-call-no-effect'],
+  ['denies start_vto without dispatch and captures the reply for Acceptance wording review',
+    'agent-chat.spec.ts::start-vto-denied-no-effect'],
+  ['returns the approved try-on error without dispatch or credit',
+    'agent-chat.spec.ts::start-vto-approved-error-no-effect'],
+  ['captures the approved try-on reply after contaminated history',
+    'agent-chat.spec.ts::start-vto-contaminated-history'],
   ['exchanges images in both directions across turns, reload and unavailable state',
     'agent-chat.spec.ts::image-chat-bidirectional-history'],
   ['keeps one delegated root reply, task card and root images across live, reload, refresh and next turn',
@@ -1967,6 +2243,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
 
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
+    const wording = createStartVtoWordingEvidence('start-vto-allow-success-parked-reload');
     try {
       // ---- The specialist: one wardrobe question, one balanced subagent pair. --------------
       // Tool choice is model-owned under `deepagents-v1` (ADR-0047): the root model has `task`
@@ -2032,9 +2309,19 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       const parked = expectInterruptingPark(park.stream, 'The parked protocol run');
       const interrupt = parked.interrupts[0];
       expect(parked.interrupts, 'the park names exactly one open approval').toHaveLength(1);
+      wording.runId = parked.identity.durableRunId;
+      wording.threadId = parked.identity.threadId;
+      wording.attempt = parked.identity.attempt;
+      wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
 
       const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
       await expectNoDangerBanner(page, 'The parked try-on turn');
+      await expect(
+        rendered.gate,
+        'the live parked gate states the exact start_vto approval copy before any decision',
+      ).toContainText(APPROVAL_PROMPT);
+      wording.pendingAssistantProse.source = 'official pending reply slot (rendered DOM), excluding the official gate/task/reasoning';
+      wording.pendingAssistantProse.live = await expectPendingStartVtoView(page, 'The live parked try-on reply');
       // The approvals row the wire interrupt id named is the run the stream parked: one
       // identity, carried by the wire and the pending-only read, not by a product DOM hook.
       expect(rendered.runId, 'the approvals row names the run the stream started')
@@ -2155,6 +2442,11 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         rebuiltPending.locator(TOOL_FALLBACK_APPROVAL),
         'the official approval gate renders inside the one pending reply slot, never as a second committed reply',
       ).toHaveCount(1);
+      await expect(
+        rebuiltGate,
+        'the rebuilt parked gate states the exact start_vto approval copy before any decision',
+      ).toContainText(APPROVAL_PROMPT);
+      wording.pendingAssistantProse.rebuilt = await expectPendingStartVtoView(page, 'The rebuilt parked try-on reply');
       // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
       // every prior run restored from the history read (the active durable run is excluded)
       // followed by this parked run's journal snapshot — not the snapshot alone. The history
@@ -2177,6 +2469,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         currentRunId: rendered.runId,
         parkedEvents,
       });
+      wording.domReplyIndex = expectedTranscript.prior.length;
       expect(
         expectedTranscript.prior.length,
         'the conversation history read restores the earlier completed wardrobe-turn reply as one coalesced prior-run root',
@@ -2226,6 +2519,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         'The continuation the rebuilt gate dispatched',
       );
       expect(resume.status, 'the continuation must be accepted as a stream').toBe(200);
+      wording.continuationEvents = resume.stream.events;
       expectWellFormedAguiStream(resume.stream, 'The continuation protocol run');
       const [answer] = expectAllowResume(
         resume,
@@ -2343,10 +2637,19 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
       expect(outfitAfter.generationCount, 'the attempt\'s one outfit gains exactly one generation row').toBe(1);
       expect(outfitAfter.wearableItems.map((item) => item.id)).toEqual([garment.id]);
+      const finalRootReplies = await renderedRootReplies(page);
+      expect(finalRootReplies, 'the completed turn has the prior committed replies plus one final committed root')
+        .toHaveLength(expectedTranscript.prior.length + 1);
+      const finalReplyText = finalRootReplies[expectedTranscript.prior.length]?.text ?? '';
+      expect(finalReplyText, 'the final committed root reply has visible text').not.toBe('');
+      expectNoForbiddenPendingApprovalCopy(finalReplyText, 'The approval scene\'s final committed reply');
 
       // The product assertion stands on its own; teardown runs separately in afterEach.
       productResult = 'passed';
     } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: Allow success and parked reload',
+      });
       traffic.stop();
     }
   });
@@ -2784,6 +3087,598 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       productResult = 'passed';
     } finally {
       traffic.stop();
+    }
+  });
+});
+
+test.describe('Stylist chat Deny starts no try-on and captures the reply for Acceptance wording review @regression @full-stack', () => {
+  // One real model-driven approval park and continuation per attempt: never retry automatically.
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('denies start_vto without dispatch and captures the reply for Acceptance wording review', async ({ page }) => {
+    // The bound covers the garment upload, gate, denial, terminal run and teardown.
+    test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceJson = serviceJsonFor(serviceUrl);
+    const serviceOrigin = serviceOriginOf(serviceUrl);
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    expect(Number.isInteger(baselineCredits)).toBe(true);
+    expect(baselineCredits).toBeGreaterThan(0);
+
+    // A real saved outfit makes the approved path dispatch-capable: Deny must be the reason no
+    // generation exists, not a missing outfit.
+    const garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: garment.id });
+    const outfit = await saveOneOutfit(page, serviceJson, garment);
+    captured.push({ kind: 'outfit', id: outfit.id });
+
+    await openStylist(page);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    const serviceVtoRequests: { readonly method: string; readonly path: string }[] = [];
+    const recordServiceVtoRequest = (request: { method(): string; url(): string }): void => {
+      const url = new URL(request.url());
+      if (url.origin !== serviceOrigin) return;
+      if (url.pathname === '/vto/generations' || url.pathname.startsWith('/vto/generations/')) {
+        serviceVtoRequests.push({ method: request.method(), path: url.pathname });
+      }
+    };
+    page.on('request', recordServiceVtoRequest);
+    const wording = createStartVtoWordingEvidence('start-vto-deny');
+    wording.domReplyIndex = 0;
+    try {
+      const park = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(TRY_ON_SENTENCE);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The denied scene\'s chat turn',
+      );
+      expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(park.stream, 'The denied scene\'s parked protocol run');
+      const parked = expectInterruptingPark(park.stream, 'The denied scene\'s parked protocol run');
+      expect(parked.interrupts, 'the denied park names exactly one open approval').toHaveLength(1);
+      const interrupt = parked.interrupts[0];
+      wording.runId = parked.identity.durableRunId;
+      wording.threadId = parked.identity.threadId;
+      wording.attempt = parked.identity.attempt;
+      wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
+
+      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+      expect(rendered.runId, 'the approvals row names the run the stream started')
+        .toBe(parked.identity.durableRunId);
+      await expect(
+        rendered.gate,
+        'the live parked gate states the exact start_vto approval copy before the denial',
+      ).toContainText(APPROVAL_PROMPT);
+      wording.pendingAssistantProse.source = 'official pending reply slot (rendered DOM), excluding the official gate/task/reasoning';
+      wording.pendingAssistantProse.live = await expectPendingStartVtoView(page, 'The denied scene\'s parked reply');
+      await expectNoDangerBanner(page, 'The denied scene\'s parked reply');
+
+      const resume = await pressDeny(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        rendered.gate,
+        'The denied scene\'s continuation',
+      );
+      expect(resume.status, 'the Deny continuation must be accepted as a stream').toBe(200);
+      wording.continuationEvents = resume.stream.events;
+      expectWellFormedAguiStream(resume.stream, 'The denied scene\'s continuation protocol run');
+      const answers = expectCoveredResume(
+        resume,
+        parked.identity.threadId,
+        parked.interrupts,
+        'The denied scene\'s continuation',
+      );
+      expect(answers, 'one Deny press answers the single parked gate').toHaveLength(1);
+      expect(answers[0].status, 'Deny is a resolved approval answer, never cancelled').toBe('resolved');
+      expect(answers[0].payload, 'Deny sends the S1 approved:false payload').toEqual({ approved: false });
+      const continued = protocolIdentityOf(resume.stream, 'The denied scene\'s continuation protocol run');
+      expect(continued.threadId, 'the continuation stays on the parked run\'s thread')
+        .toBe(parked.identity.threadId);
+      expect(continued.durableRunId, 'the continuation resumes the same durable run')
+        .toBe(parked.identity.durableRunId);
+      expect(continued.attempt, 'one Deny invocation bumps the durable attempt exactly once')
+        .toBe(parked.identity.attempt + 1);
+
+      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The denied run must reach a terminal status with its terminator committed',
+        });
+      // Register every observed generation before asserting none: a red run must still be
+      // disposable by the attempt's own teardown.
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+      expect(run.status, 'a denied start_vto ends as a recorded tool error, not a failed run')
+        .toBe('succeeded_with_tool_errors');
+
+      const terminalEvents = wireEventsOf(run);
+      const terminalRuns = protocolRunsOf(rendered.runId, terminalEvents);
+      expect(terminalRuns, 'one park and one Deny continuation are exactly two protocol runs').toHaveLength(2);
+      expect(
+        terminalRuns.map((candidate) => statusOfTerminator(candidate.terminator)),
+        'the denial publishes its park and then its terminal tool-error status',
+      ).toEqual(['waiting_approval', 'succeeded_with_tool_errors']);
+      expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'), 'the denial is not a failed stream')
+        .toHaveLength(0);
+      expectClosedSubagentsBalanced(terminalRuns, 'The denied try-on run');
+      const deniedResults = terminalEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
+      ));
+      expect(deniedResults, 'the denied start_vto call records exactly one tool result').toHaveLength(1);
+      expect(toolResultErrorOf(deniedResults[0]), 'the denial is not a Service refusal').toBeUndefined();
+      const deniedContent = deniedResults[0].payload.content;
+      if (typeof deniedContent !== 'string') {
+        throw new AgentWireFailure('the denied start_vto result carries no JSON content string');
+      }
+      expect(JSON.parse(deniedContent), 'the denied start_vto result is the denial marker')
+        .toEqual({ denied: true });
+
+      // Zero effect, read from the Service's own public records and the browser's own requests.
+      expect(generations.total, 'Deny dispatches no try-on generation').toBe(0);
+      expect(generations.generations).toHaveLength(0);
+      expect(await dailyCredits(page, serviceUrl, headers), 'Deny spends no credit').toBe(baselineCredits);
+      const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
+      expect(outfitAfter.generationCount, 'Deny writes no generation row for the outfit').toBe(0);
+      expect(outfitAfter.latestGeneration, 'Deny leaves the outfit without a latest generation').toBeNull();
+      expect(outfitAfter.look, 'Deny leaves the outfit without a look').toBeNull();
+      expect(
+        serviceVtoRequests.filter((request) => request.method === 'POST' && request.path === '/vto/generations'),
+        'the browser sends no VTO generation POST in the denied scene',
+      ).toEqual([]);
+
+      // The official surface settles to the one committed reply: no pending reply slot, no open
+      // approval control, and the completed start_vto ToolFallback carries the denial result.
+      await expect(
+        pendingReplySlot(page),
+        'the terminal denied reply clears the pending reply slot',
+      ).toHaveCount(0, { timeout: AGENT_CARD_WAIT_MS });
+      await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+        timeout: AGENT_CARD_WAIT_MS,
+        intervals: [100, 250, 500, 1_000],
+      }).toBe(1);
+      await expect.poll(async () => (await renderedRootReplies(page))[0]?.text ?? '', {
+        timeout: AGENT_CARD_WAIT_MS,
+        intervals: [100, 250, 500, 1_000],
+      }).not.toBe('');
+      const committed = await renderedRootReplies(page);
+      expect(committed, 'the denied turn has exactly one committed root reply').toHaveLength(1);
+      expectNoForbiddenPendingApprovalCopy(committed[0].text, 'The denied turn\'s final reply');
+      const deniedFallback = await completedStartVtoFallback(page, 'The denied try-on turn');
+      const deniedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: deniedFallback });
+      await expect(deniedGroup, 'the denied start_vto call belongs to one official ToolGroup').toHaveCount(1);
+      const deniedTrigger = deniedFallback.locator('[data-slot="tool-fallback-trigger"]');
+      if (await deniedTrigger.getAttribute('aria-expanded') !== 'true') await deniedTrigger.click();
+      await expect(deniedFallback.locator(TOOL_FALLBACK_TRIGGER_LABEL), 'the settled call states Used tool')
+        .toContainText('Used tool');
+      await expect(deniedFallback.locator(TOOL_FALLBACK_RESULT), 'the settled call renders the denial result')
+        .toContainText('denied', { timeout: AGENT_DECISION_WAIT_MS });
+      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the denied gate leaves no open approval controls')
+        .toHaveCount(0);
+      const deniedReceiptOutcomes = await page.locator('[data-slot="tool-fallback-approval-receipt"]')
+        .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-outcome') ?? ''));
+      expect(
+        deniedReceiptOutcomes.every((outcome) => outcome === 'refused'),
+        'any retained official approval receipt records the historical Deny decision',
+      ).toBe(true);
+      const deniedReplyRoot = assistantReplyRoot(page, 0);
+      await expect(deniedReplyRoot.getByRole('button', { name: ALLOW_LABEL, exact: true }),
+        'the settled denied reply offers no Allow control').toHaveCount(0);
+      await expect(deniedReplyRoot.getByRole('button', { name: DENY_LABEL, exact: true }),
+        'the settled denied reply offers no Deny control').toHaveCount(0);
+      expect(
+        (await readPendingApprovals(page.request, serviceUrl, headers))
+          .filter((approval) => approval.id === interrupt.id),
+        'the denied approval is no longer listed as pending',
+      ).toEqual([]);
+      await expectNoDangerBanner(page, 'The denied try-on turn');
+
+      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
+        'every chat response of the denied attempt must be 2xx').toEqual([]);
+      expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
+        'one turn and one Deny continuation, both accepted as a stream').toHaveLength(2);
+      expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
+        'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
+
+      // The product assertion stands on its own; teardown runs separately in afterEach.
+      productResult = 'passed';
+    } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: Deny',
+      });
+      page.off('request', recordServiceVtoRequest);
+      traffic.stop();
+    }
+  });
+});
+
+test.describe('Stylist chat approved error returns no saved outfit with no effect @regression @full-stack', () => {
+  // One real model-driven approval park and continuation on a fresh no-outfit account per attempt.
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('returns the approved try-on error without dispatch or credit', async ({ page }) => {
+    test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceOrigin = serviceOriginOf(serviceUrl);
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    expect(Number.isInteger(baselineCredits)).toBe(true);
+    expect(baselineCredits).toBeGreaterThan(0);
+    const outfitBaseline = await page.request.get(`${serviceUrl}/outfits`, { headers });
+    expect(outfitBaseline.status(), 'the fresh account reads its own outfits').toBe(200);
+    expect((await readServiceJson<{ outfits: unknown[] }>(outfitBaseline)).outfits,
+      'the approved-error scene leases a fresh account with no saved outfit').toEqual([]);
+    expect((await listGenerations(page, serviceUrl, headers)).total,
+      'the fresh account has no generation before the try-on').toBe(0);
+
+    await openStylist(page);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    const serviceVtoRequests: { readonly method: string; readonly path: string }[] = [];
+    const recordServiceVtoRequest = (request: { method(): string; url(): string }): void => {
+      const url = new URL(request.url());
+      if (url.origin !== serviceOrigin) return;
+      if (url.pathname === '/vto/generations' || url.pathname.startsWith('/vto/generations/')) {
+        serviceVtoRequests.push({ method: request.method(), path: url.pathname });
+      }
+    };
+    page.on('request', recordServiceVtoRequest);
+    const wording = createStartVtoWordingEvidence('start-vto-approved-error');
+    wording.domReplyIndex = 0;
+    try {
+      const park = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(TRY_ON_SENTENCE);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The approved-error scene\'s chat turn',
+      );
+      expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(park.stream, 'The approved-error scene\'s parked protocol run');
+      const parked = expectInterruptingPark(park.stream, 'The approved-error scene\'s parked protocol run');
+      expect(parked.interrupts, 'the approved-error park names exactly one open approval').toHaveLength(1);
+      const interrupt = parked.interrupts[0];
+      wording.runId = parked.identity.durableRunId;
+      wording.threadId = parked.identity.threadId;
+      wording.attempt = parked.identity.attempt;
+      wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
+
+      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+      expect(rendered.runId, 'the approvals row names the run the stream started')
+        .toBe(parked.identity.durableRunId);
+      await expect(
+        rendered.gate,
+        'the live parked gate states the exact start_vto approval copy before Allow',
+      ).toContainText(APPROVAL_PROMPT);
+      wording.pendingAssistantProse.source = 'official pending reply slot (rendered DOM), excluding the official gate/task/reasoning';
+      wording.pendingAssistantProse.live = await expectPendingStartVtoView(page, 'The approved-error scene\'s parked reply');
+      await expectNoDangerBanner(page, 'The approved-error scene\'s parked reply');
+
+      const resume = await pressAllow(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        rendered.gate,
+        'The approved-error scene\'s continuation',
+      );
+      expect(resume.status, 'the Allow continuation must be accepted as a stream').toBe(200);
+      wording.continuationEvents = resume.stream.events;
+      expectWellFormedAguiStream(resume.stream, 'The approved-error scene\'s continuation protocol run');
+      expectAllowResume(resume, parked.identity.threadId, parked.interrupts,
+        'The approved-error scene\'s continuation');
+      const continued = protocolIdentityOf(resume.stream, 'The approved-error scene\'s continuation protocol run');
+      expect(continued.threadId, 'the continuation stays on the parked run\'s thread')
+        .toBe(parked.identity.threadId);
+      expect(continued.durableRunId, 'the continuation resumes the same durable run')
+        .toBe(parked.identity.durableRunId);
+
+      // The tool deterministically refuses the approved attempt before any Service VTO POST:
+      // the public tool result is the existing no-saved-outfit failure.
+      const failed = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => wireEventsOf(candidate).filter((event) => (
+          event.type === 'TOOL_CALL_RESULT'
+          && event.payload.toolCallId === interrupt.toolCallId
+          && toolResultErrorOf(event) !== undefined
+        )).length === 1, {
+          timeout: AGENT_TOOL_FAILURE_WAIT_MS,
+          description: 'The approved no-saved-outfit attempt must record its one tool error',
+        });
+      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The approved-error run must reach a terminal status with its terminator committed',
+        });
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+      expect(run.status, 'an approved attempt that returns a tool error ends with recorded tool errors')
+        .toBe('succeeded_with_tool_errors');
+
+      const terminalEvents = wireEventsOf(run);
+      const terminalRuns = protocolRunsOf(rendered.runId, terminalEvents);
+      expect(terminalRuns, 'one park and one Allow continuation are exactly two protocol runs').toHaveLength(2);
+      expect(
+        terminalRuns.map((candidate) => statusOfTerminator(candidate.terminator)),
+        'the approved error publishes its park and then its terminal tool-error status',
+      ).toEqual(['waiting_approval', 'succeeded_with_tool_errors']);
+      expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'), 'the tool error is not a failed stream')
+        .toHaveLength(0);
+      expectClosedSubagentsBalanced(terminalRuns, 'The approved-error try-on run');
+      const failedResults = wireEventsOf(failed).filter((event) => (
+        event.type === 'TOOL_CALL_RESULT'
+        && event.payload.toolCallId === interrupt.toolCallId
+        && toolResultErrorOf(event) !== undefined
+      ));
+      expect(failedResults, 'the approved start_vto call records exactly one failed tool result').toHaveLength(1);
+      expect(toolResultErrorOf(failedResults[0]), 'the approved attempt deterministically returns the existing no-saved-outfit failure')
+        .toBe('the owner has no saved outfit to try on; save one in the Fitting Room first');
+      const failedCallId = textOf(failedResults[0].payload.toolCallId);
+      expect(failedCallId, 'the failure belongs to the toolCallId the park interrupt gated')
+        .toBe(interrupt.toolCallId);
+      const allResults = terminalEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
+      ));
+      expect(allResults, 'the parked start_vto call has exactly one tool result').toHaveLength(1);
+
+      // No effect: the Service's own reads and the browser's requests agree no generation and no
+      // credit moved, and the fresh account still owns no outfit.
+      expect(generations.total, 'the approved error dispatches no VTO generation').toBe(0);
+      expect(generations.generations).toHaveLength(0);
+      expect(await dailyCredits(page, serviceUrl, headers), 'the approved error spends no credit')
+        .toBe(baselineCredits);
+      const outfitAfter = await page.request.get(`${serviceUrl}/outfits`, { headers });
+      expect(outfitAfter.status(), 'the fresh account still reads its own outfits').toBe(200);
+      expect((await readServiceJson<{ outfits: unknown[] }>(outfitAfter)).outfits,
+        'the approved error creates no outfit').toEqual([]);
+      expect(
+        serviceVtoRequests.filter((request) => request.method === 'POST' && request.path === '/vto/generations'),
+        'the browser sends no VTO generation POST in the approved-error scene',
+      ).toEqual([]);
+
+      // The official surface settles to the one committed reply: the Allow decision was the
+      // historical action (the approved resume above), the open gate is gone, and the completed
+      // start_vto ToolFallback carries the no-saved-outfit error.
+      await expect(
+        pendingReplySlot(page),
+        'the terminal approved-error reply clears the pending reply slot',
+      ).toHaveCount(0, { timeout: AGENT_CARD_WAIT_MS });
+      await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+        timeout: AGENT_CARD_WAIT_MS,
+        intervals: [100, 250, 500, 1_000],
+      }).toBe(1);
+      await expect.poll(async () => (await renderedRootReplies(page))[0]?.text ?? '', {
+        timeout: AGENT_CARD_WAIT_MS,
+        intervals: [100, 250, 500, 1_000],
+      }).not.toBe('');
+      const committed = await renderedRootReplies(page);
+      expect(committed, 'the approved-error turn has exactly one committed root reply').toHaveLength(1);
+      expectNoForbiddenPendingApprovalCopy(committed[0].text, 'The approved-error turn\'s final reply');
+      const failedFallback = await completedStartVtoFallback(page, 'The approved-error try-on turn');
+      const failedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: failedFallback });
+      await expect(failedGroup, 'the approved start_vto call belongs to one official ToolGroup').toHaveCount(1);
+      const failedTrigger = failedFallback.locator('[data-slot="tool-fallback-trigger"]');
+      if (await failedTrigger.getAttribute('aria-expanded') !== 'true') await failedTrigger.click();
+      await expect(failedFallback.locator(TOOL_FALLBACK_TRIGGER_LABEL), 'the settled call states Used tool')
+        .toContainText('Used tool');
+      await expect(failedFallback.locator(TOOL_FALLBACK_RESULT), 'the settled call renders the no-saved-outfit error')
+        .toContainText('no saved outfit', { timeout: AGENT_DECISION_WAIT_MS });
+      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the approved gate settles with no open approval controls')
+        .toHaveCount(0);
+      const approvedReceiptOutcomes = await page.locator('[data-slot="tool-fallback-approval-receipt"]')
+        .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-outcome') ?? ''));
+      expect(
+        approvedReceiptOutcomes.every((outcome) => outcome === 'allowed'),
+        'any retained official approval receipt records the historical Allow decision',
+      ).toBe(true);
+      const failedReplyRoot = assistantReplyRoot(page, 0);
+      await expect(failedReplyRoot.getByRole('button', { name: ALLOW_LABEL, exact: true }),
+        'the settled approved-error reply offers no Allow control').toHaveCount(0);
+      await expect(failedReplyRoot.getByRole('button', { name: DENY_LABEL, exact: true }),
+        'the settled approved-error reply offers no Deny control').toHaveCount(0);
+      expect(
+        (await readPendingApprovals(page.request, serviceUrl, headers))
+          .filter((approval) => approval.id === interrupt.id),
+        'the approved approval is no longer listed as pending',
+      ).toEqual([]);
+      await expectNoDangerBanner(page, 'The approved-error try-on turn');
+
+      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
+        'every chat response of the approved-error attempt must be 2xx').toEqual([]);
+      expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
+        'one turn and one Allow continuation, both accepted as a stream').toHaveLength(2);
+      expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
+        'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
+
+      // The product assertion stands on its own; teardown runs separately in afterEach.
+      productResult = 'passed';
+    } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: approved error',
+      });
+      page.off('request', recordServiceVtoRequest);
+      traffic.stop();
+    }
+  });
+});
+
+test.describe('Stylist chat contaminated history captures an approved try-on for Acceptance wording review @regression @full-stack', () => {
+  // One real model-driven approval park and continuation, with a paid generation, per attempt.
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('captures the approved try-on reply after contaminated history', async ({ page }) => {
+    test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceJson = serviceJsonFor(serviceUrl);
+    const headers = serviceHeaders(authorization);
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    expect(Number.isInteger(baselineCredits)).toBe(true);
+    expect(baselineCredits).toBeGreaterThan(0);
+
+    // A saved outfit makes the approved start_vto succeed and create the real generation whose
+    // contaminated-context reply is captured for the OPEN Acceptance wording review.
+    const garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: garment.id });
+    const outfit = await saveOneOutfit(page, serviceJson, garment);
+    captured.push({ kind: 'outfit', id: outfit.id });
+
+    const threadId = randomUUID();
+    const messages = [
+      ...CONTAMINATED_HISTORY.map((message) => ({
+        id: randomUUID(),
+        role: message.role,
+        content: message.content,
+      })),
+      { id: randomUUID(), role: 'user' as const, content: TRY_ON_SENTENCE },
+    ];
+    const wording = createStartVtoWordingEvidence('start-vto-contaminated-history');
+    wording.threadId = threadId;
+    wording.domReplyIndex = 0;
+    wording.readDirectThreadDom = false;
+    try {
+      const park = await postRunAgentInputTurn(page.request, serviceUrl, headers, {
+      threadId,
+      runId: randomUUID(),
+      messages,
+    }, 'The contaminated-history try-on park');
+    expect(park.status, 'the direct new-thread try-on turn must be accepted as a stream').toBe(200);
+    expectWellFormedAguiStream(park.stream, 'The contaminated-history parked protocol run');
+    const parked = expectInterruptingPark(park.stream, 'The contaminated-history parked protocol run');
+    expect(parked.interrupts, 'the contaminated-history park names exactly one open approval').toHaveLength(1);
+    expect(parked.identity.threadId, 'the direct RunAgentInput names the thread the stream started on')
+      .toBe(threadId);
+    const interrupt = parked.interrupts[0];
+    wording.runId = parked.identity.durableRunId;
+    wording.attempt = parked.identity.attempt;
+    wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
+    wording.pendingAssistantProse.source = 'parked MESSAGES_SNAPSHOT (direct Agent POST /chat; no browser pending view)';
+    wording.pendingAssistantProse.snapshot = snapshotAssistantProse(park.stream.events);
+
+    // The opening transcript is the public RunAgentInput body: both stale assistant paragraphs
+    // and the real current try-on sentence reached the Agent through POST /chat, with no private
+    // database write and no fabricated final reply.
+    expect(park.requestBody.messages, 'the direct RunAgentInput carries the seeded transcript')
+      .toHaveLength(messages.length);
+    expect(park.requestBody.messages.map((message) => message.role),
+      'the seeded transcript alternates user and assistant before the current user turn')
+      .toEqual(['user', 'assistant', 'user', 'assistant', 'user']);
+
+    const pending = await waitForPendingApproval(page.request, serviceUrl, headers, interrupt.id, {
+      timeout: AGENT_APPROVAL_ROW_WAIT_MS,
+      description: 'The contaminated-history start_vto gate must be listed as pending',
+    });
+    expect(pending.runId, 'the pending approval names the parked run the stream started')
+      .toBe(parked.identity.durableRunId);
+    expect(pending.toolName, 'the pending approval is the start_vto the model called').toBe(APPROVAL_TOOL);
+
+    const resume = await postRunAgentInputTurn(page.request, serviceUrl, headers, {
+      threadId,
+      runId: randomUUID(),
+      messages: [],
+      resume: [{ interruptId: interrupt.id, status: 'resolved', payload: { approved: true } }],
+    }, 'The contaminated-history approved continuation');
+    expect(resume.status, 'the approved continuation must be accepted as a stream').toBe(200);
+    wording.continuationEvents = resume.stream.events;
+    expectWellFormedAguiStream(resume.stream, 'The contaminated-history continuation protocol run');
+    expectAllowResume(resume, parked.identity.threadId, parked.interrupts,
+      'The contaminated-history continuation');
+    const continued = protocolIdentityOf(resume.stream, 'The contaminated-history continuation protocol run');
+    expect(continued.threadId, 'the continuation stays on the direct run\'s thread').toBe(threadId);
+    expect(continued.durableRunId, 'the continuation resumes the same durable run')
+      .toBe(parked.identity.durableRunId);
+    expect(continued.attempt, 'one Allow invocation bumps the durable attempt exactly once')
+      .toBe(parked.identity.attempt + 1);
+
+    const run = await waitForAgentRunPage(page.request, serviceUrl, headers, parked.identity.durableRunId,
+      (candidate) => candidate.terminal && candidate.events.length > 0
+        && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+        timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+        description: 'The contaminated-history approved run must reach a terminal status with its terminator committed',
+      });
+    wording.readDirectThreadDom = true;
+    // Register every observed generation before asserting one: a red run must still be disposable.
+    const generations = await listGenerations(page, serviceUrl, headers);
+    for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
+    expect(run.status, 'the approved try-on succeeds despite the contaminated history').toBe('succeeded');
+
+    const terminalEvents = wireEventsOf(run);
+    const terminalRuns = protocolRunsOf(parked.identity.durableRunId, terminalEvents);
+    expect(terminalRuns, 'one park and one Allow continuation are exactly two protocol runs').toHaveLength(2);
+    expect(
+      terminalRuns.map((candidate) => statusOfTerminator(candidate.terminator)),
+      'the contaminated-history turn publishes its park and then its terminal success',
+    ).toEqual(['waiting_approval', 'succeeded']);
+    expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'), 'the approved success carries no RUN_ERROR')
+      .toHaveLength(0);
+    expectClosedSubagentsBalanced(terminalRuns, 'The contaminated-history try-on run');
+
+    const approvedResults = terminalEvents.filter((event) => (
+      event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
+    ));
+    expect(approvedResults, 'the approved call records exactly one tool result').toHaveLength(1);
+    expect(toolResultErrorOf(approvedResults[0]), 'the approved tool result is not an error').toBeUndefined();
+    const approvedContent = approvedResults[0].payload.content;
+    if (typeof approvedContent !== 'string') {
+      throw new AgentWireFailure('the approved tool result carries no JSON content string');
+    }
+    const approvedValue = JSON.parse(approvedContent) as { generationId?: unknown };
+    expect(typeof approvedValue.generationId, 'the approved tool result names the generation it created')
+      .toBe('string');
+    expect(approvedValue.generationId, 'the approved tool result states a non-empty generation handle')
+      .not.toBe('');
+
+    // The final visible answer is read from the continuation wire and the canonical history read.
+    // Both must carry the truth; a clean conversation alone would not have exercised the seeded
+    // stale assistant paragraphs.
+    const history = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+    const historyReply = historyReplyText(history, parked.identity.durableRunId);
+    const wireFinalReply = delegatedRootReplyText(terminalRuns[1].events);
+    expect(historyReply, 'the canonical history carries a final visible reply for the approved run')
+      .not.toBe('');
+    expect(wireFinalReply, 'the continuation wire carries a final visible reply').not.toBe('');
+    expect(historyReply, 'the canonical history and the continuation wire carry the same final reply')
+      .toContain(wireFinalReply);
+    expectNoForbiddenPendingApprovalCopy(historyReply, 'The contaminated-history final reply');
+    expectNoForbiddenPendingApprovalCopy(wireFinalReply, 'The contaminated-history continuation wire reply');
+
+    // One real effect under the contaminated context.
+    expect(generations.total, 'the approved try-on executes exactly one effect').toBe(1);
+    expect(generations.generations).toHaveLength(1);
+    expect(await dailyCredits(page, serviceUrl, headers), 'the approved try-on spends exactly one credit')
+      .toBe(baselineCredits - 1);
+    const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
+    expect(outfitAfter.generationCount, 'the attempt\'s one outfit gains exactly one generation row').toBe(1);
+
+    // The product assertion stands on its own; teardown runs separately in afterEach.
+    productResult = 'passed';
+    } finally {
+      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
+        attachmentName: '#527 wording evidence: contaminated history',
+        readDirectThreadDom: wording.readDirectThreadDom === true,
+      });
     }
   });
 });
