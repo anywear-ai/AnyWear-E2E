@@ -36,7 +36,10 @@
     "dotenv": "^17.4.2",
     "eslint": "^10.8.0",
     "globals": "^17.8.0",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.65.0"
+    "typescript-eslint": "^8.65.0",
+    "unified": "^11.0.5"
   }
 }

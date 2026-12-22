@@ -210,12 +210,12 @@ test('GFM tables keep every header and data row while only matching separators a
   ].join('\n');
   assert.equal(
     assistantMarkdownAsRenderedText(source),
-    'Lead paragraph with A B prose. Name Stock Coat 3 Size Fit M loose Tail text.',
+    'Lead paragraph with A | B prose. Name Stock Coat 3 Size Fit M loose Tail text.',
   );
 });
 
 test('a delimiter-shaped row without a matching table header is not treated as structural', () => {
-  assert.equal(assistantMarkdownAsRenderedText('alpha\n--- | ---\nbeta'), 'alpha --- --- beta');
+  assert.equal(assistantMarkdownAsRenderedText('alpha\n--- | ---\nbeta'), 'alpha --- | --- beta');
 });
 
 test('headings, lists, quotes and a bare horizontal rule keep the existing rendered-text normalization', () => {
@@ -289,7 +289,7 @@ test('four-space-indented code keeps delimiter-shaped text; a non-code indented 
   );
   assert.equal(
     assistantMarkdownAsRenderedText('Lead | text\n    --- | ---'),
-    'Lead text --- ---',
+    'Lead | text --- | ---',
   );
 });
 
@@ -301,4 +301,32 @@ test('escaped pipes are literal cell content and do not shift the GFM table cell
   ].join('\n');
   assert.equal(assistantMarkdownAsRenderedText(source), 'A | B C x | y z');
   assert.equal(assistantMarkdownAsRenderedText('prose \\| pipe'), 'prose | pipe');
+});
+
+test('fenced code inside a blockquote stays literal and is not a table', () => {
+  const source = [
+    '> ```',
+    '> a | b',
+    '> --- | ---',
+    '> ```',
+  ].join('\n');
+  assert.equal(assistantMarkdownAsRenderedText(source), 'a | b --- | ---');
+});
+
+test('fenced code inside a list item stays literal and has no stray fence backtick', () => {
+  const source = [
+    '- ```',
+    '  a | b',
+    '  --- | ---',
+    '  ```',
+  ].join('\n');
+  assert.equal(assistantMarkdownAsRenderedText(source), 'a | b --- | ---');
+});
+
+test('heading and paragraph pipes are not promoted to a synthetic table', () => {
+  assert.equal(assistantMarkdownAsRenderedText('## a | b\n--- | ---'), 'a | b --- | ---');
+});
+
+test('list-item paragraph pipes are not promoted to a synthetic table', () => {
+  assert.equal(assistantMarkdownAsRenderedText('- a | b\n--- | ---'), 'a | b --- | ---');
 });
