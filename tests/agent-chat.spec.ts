@@ -608,6 +608,75 @@ async function expectNoWithdrawnReplyControls(page: Page, description: string): 
 }
 
 /**
+ * Assert the approved desktop `autohide="not-last"` action-bar reveal in the summoned layer.
+ *
+ * At rest only the latest assistant reply's Copy action exists. An earlier reply reveals its
+ * own Copy action while the pointer is over that reply or keyboard focus is inside its
+ * focusable message root, and hides it again when the pointer/focus leaves. The withdrawn
+ * pre-#528 controls must stay absent in every revealed state as well.
+ */
+async function expectDesktopReplyCopyReveal(page: Page, description: string): Promise<void> {
+  const readCopyButtons = async (): Promise<readonly number[]> => (
+    await renderedRootReplies(page)
+  ).map((reply) => reply.copyButtons);
+  const replyCount = (await renderedRootReplies(page)).length;
+  expect(replyCount, `${description}: the transcript has earlier and latest replies to check`)
+    .toBeGreaterThan(1);
+  const atRest = [...Array.from({ length: replyCount - 1 }, () => 0), 1];
+  // Park the pointer over the composer so a stale hover cannot satisfy the at-rest read.
+  await messageInput(page).hover();
+  await expect.poll(readCopyButtons, {
+    timeout: AGENT_CARD_WAIT_MS,
+    intervals: [100, 250, 500, 1_000],
+  }).toEqual(atRest);
+  await expectNoWithdrawnReplyControls(page, `${description} at rest`);
+  await expect(
+    assistantReplyRoot(page, replyCount - 1).getByRole('button', { name: 'Copy', exact: true }),
+    `${description}: the latest reply's Copy action is visible at rest`,
+  ).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+
+  for (let index = 0; index < replyCount - 1; index += 1) {
+    const root = assistantReplyRoot(page, index);
+    const revealed = atRest.slice();
+    revealed[index] = 1;
+    await root.hover();
+    await expect.poll(readCopyButtons, {
+      timeout: AGENT_CARD_WAIT_MS,
+      intervals: [100, 250, 500, 1_000],
+    }).toEqual(revealed);
+    await expect(
+      root.getByRole('button', { name: 'Copy', exact: true }),
+      `${description}: hovering earlier reply ${index} reveals its own Copy action`,
+    ).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+    await expectNoWithdrawnReplyControls(page, `${description} with reply ${index} hovered`);
+    await messageInput(page).hover();
+    await expect.poll(readCopyButtons, {
+      timeout: AGENT_CARD_WAIT_MS,
+      intervals: [100, 250, 500, 1_000],
+    }).toEqual(atRest);
+
+    await root.focus();
+    await expect(root, `${description}: earlier reply ${index} message root accepts desktop focus`).toBeFocused();
+    await expect.poll(readCopyButtons, {
+      timeout: AGENT_CARD_WAIT_MS,
+      intervals: [100, 250, 500, 1_000],
+    }).toEqual(revealed);
+    await expect(
+      root.getByRole('button', { name: 'Copy', exact: true }),
+      `${description}: keyboard focus inside earlier reply ${index} reveals its own Copy action`,
+    ).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+    await expectNoWithdrawnReplyControls(page, `${description} with reply ${index} keyboard-focused`);
+    await messageInput(page).hover();
+    await messageInput(page).focus();
+    await expect.poll(readCopyButtons, {
+      timeout: AGENT_CARD_WAIT_MS,
+      intervals: [100, 250, 500, 1_000],
+    }).toEqual(atRest);
+  }
+  await expectNoWithdrawnReplyControls(page, `${description} after focus left the earlier replies`);
+}
+
+/**
  * The summoned #517 Stylist layer: a named app-shell `section` over the unchanged Workbench.
  *
  * The capability-enabled Client mounts the layer host in the signed-in shell. The delivered
@@ -5157,10 +5226,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       for (const needle of needles) {
         expect(thirdReplyText, 'the third turn never adopts the earlier child answer').not.toContain(needle);
       }
-      expect(
-        afterThird.map((reply) => reply.copyButtons),
-        'each of the three replies keeps its one Copy action in the summoned layer',
-      ).toEqual([1, 1, 1]);
+      await expectDesktopReplyCopyReveal(page, 'The three ordinary turns in the summoned layer');
       await expectNoWithdrawnReplyControls(page, 'The three ordinary turns in the summoned layer');
       const thirdHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(
@@ -5185,6 +5251,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
           && replies[1].text === followReplyText
           && replies[2].text === thirdReplyText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
+      await expectDesktopReplyCopyReveal(page, 'The reloaded three-reply conversation');
       await expectNoWithdrawnReplyControls(page, 'The reloaded three-reply conversation');
       const afterFinalReload = await renderedRootReplies(page);
       expect(afterFinalReload, 'reload rebuilds exactly the three ordinary replies in order').toHaveLength(3);
