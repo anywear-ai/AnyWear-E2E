@@ -64,6 +64,7 @@ import {
   durableRunIdOfRunId,
   expectedAssistantTranscript,
   interruptsOf,
+  newestRootVisibleReplyWireId,
   observeJournalKeepalives,
   outcomeTypeOf,
   postDeletedApprovalDecision,
@@ -6264,9 +6265,11 @@ test.describe('Retry replaces only the newest committed stylist reply on termina
       await expectSingleBranchReplyControls(page, 'The two committed replies before Retry');
       await expectNewestRetryOnly(page, 'The two committed replies before Retry');
 
-      // A live reply's visible anchor is its wire messageId metadata. Reload/re-summon
-      // rebuilds the newest reply from canonical history, so its visible anchor is the
-      // deterministic history:<runId>:<stepNo> id the Agent accepts for Retry.
+      // A terminal reload still prefers the journal for the current run when its recovery
+      // pointer exists. The rebuilt newest reply therefore exposes the root assistant
+      // TEXT_MESSAGE_CONTENT wire messageId (the final text-bearing joined row), not the
+      // canonical history:<runId>:<stepNo> id. Derive that same authoritative anchor from
+      // the reply run's public journal after the reload has settled the view.
       await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
       historyBefore = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(historyReplyText(historyBefore, secondRunId), 'the reloaded newest reply is still canonical history')
@@ -6279,14 +6282,18 @@ test.describe('Retry replaces only the newest committed stylist reply on termina
       ], 'The reloaded two-reply conversation before Retry');
       await expectSingleBranchReplyControls(page, 'The reloaded two-reply conversation before Retry');
       await expectNewestRetryOnly(page, 'The reloaded two-reply conversation before Retry');
-      const assistantEntries = historyBefore.entries.filter((entry) => entry.message.role === 'assistant');
-      expect(assistantEntries, 'the two ordinary turns have two assistant history entries').toHaveLength(2);
-      const newestAssistantId = assistantEntries[assistantEntries.length - 1].message.id;
-      if (typeof newestAssistantId !== 'string' || newestAssistantId.length === 0) {
-        throw new Error('the newest assistant history entry carries no anchor id');
-      }
+      expect(historyBefore.entries.filter((entry) => entry.message.role === 'assistant'),
+        'the two ordinary turns have two assistant history entries').toHaveLength(2);
+      const secondJournal = await readAgentRunPage(
+        page.request, serviceUrl, secondRunId, headers, 0,
+      );
+      const newestAssistantId = newestRootVisibleReplyWireId(
+        wireEventsOf(secondJournal), 'The second ordinary reply journal at Retry',
+      );
+      expect(newestAssistantId, 'the rebuilt reply anchor is the journal wire id, not a synthesized history id')
+        .not.toMatch(/^history:/);
 
-      // ---- Retry the newest reply only. The wire targets its canonical anchor. ---------------
+      // ---- Retry the newest reply only. The wire targets its rebuilt journal-wire anchor. ----
       const retryTurn = await chatTurnFrom(
         page,
         agentOrigin,
@@ -6498,8 +6505,8 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       ], 'The original two-reply conversation before Retry');
       await expectSingleBranchReplyControls(page, 'The original two-reply conversation before Retry');
       await expectNewestRetryOnly(page, 'The original two-reply conversation before Retry');
-      // Reload before Retry so the newest visible reply is the canonical-history row and its
-      // visibleReplyAnchor is the accepted history:<runId>:<stepNo> id, not a live wire id.
+      // Reload/re-summon settles the terminal view; the current run's journal rows are still
+      // preferred, so derive the rebuilt newest reply's wire messageId from its public journal.
       await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
       historyBeforeRetry = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(historyReplyText(historyBeforeRetry, tryOnRunId), 'the reloaded denied reply stays canonical history')
@@ -6512,14 +6519,14 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       ], 'The reloaded two-reply conversation before Retry');
       await expectSingleBranchReplyControls(page, 'The reloaded two-reply conversation before Retry');
       await expectNewestRetryOnly(page, 'The reloaded two-reply conversation before Retry');
-      const deniedAssistant = historyBeforeRetry.entries
-        .filter((entry) => entry.message.role === 'assistant')
-        .at(-1);
-      if (deniedAssistant === undefined || typeof deniedAssistant.message.id !== 'string') {
-        throw new Error('the newest denied reply has no canonical assistant anchor');
-      }
-      expect(deniedAssistant.runId, 'the newest Retry anchor is the denied reply run').toBe(tryOnRunId);
-      const deniedAnchorId = deniedAssistant.message.id;
+      const deniedJournal = await readAgentRunPage(
+        page.request, serviceUrl, tryOnRunId, headers, 0,
+      );
+      const deniedAnchorId = newestRootVisibleReplyWireId(
+        wireEventsOf(deniedJournal), 'The original denied reply journal at Retry',
+      );
+      expect(deniedAnchorId, 'the rebuilt denied reply anchor is the journal wire id, not a synthesized history id')
+        .not.toMatch(/^history:/);
 
       // ---- Retry the newest denied reply: it parks on the same approval. ---------------------
       const retryTurn = await chatTurnFrom(
@@ -6664,6 +6671,8 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       ], 'The three-reply conversation before the Retry Stop');
       await expectSingleBranchReplyControls(page, 'The three-reply conversation before the Retry Stop');
       await expectNewestRetryOnly(page, 'The three-reply conversation before the Retry Stop');
+      // The terminal reload keeps the journal row for this current run, so its newest root
+      // visible reply is anchored by the final root TEXT_MESSAGE_CONTENT wire messageId.
       await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
       historyBeforeStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(historyReplyText(historyBeforeStop, wardrobeRunId), 'the reloaded delegated reply stays canonical history')
@@ -6678,14 +6687,14 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       ], 'The reloaded three-reply conversation before the Retry Stop');
       await expectSingleBranchReplyControls(page, 'The reloaded three-reply conversation before the Retry Stop');
       await expectNewestRetryOnly(page, 'The reloaded three-reply conversation before the Retry Stop');
-      const wardrobeAssistant = historyBeforeStop.entries
-        .filter((entry) => entry.message.role === 'assistant')
-        .at(-1);
-      if (wardrobeAssistant === undefined || typeof wardrobeAssistant.message.id !== 'string') {
-        throw new Error('the newest delegated reply has no canonical assistant anchor');
-      }
-      expect(wardrobeAssistant.runId, 'the newest anchor is the delegated reply run').toBe(wardrobeRunId);
-      const wardrobeAnchorId = wardrobeAssistant.message.id;
+      const wardrobeJournal = await readAgentRunPage(
+        page.request, serviceUrl, wardrobeRunId, headers, 0,
+      );
+      const wardrobeAnchorId = newestRootVisibleReplyWireId(
+        wireEventsOf(wardrobeJournal), 'The completed delegated reply journal at Retry Stop',
+      );
+      expect(wardrobeAnchorId, 'the rebuilt delegated reply anchor is the journal wire id, not a synthesized history id')
+        .not.toMatch(/^history:/);
 
       const retryAccepted = page.waitForResponse(
         agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }),

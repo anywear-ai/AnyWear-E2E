@@ -431,6 +431,41 @@ export function wireEventsOf(page: AgentRunPage): AguiEvent[] {
   });
 }
 
+/**
+ * The wire message id the rebuilt newest visible root reply exposes as its Retry anchor.
+ *
+ * After a terminal cold rebuild the Client folds the run journal and keeps journal assistant
+ * rows for the current run. `foldJournalMessages` creates a root assistant row from every
+ * non-empty `TEXT_MESSAGE_CONTENT` messageId (child-scoped rows excluded), and the snapshot
+ * fold joins adjacent root assistant rows using the final text-bearing row's id. That wire id
+ * — not the canonical history's synthesized `history:<runId>:<stepNo>` row id — is what the
+ * delivered Client's `visibleReplyAnchor` sends as `retryTarget.targetAssistantId`.
+ */
+export function newestRootVisibleReplyWireId(
+  events: readonly AguiEvent[],
+  where = 'The newest visible root reply journal',
+): string {
+  const order: string[] = [];
+  const byId = new Map<string, string>();
+  for (const event of events) {
+    if (event.type !== 'TEXT_MESSAGE_CONTENT') continue;
+    const subagentRunId = event.payload.subagentRunId;
+    if (typeof subagentRunId === 'string' && subagentRunId.length > 0) continue;
+    const messageId = textOf(event.payload.messageId);
+    const delta = event.payload.delta;
+    if (messageId === undefined || typeof delta !== 'string' || delta.length === 0) continue;
+    if (!byId.has(messageId)) order.push(messageId);
+    byId.set(messageId, `${byId.get(messageId) ?? ''}${delta}`);
+  }
+  for (let index = order.length - 1; index >= 0; index -= 1) {
+    const messageId = order[index];
+    if ((byId.get(messageId) ?? '').trim().length > 0) return messageId;
+  }
+  throw new AgentWireFailure(
+    `${where}: the journal exposes no root assistant visible text messageId for the rebuilt reply anchor`,
+  );
+}
+
 /** The journal position one event carries in `metadata.anywear.seq`. */
 export function seqOfEvent(event: unknown): number | undefined {
   if (!isRecord(event) || !isRecord(event.metadata)) return undefined;
