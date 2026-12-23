@@ -319,6 +319,40 @@ export interface AgentRunPage {
   readonly events: readonly AgentRunEvent[];
 }
 
+/** A run-page continuation this read cannot follow safely (ADR-0045 §6, `events-page.ts`). */
+export class AgentRunPageFailure extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgentRunPageFailure';
+  }
+}
+
+/**
+ * The most run pages one `readAgentRunPage` call follows.
+ *
+ * A page carries up to 1,000 events and a run's journal is bounded by its own terminal
+ * recording, so 100 pages is far beyond any complete read. The bound exists so a cursor that
+ * advances while still claiming there is more can never make the helper loop indefinitely.
+ */
+export const AGENT_RUN_PAGE_MAX_PAGES = 100;
+
+type AgentRunPageContinuationReason = 'event_limit' | 'byte_limit' | 'event_too_large';
+
+interface AgentRunPageContinuation {
+  readonly reason: AgentRunPageContinuationReason;
+  readonly nextSeq: number;
+  readonly accept: 'application/json' | 'text/event-stream';
+}
+
+const AGENT_RUN_PAGE_CONTINUATION_ACCEPT: Record<
+  AgentRunPageContinuationReason,
+  'application/json' | 'text/event-stream'
+> = {
+  event_limit: 'application/json',
+  byte_limit: 'application/json',
+  event_too_large: 'text/event-stream',
+};
+
 function parseRunEvent(value: unknown): AgentRunEvent | undefined {
   if (!isRecord(value)) return undefined;
   const seq = numberOf(value.seq);
@@ -334,12 +368,55 @@ function parseRunEvent(value: unknown): AgentRunEvent | undefined {
   };
 }
 
+/** Validate one `continuation` marker against the Agent's `events-page.ts` contract. */
+function parseAgentRunPageContinuation(
+  value: unknown,
+  url: string,
+  lastSeq: number,
+): AgentRunPageContinuation {
+  if (!isRecord(value)) {
+    throw new AgentRunPageFailure(
+      `The deployed agent's run page read failed: GET ${url} answered a continuation that is not an object `
+      + `(${JSON.stringify(value)})`,
+    );
+  }
+  const reason = value.reason;
+  if (reason !== 'event_limit' && reason !== 'byte_limit' && reason !== 'event_too_large') {
+    throw new AgentRunPageFailure(
+      `The deployed agent's run page read failed: GET ${url} answered continuation reason `
+      + `${JSON.stringify(value.reason)}; expected event_limit, byte_limit or event_too_large`,
+    );
+  }
+  const nextSeq = numberOf(value.next_seq);
+  if (nextSeq === undefined || nextSeq <= lastSeq) {
+    throw new AgentRunPageFailure(
+      `The deployed agent's run page read failed: GET ${url} answered continuation next_seq `
+      + `${JSON.stringify(value.next_seq)} for last_seq ${lastSeq}; next_seq must be greater than last_seq`,
+    );
+  }
+  const accept = AGENT_RUN_PAGE_CONTINUATION_ACCEPT[reason];
+  if (value.accept !== accept) {
+    throw new AgentRunPageFailure(
+      `The deployed agent's run page read failed: GET ${url} answered continuation accept `
+      + `${JSON.stringify(value.accept)} for reason ${reason}; expected ${accept}`,
+    );
+  }
+  return { reason, nextSeq, accept };
+}
+
 /**
- * One run page read, from `afterSeq` onwards, validated before it is used.
+ * One run read from `afterSeq` through the journal's end, following every JSON continuation.
  *
  * `afterSeq` is the warm reattach's own parameter: a client that lost a stream reconnects with
- * the position it last applied, and the page answers only what is committed after it. A
- * malformed page is a named failure rather than a silently empty observation.
+ * the position it last applied, and the read answers only what is committed after it. Each
+ * JSON page is bounded by the agent (1,000 events or 204,800 bytes), so a page stopped at
+ * either bound carries a `continuation`; the read follows it at `after_seq=last_seq`, never
+ * `next_seq`, which names the first event that page did not deliver. The next request sends
+ * `Accept: continuation.accept`, every page's events are accumulated in order, and the
+ * returned status, terminal and `lastSeq` are the final page's. A malformed or
+ * non-progressing continuation is a named `AgentRunPageFailure`; `event_too_large` is refused
+ * by name because this JSON-only read does not implement the SSE replay that continuation
+ * asks for.
  */
 export async function readAgentRunPage(
   request: APIRequestContext,
@@ -348,51 +425,79 @@ export async function readAgentRunPage(
   headers: Record<string, string>,
   afterSeq = 0,
 ): Promise<AgentRunPage> {
-  const url = agentURLOf(serviceUrl, `/runs/${encodeURIComponent(runId)}/events?after_seq=${afterSeq}`);
-  const response = await request.get(url, {
-    headers: { ...headers, Accept: 'application/json' },
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  const status = response.status();
-  if (status !== 200) {
-    const code = errorCodeOf(await agentJsonBody(response));
-    throw new Error(
-      `The deployed agent's run page read failed: GET ${url} answered HTTP ${status}${code === undefined ? '' : ` (${code})`}`,
-    );
-  }
-  const contentType = response.headers()['content-type'];
-  if (!isJsonContentType(contentType)) {
-    throw new Error(
-      `The deployed agent's run page read failed: GET ${url} answered content-type ${String(contentType)} instead of JSON`,
-    );
-  }
-  const body: unknown = await agentJsonBody(response);
-  if (!isRecord(body)) {
-    throw new Error(`The deployed agent's run page read failed: GET ${url} answered no JSON object`);
-  }
-  const observedRunId = textOf(body.run_id);
-  const runStatus = textOf(body.status);
-  const terminal = body.terminal;
-  const lastSeq = numberOf(body.last_seq);
-  const rawEvents = body.events;
-  if (observedRunId !== runId || runStatus === undefined || typeof terminal !== 'boolean'
-    || lastSeq === undefined || !Array.isArray(rawEvents)) {
-    throw new Error(
-      `The deployed agent's run page read failed: GET ${url} answered a malformed page `
-      + `(run_id ${JSON.stringify(body.run_id)}, status ${JSON.stringify(body.status)}, `
-      + `terminal ${JSON.stringify(body.terminal)}, last_seq ${JSON.stringify(body.last_seq)}, `
-      + `events ${Array.isArray(body.events) ? 'array' : JSON.stringify(body.events)})`,
-    );
-  }
   const events: AgentRunEvent[] = [];
-  for (const value of rawEvents) {
-    const event = parseRunEvent(value);
-    if (event === undefined) {
-      throw new Error(`The deployed agent's run page read failed: GET ${url} answered an event without a seq and kind`);
+  let requestAfterSeq = afterSeq;
+  let accept = 'application/json';
+  for (let pageNumber = 1; ; pageNumber += 1) {
+    if (pageNumber > AGENT_RUN_PAGE_MAX_PAGES) {
+      throw new AgentRunPageFailure(
+        `The deployed agent's run page read for ${runId} exceeded the ${AGENT_RUN_PAGE_MAX_PAGES}-page bound `
+        + `at after_seq=${requestAfterSeq}`,
+      );
     }
-    events.push(event);
+    const url = agentURLOf(serviceUrl, `/runs/${encodeURIComponent(runId)}/events?after_seq=${requestAfterSeq}`);
+    const response = await request.get(url, {
+      headers: { ...headers, Accept: accept },
+      timeout: AGENT_READ_TIMEOUT_MS,
+    });
+    const status = response.status();
+    if (status !== 200) {
+      const code = errorCodeOf(await agentJsonBody(response));
+      throw new Error(
+        `The deployed agent's run page read failed: GET ${url} answered HTTP ${status}${code === undefined ? '' : ` (${code})`}`,
+      );
+    }
+    const contentType = response.headers()['content-type'];
+    if (!isJsonContentType(contentType)) {
+      throw new Error(
+        `The deployed agent's run page read failed: GET ${url} answered content-type ${String(contentType)} instead of JSON`,
+      );
+    }
+    const body: unknown = await agentJsonBody(response);
+    if (!isRecord(body)) {
+      throw new Error(`The deployed agent's run page read failed: GET ${url} answered no JSON object`);
+    }
+    const observedRunId = textOf(body.run_id);
+    const runStatus = textOf(body.status);
+    const terminal = body.terminal;
+    const lastSeq = numberOf(body.last_seq);
+    const rawEvents = body.events;
+    if (observedRunId !== runId || runStatus === undefined || typeof terminal !== 'boolean'
+      || lastSeq === undefined || !Array.isArray(rawEvents)) {
+      throw new Error(
+        `The deployed agent's run page read failed: GET ${url} answered a malformed page `
+        + `(run_id ${JSON.stringify(body.run_id)}, status ${JSON.stringify(body.status)}, `
+        + `terminal ${JSON.stringify(body.terminal)}, last_seq ${JSON.stringify(body.last_seq)}, `
+        + `events ${Array.isArray(body.events) ? 'array' : JSON.stringify(body.events)})`,
+      );
+    }
+    for (const value of rawEvents) {
+      const event = parseRunEvent(value);
+      if (event === undefined) {
+        throw new Error(`The deployed agent's run page read failed: GET ${url} answered an event without a seq and kind`);
+      }
+      events.push(event);
+    }
+    if (body.continuation === undefined) {
+      return { runId: observedRunId, status: runStatus, terminal, lastSeq, events };
+    }
+    const continuation = parseAgentRunPageContinuation(body.continuation, url, lastSeq);
+    if (continuation.reason === 'event_too_large') {
+      throw new AgentRunPageFailure(
+        `The deployed agent's run page read stopped for ${runId} at after_seq=${requestAfterSeq} with `
+        + `event_too_large at last_seq=${lastSeq} (next_seq ${continuation.nextSeq}); `
+        + `Accept: ${continuation.accept} would replay it over SSE, which readAgentRunPage does not support`,
+      );
+    }
+    if (lastSeq <= requestAfterSeq) {
+      throw new AgentRunPageFailure(
+        `The deployed agent's run page read for ${runId} did not make progress: GET ${url} answered `
+        + `last_seq ${lastSeq} with a continuation, which is not beyond the request's after_seq=${requestAfterSeq}`,
+      );
+    }
+    requestAfterSeq = lastSeq;
+    accept = continuation.accept;
   }
-  return { runId: observedRunId, status: runStatus, terminal, lastSeq, events };
 }
 
 /** The run page's events placed on the wire: `kind` is the payload's own `type`, `seq` is `metadata.anywear.seq`. */
@@ -1565,6 +1670,7 @@ export async function waitForAgentRunPage(
       try {
         page = await readAgentRunPage(request, serviceUrl, runId, headers);
       } catch (error) {
+        if (error instanceof AgentRunPageFailure) throw error;
         lastReadError = messageOf(error);
         return false;
       }
@@ -1573,7 +1679,8 @@ export async function waitForAgentRunPage(
       return predicate(page);
     }, { timeout: wait.timeout, intervals: wait.intervals ?? [250, 500, 1_000, 2_000] }).toBe(true);
   } catch (error) {
-    if (error instanceof AgentWaitFailure || error instanceof AgentWireFailure) throw error;
+    if (error instanceof AgentWaitFailure || error instanceof AgentWireFailure
+      || error instanceof AgentRunPageFailure) throw error;
     const observed = lastPage === undefined
       ? 'the run page was never read'
       : `last observed status ${lastPage.status}, terminal ${String(lastPage.terminal)}, ${lastPage.events.length} events`;
