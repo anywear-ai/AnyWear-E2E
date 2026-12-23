@@ -261,11 +261,24 @@ export function toolCallArgumentsOf(
 export interface ThreadHistoryMessage {
   readonly runId: string;
   readonly message: Record<string, unknown>;
+  /** The canonical user occurrence the history exposes as the only Edit target. */
+  readonly occurrenceId?: string;
+}
+
+/** The actions the canonical conversation read currently permits (#528). */
+export interface ThreadHistoryOperations {
+  readonly send: boolean;
+  readonly edit: boolean;
+  readonly retry: boolean;
 }
 
 /** The complete conversation-wide history, after following every page cursor. */
 export interface ThreadHistory {
   readonly threadId: string;
+  /** The opaque revision every page of this read was bound to. */
+  readonly transcriptRevision: string;
+  /** The action eligibility reported by the first page of this read. */
+  readonly operations: ThreadHistoryOperations;
   readonly entries: readonly ThreadHistoryMessage[];
   readonly pages: number;
 }
@@ -287,6 +300,8 @@ export async function readThreadHistory(
   let after: string | null = null;
   let pages = 0;
   let lastCursor: string | null = null;
+  let transcriptRevision: string | undefined;
+  let operations: ThreadHistoryOperations | undefined;
   do {
     const query = new URLSearchParams({ limit: '50' });
     if (after !== null) query.set('after', after);
@@ -310,6 +325,29 @@ export async function readThreadHistory(
     if (!isRecord(body) || body.thread_id !== threadId || !Array.isArray(body.messages)) {
       throw new Error(`GET ${url} answered a malformed history page`);
     }
+    if (typeof body.transcript_revision !== 'string' || !/^(0|[1-9][0-9]*)$/.test(body.transcript_revision)) {
+      throw new Error(
+        `GET ${url} answered transcript_revision ${JSON.stringify(body.transcript_revision)} instead of a decimal revision token`,
+      );
+    }
+    const pageRevision = body.transcript_revision;
+    if (transcriptRevision !== undefined && pageRevision !== transcriptRevision) {
+      throw new Error(
+        `GET ${url} changed transcript_revision from ${transcriptRevision} to ${pageRevision} inside one history read`,
+      );
+    }
+    transcriptRevision = pageRevision;
+    const rawOperations = body.operations;
+    if (!isRecord(rawOperations) || typeof rawOperations.send !== 'boolean'
+      || typeof rawOperations.edit !== 'boolean' || typeof rawOperations.retry !== 'boolean') {
+      throw new Error(`GET ${url} answered operations without boolean send/edit/retry members`);
+    }
+    const pageOperations: ThreadHistoryOperations = {
+      send: rawOperations.send,
+      edit: rawOperations.edit,
+      retry: rawOperations.retry,
+    };
+    if (operations === undefined) operations = pageOperations;
     const next = body.next_cursor;
     if (next !== null && (typeof next !== 'string' || next.length === 0)) {
       throw new Error(`GET ${url} answered next_cursor neither null nor a non-empty cursor`);
@@ -319,7 +357,28 @@ export async function readThreadHistory(
         || typeof raw.message.role !== 'string' || typeof raw.message.id !== 'string') {
         throw new Error(`GET ${url} answered a history entry without run_id and an AG-UI message id/role`);
       }
-      entries.push({ runId: raw.run_id, message: raw.message });
+      let occurrenceId: string | undefined;
+      if (raw.occurrence_id !== undefined) {
+        if (typeof raw.occurrence_id !== 'string' || !/^user:.+:[0-9]+$/.test(raw.occurrence_id)) {
+          throw new Error(
+            `GET ${url} answered occurrence_id ${JSON.stringify(raw.occurrence_id)} instead of a canonical user occurrence`,
+          );
+        }
+        occurrenceId = raw.occurrence_id;
+      }
+      if (raw.message.role === 'user') {
+        if (occurrenceId === undefined) {
+          throw new Error(`GET ${url} answered a user history entry without its canonical occurrence_id`);
+        }
+        if (typeof raw.message.content === 'string' && raw.message.id !== occurrenceId) {
+          throw new Error(
+            `GET ${url} answered text-only user ${occurrenceId} with message id ${JSON.stringify(raw.message.id)}`,
+          );
+        }
+      } else if (occurrenceId !== undefined) {
+        throw new Error(`GET ${url} answered a non-user ${String(raw.message.role)} entry with occurrence_id ${occurrenceId}`);
+      }
+      entries.push({ runId: raw.run_id, message: raw.message, ...(occurrenceId === undefined ? {} : { occurrenceId }) });
     }
     if (next !== null && next === lastCursor) {
       throw new Error(`GET ${url} repeated next_cursor ${next}; the history pager did not advance`);
@@ -329,7 +388,10 @@ export async function readThreadHistory(
     pages += 1;
     if (pages > 100) throw new Error(`GET ${url} did not finish within 100 history pages`);
   } while (after !== null);
-  return { threadId, entries, pages };
+  if (transcriptRevision === undefined || operations === undefined) {
+    throw new Error(`GET the conversation history for ${threadId} returned no page`);
+  }
+  return { threadId, transcriptRevision, operations, entries, pages };
 }
 
 /** One `ACTIVITY_SNAPSHOT`-shaped history message, validated as refs-only. */
@@ -353,6 +415,9 @@ export interface AgentImageCapability {
   readonly types: readonly string[];
   readonly maxImagesPerMessage: number;
   readonly maxImagesPerReply: number;
+  readonly edit: boolean;
+  readonly retry: boolean;
+  readonly revisionCursor: boolean;
 }
 
 /**
@@ -384,12 +449,20 @@ export async function readAgentImageCapabilities(
     || typeof output.max_images_per_message !== 'number') {
     throw new Error(`The deployed agent capabilities precondition failed: GET ${url} answered a malformed image capability shape`);
   }
+  if (typeof body.edit !== 'boolean' || typeof body.retry !== 'boolean' || typeof body.revision_cursor !== 'boolean') {
+    throw new Error(
+      `The deployed agent capabilities precondition failed: GET ${url} answered no boolean edit/retry/revision_cursor single-branch flags`,
+    );
+  }
   return {
     available: input.available,
     visionModelConfigured: input.vision_model_configured,
     types: input.types as string[],
     maxImagesPerMessage: input.max_images_per_message,
     maxImagesPerReply: output.max_images_per_message,
+    edit: body.edit,
+    retry: body.retry,
+    revisionCursor: body.revision_cursor,
   };
 }
 
@@ -582,9 +655,17 @@ export async function renderedChatMessages(page: Page): Promise<readonly Rendere
         retryVisible,
       };
     });
+    // Action bars put tooltip labels (Edit, Copy, Retry, …) in visually hidden spans. Those
+    // labels are chrome, not message text, so the transcript reader excludes them just as it
+    // excludes image figures and task details from the user/assistant prose it reports.
+    const prose = message.cloneNode(true) as HTMLElement;
+    for (const chrome of Array.from(prose.querySelectorAll(
+      '.aui-user-action-bar-wrapper, .aui-assistant-action-bar-root, .aui-branch-picker-root, '
+      + '[data-slot="aui_user-branch-picker"]',
+    ))) chrome.remove();
     return {
       role,
-      text: (message.textContent ?? '').trim(),
+      text: (prose.textContent ?? '').trim(),
       userImages,
       figures,
     };

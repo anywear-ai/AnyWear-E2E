@@ -20,9 +20,9 @@ import { imageActivitiesOf, type ImageDescriptor } from './agent-chat-images.js'
  * published surfaces: the AG-UI events the Agent wrote to the run's journal (also the live
  * stream), the official assistant-ui DOM the summoned layer's Thread renders (through its
  * public `data-slot` hooks and accessible names), and the conversation-wide canonical history
- * read. The #517 summoned layer's pre-#528 session composition renders no pending reply slot,
- * BranchPicker, Refresh/Reload, Export or earlier-user Edit control; the DOM readers here count
- * only the assistant message roots the session transcript actually renders.
+ * read. The #517/#528 summoned layer renders the single-branch transcript with earlier-user
+ * Edit and newest-only Retry, and no BranchPicker, arbitrary Refresh/Reload or Export; the DOM
+ * readers here count only the assistant message roots the session transcript actually renders.
  *
  * The focus is the ownership boundary that #509 introduced: one root-owned task call, one
  * attributed child run, one transport-only task result, and a task card whose nested transcript
@@ -528,6 +528,8 @@ export interface RootReplySnapshot {
   readonly tasks: readonly TaskCardSnapshot[];
   readonly copyButtons: number;
   readonly refreshButtons: number;
+  /** Message-level Retry controls in the official assistant action bar. */
+  readonly retryButtons: number;
   readonly moreButtons: number;
   readonly imageIds: readonly string[];
   readonly figures: readonly RootReplyFigure[];
@@ -542,8 +544,8 @@ export interface RootReplySnapshot {
  * fallbacks) and the reasoning disclosures, so a leaked child answer or a reasoning block can
  * never satisfy the root-reply text assertion.
  *
- * Only `aui_assistant-message-root` assistant messages are read. In the #517 summoned layer's
- * pre-#528 session transcript that includes the live, parked and settled replies; the
+ * Only `aui_assistant-message-root` assistant messages are read. In the #517/#528 summoned layer
+ * that includes the live, parked and settled replies; the
  * delivered #508 I+B one-slot pending marker (`aui_assistant-message-pending`) is not rendered
  * by that composition and is excluded from every count, text, task and image field here.
  */
@@ -636,11 +638,16 @@ export async function renderedRootReplies(page: Page): Promise<readonly RootRepl
         .filter((node) => node.closest('[data-slot="stylist-task"]') === null)
         .map((node) => normalize((node as HTMLElement).innerText));
       const buttons = Array.from(root.querySelectorAll('button')).map(buttonName);
+      const actionBar = root.querySelector('.aui-assistant-action-bar-root');
+      const actionButtonNames = actionBar === null
+        ? []
+        : Array.from(actionBar.querySelectorAll('button')).map(buttonName);
       return {
         text,
         tasks,
         copyButtons: buttons.filter((name) => name === 'Copy').length,
         refreshButtons: buttons.filter((name) => name === 'Refresh').length,
+        retryButtons: actionButtonNames.filter((name) => name === 'Retry').length,
         moreButtons: buttons.filter((name) => name === 'More').length,
         imageIds: figures.map((figure) => figure.imageId),
         figures,
