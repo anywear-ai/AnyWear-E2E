@@ -64,7 +64,6 @@ import {
   durableRunIdOfRunId,
   expectedAssistantTranscript,
   interruptsOf,
-  newestRootVisibleReplyWireId,
   observeJournalKeepalives,
   outcomeTypeOf,
   postDeletedApprovalDecision,
@@ -94,6 +93,7 @@ import {
   type ProtocolRun,
   type WireInterrupt,
 } from './support/agent-chat.js';
+import { newestRootVisibleReplyWireId } from './support/retry-anchor.js';
 import {
   AGENT_ECS_CLUSTER,
   AGENT_ECS_SERVICE,
@@ -5257,7 +5257,8 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         expect(afterFollow[0].text, 'the earlier reply keeps child text out of its root text').not.toContain(needle);
       }
 
-      // Reload after the next turn: both replies come from canonical history with no child sibling.
+      // Reload after the next turn: canonical history supplies the prior run while the terminal
+      // latest_run's journal fold supplies the current run; both render once with no child sibling.
       await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
       await expect.poll(async () => {
         const replies = await renderedRootReplies(page);
@@ -5620,7 +5621,8 @@ test.describe('Stop on an active delegated card settles the authoritative root r
         { role: 'assistant', text: tailReplyText },
       ], 'The two ordinary replies after Stop');
 
-      // ---- Reload: the two ordinary replies persist, rebuilt from canonical history. ------------
+      // ---- Reload: canonical history plus the terminal current run's journal fold keep both
+      // ---- ordinary replies. ----------------------------------------------------------------------
       await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
       await expect.poll(async () => {
         const texts = (await renderedRootReplies(page)).map((reply) => reply.text);
