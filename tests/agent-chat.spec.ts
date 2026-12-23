@@ -77,6 +77,7 @@ import {
   resumeOfRunInput,
   scanInvocations,
   settleCapturedGenerations,
+  singleBranchAdmissionOf,
   snapshotMessagesOf,
   statusOfTerminator,
   subagentFactsOf,
@@ -92,6 +93,7 @@ import {
   type ProtocolRun,
   type WireInterrupt,
 } from './support/agent-chat.js';
+import { newestRootVisibleReplyWireId } from './support/retry-anchor.js';
 import {
   AGENT_ECS_CLUSTER,
   AGENT_ECS_SERVICE,
@@ -158,11 +160,15 @@ import {
  * composer while asserting the URL, browser history length and document stay unchanged, and the
  * top-row chat link is absent. A reload starts with the layer closed, so
  * `reloadAndOpenStylist` reloads the same Workbench URL and re-summons the layer, whose
- * per-subject store restores the selection. The pre-#528 session transcript renders no
- * earlier-user Edit, arbitrary-reply Refresh/Reload, view-original/undo/rollback reveal,
- * BranchPicker or Export control; the scenes assert their absence. The final scene covers the
- * server-backed conversation list, inline Rename, the official Delete chat Dialog and asset
- * survival across two signed-in browser contexts.
+ * per-subject store restores the selection. Under #528 the session transcript is one linear
+ * chain: earlier-user Edit remains (including the earlier text-only prompt), only the newest
+ * committed reply offers Retry, and no arbitrary-reply Refresh/Reload, branch picker/count,
+ * view-original/undo/rollback reveal or Export control is accepted. Option B renders every
+ * text-only prompt once and interleaved in order after reload; the three #528 scenarios prove
+ * the destructive Edit cut, newest-leaf Retry success and its Deny/Stop rollback, plus the
+ * fresh-account cutover boundary. The final scene covers the server-backed conversation list,
+ * inline Rename, the official Delete chat Dialog and asset survival across two signed-in
+ * browser contexts.
  *
  * **What the wire is.** The agent emits AG-UI 1.0 events (`AnyWear-Meta` ADR-0045 §1): a
  * protocol run opens with `RUN_STARTED`, closes with `RUN_FINISHED` or `RUN_ERROR`, and carries
@@ -207,7 +213,8 @@ import {
  * another agent scenario, and no other `@regression` scenario touches `/chat`. Within the file
  * the approval scene runs first, then the kill, then the refused call and the three #527
  * real-model wording-evidence scenes, then the image-chat scene, the delegated-reply scenes,
- * the active-Stop scene and the conversation-session scene.
+ * the active-Stop scene, the destructive Edit / newest-leaf Retry scenes and the
+ * conversation-session scene.
  *
  * Every wait is a bounded `expect.poll` that states the behaviour it outlasts, never a latency
  * assertion. Every missing precondition — an unreadable agent health, an ungranted
@@ -577,34 +584,54 @@ function sendMessage(page: Page): Locator {
 }
 
 /**
- * Assert the pre-#528 summoned layer exposes none of the withdrawn transcript controls.
+ * Assert the #528 single-branch transcript exposes no withdrawn branch or refresh surface.
  *
- * #517 hides or disables earlier-user Edit, arbitrary-reply Refresh/Reload, view-original /
- * undo / rollback reveals, BranchPicker and the target's excluded Export menu until #528 supplies
- * a conforming single-branch implementation. The assertions are scoped to the summoned layer so
- * a Workbench control behind it (for example an outfit's Edit opener) cannot satisfy or break
- * them. They assert absence, never a replacement UI promise.
+ * Earlier-user Edit is now the delivered control and is deliberately not asserted absent here;
+ * the reply-level replacement is newest-only Retry (asserted where a committed reply exists).
+ * Refresh/Reload, branch Previous/Next, More/Export and the branch picker are removed from the
+ * whole conversation view. The picker assertion is document-wide, not merely layer-scoped, so a
+ * portal or sibling node cannot hide a branch count outside the named region.
  */
-async function expectNoWithdrawnReplyControls(page: Page, description: string): Promise<void> {
+async function expectSingleBranchReplyControls(page: Page, description: string): Promise<void> {
   const layer = stylistLayer(page);
-  for (const name of ['Edit', 'Refresh', 'Reload', 'Previous', 'Next', 'More']) {
+  for (const name of ['Refresh', 'Reload', 'Previous', 'Next', 'More']) {
     await expect(
       layer.getByRole('button', { name, exact: true }),
-      `${description}: the pre-#528 summoned layer exposes no ${name} reply control`,
+      `${description}: the single-branch summoned layer exposes no ${name} reply control`,
     ).toHaveCount(0);
   }
   await expect(
     layer.getByText('Export as Markdown', { exact: true }),
-    `${description}: the pre-#528 summoned layer exposes no Export action`,
+    `${description}: the single-branch summoned layer exposes no Export action`,
   ).toHaveCount(0);
   await expect(
-    layer.locator('.aui-branch-picker-root'),
-    `${description}: the pre-#528 summoned layer renders no BranchPicker`,
+    page.locator('.aui-branch-picker-root'),
+    `${description}: no BranchPicker exists anywhere in the page, portal or pending view`,
   ).toHaveCount(0);
+}
+
+/**
+ * Assert only the newest committed assistant reply offers the message-level Retry action.
+ *
+ * This is the #528 replacement for the withdrawn arbitrary-reply Refresh expectation: an older
+ * reply has no Retry action at all (not even on hover/focus), while the last committed reply
+ * offers the action at rest. The method is only called once a committed terminal reply exists;
+ * during an active, parked or unresolved run the controls are asserted unavailable instead.
+ */
+async function expectNewestRetryOnly(page: Page, description: string): Promise<void> {
+  const replies = await renderedRootReplies(page);
+  expect(replies.length, `${description}: there is a committed reply to own the Retry action`)
+    .toBeGreaterThan(0);
+  for (let index = 0; index < replies.length - 1; index += 1) {
+    await expect(
+      assistantReplyRoot(page, index).getByRole('button', { name: 'Retry', exact: true }),
+      `${description}: older reply ${index} exposes no Retry action`,
+    ).toHaveCount(0);
+  }
   await expect(
-    layer.locator('.aui-user-action-edit'),
-    `${description}: the pre-#528 summoned layer renders no earlier-user Edit action`,
-  ).toHaveCount(0);
+    assistantReplyRoot(page, replies.length - 1).getByRole('button', { name: 'Retry', exact: true }),
+    `${description}: the newest committed reply offers Retry`,
+  ).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
 }
 
 /**
@@ -613,7 +640,8 @@ async function expectNoWithdrawnReplyControls(page: Page, description: string): 
  * At rest only the latest assistant reply's Copy action exists. An earlier reply reveals its
  * own Copy action while the pointer is over that reply or keyboard focus is inside its
  * focusable message root, and hides it again when the pointer/focus leaves. The withdrawn
- * pre-#528 controls must stay absent in every revealed state as well.
+ * branch/refresh controls must stay absent in every revealed state, and only the newest
+ * committed reply may expose Retry.
  */
 async function expectDesktopReplyCopyReveal(page: Page, description: string): Promise<void> {
   const readCopyButtons = async (): Promise<readonly number[]> => (
@@ -629,7 +657,8 @@ async function expectDesktopReplyCopyReveal(page: Page, description: string): Pr
     timeout: AGENT_CARD_WAIT_MS,
     intervals: [100, 250, 500, 1_000],
   }).toEqual(atRest);
-  await expectNoWithdrawnReplyControls(page, `${description} at rest`);
+  await expectSingleBranchReplyControls(page, `${description} at rest`);
+  await expectNewestRetryOnly(page, `${description} at rest`);
   await expect(
     assistantReplyRoot(page, replyCount - 1).getByRole('button', { name: 'Copy', exact: true }),
     `${description}: the latest reply's Copy action is visible at rest`,
@@ -648,7 +677,8 @@ async function expectDesktopReplyCopyReveal(page: Page, description: string): Pr
       root.getByRole('button', { name: 'Copy', exact: true }),
       `${description}: hovering earlier reply ${index} reveals its own Copy action`,
     ).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
-    await expectNoWithdrawnReplyControls(page, `${description} with reply ${index} hovered`);
+    await expectSingleBranchReplyControls(page, `${description} with reply ${index} hovered`);
+    await expectNewestRetryOnly(page, `${description} with reply ${index} hovered`);
     await messageInput(page).hover();
     await expect.poll(readCopyButtons, {
       timeout: AGENT_CARD_WAIT_MS,
@@ -665,7 +695,8 @@ async function expectDesktopReplyCopyReveal(page: Page, description: string): Pr
       root.getByRole('button', { name: 'Copy', exact: true }),
       `${description}: keyboard focus inside earlier reply ${index} reveals its own Copy action`,
     ).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
-    await expectNoWithdrawnReplyControls(page, `${description} with reply ${index} keyboard-focused`);
+    await expectSingleBranchReplyControls(page, `${description} with reply ${index} keyboard-focused`);
+    await expectNewestRetryOnly(page, `${description} with reply ${index} keyboard-focused`);
     await messageInput(page).hover();
     await messageInput(page).focus();
     await expect.poll(readCopyButtons, {
@@ -673,7 +704,8 @@ async function expectDesktopReplyCopyReveal(page: Page, description: string): Pr
       intervals: [100, 250, 500, 1_000],
     }).toEqual(atRest);
   }
-  await expectNoWithdrawnReplyControls(page, `${description} after focus left the earlier replies`);
+  await expectSingleBranchReplyControls(page, `${description} after focus left the earlier replies`);
+  await expectNewestRetryOnly(page, `${description} after focus left the earlier replies`);
 }
 
 /**
@@ -688,7 +720,7 @@ function stylistLayer(page: Page): Locator {
 }
 
 /**
- * Open the chat surface the pre-#528 release candidate ships: the fixed floating `Ask Stylist`
+ * Open the #517/#528 summoned Stylist surface: the fixed floating `Ask Stylist`
  * launcher on a signed-in Workbench route.
  *
  * The scene presses the launcher rather than navigating to a route: the target has no `/stylist`
@@ -1572,7 +1604,7 @@ function expectNoForbiddenPendingApprovalCopy(text: string, description: string)
 /**
  * The parked reply's assistant prose in the summoned layer's single linear transcript.
  *
- * The #517 layer's pre-#528 session composition renders the parked reply as the assistant
+ * The delivered #517/#528 session composition renders the parked reply as the assistant
  * message that owns the official `ToolFallback` gate; it has no #508 one-slot pending marker.
  * The official Markdown text is read from that reply while excluding the gate, tool group,
  * task card and reasoning content, so the wording evidence is still the model's assistant
@@ -1686,17 +1718,22 @@ async function attachStartVtoWordingEvidence(
   const finalReply = evidence.finalCommittedRootReply;
   if (options.readDirectThreadDom === true && evidence.threadId !== null) {
     try {
-      await page.evaluate((threadId) => {
-        localStorage.setItem('anywear-chat', JSON.stringify({
-          state: { thinkingVisible: true, threadId, durableRunId: null, turnId: null },
-          version: 3,
-        }));
-      }, evidence.threadId);
-      // The capability-enabled #517 Client adopts a server-verified legacy pointer through the
-      // summoned layer only: /stylist no longer exists. Seed the pointer, reload a Workbench
-      // route and summon the layer so the capture uses the target entry path.
+      // #528 clears pre-upgrade chat pointers and advertises the conversation list as the only
+      // selection path. Find the directly admitted thread through the owner-scoped list, open
+      // the summoned layer on a Workbench route and select that row; never seed legacy state.
       await page.goto('/dashboard', { timeout: AGENT_CARD_WAIT_MS });
       await openStylist(page);
+      const createdThread = (await listChatThreads(page, serviceUrl, headers))
+        .find((candidate) => candidate.thread_id === evidence.threadId);
+      if (createdThread === undefined) {
+        throw new Error(`the owner conversation list does not contain the direct thread ${evidence.threadId}`);
+      }
+      const chats = page.getByRole('list', { name: 'Chats' });
+      await chats.getByRole('button', { name: createdThread.title, exact: true }).click();
+      await expect(
+        stylistLayer(page).getByRole('heading', { name: createdThread.title, level: 3, exact: true }),
+        'selecting the direct thread from Chats shows its server title',
+      ).toHaveText(createdThread.title, { timeout: AGENT_CARD_WAIT_MS });
       await expect.poll(async () => await renderedTopLevelReplyCount(page), {
         timeout: AGENT_CARD_WAIT_MS,
         intervals: [250, 500, 1_000],
@@ -2232,6 +2269,12 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::delegated-reply-live-reload-next-turns'],
   ['cancels an active delegated card leaving no reply or error banner and keeps ordinary follow-up turns across reload',
     'agent-chat.spec.ts::delegated-stop-and-ordinary-follow-ups'],
+  ['replaces an earlier prompt only after Replace message and removes its retired suffix everywhere',
+    'agent-chat.spec.ts::single-branch-edit-destructive'],
+  ['replaces the newest reply in place without duplicating its parent prompt',
+    'agent-chat.spec.ts::single-branch-retry-success'],
+  ['keeps the old reply canonical when a newest-leaf Retry is denied or stopped',
+    'agent-chat.spec.ts::single-branch-retry-deny-stop-rollback'],
   ['shares a conversation across two signed-in contexts, renames it, deletes it and preserves images and wardrobe',
     'agent-chat.spec.ts::conversation-sessions-cross-context'],
 ]);
@@ -2359,7 +2402,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       ).toContainText(APPROVAL_PROMPT);
       wording.pendingAssistantProse.source = 'official assistant reply that owns the approval gate (rendered DOM), excluding the official gate/task/reasoning';
       wording.pendingAssistantProse.live = await parkedAssistantProse(page, 'The live parked try-on reply');
-      await expectNoWithdrawnReplyControls(page, 'The live parked try-on reply');
+      await expectSingleBranchReplyControls(page, 'The live parked try-on reply');
       // The approvals row the wire interrupt id named is the run the stream parked: one
       // identity, carried by the wire and the pending-only read, not by a product DOM hook.
       expect(rendered.runId, 'the approvals row names the run the stream started')
@@ -2460,7 +2503,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // answer. The rebuilt gate carries no data attribute: its identity is still the wire
       // interrupt id, which the outbound resume below must name.
       //
-      // The #517 summoned layer's pre-#528 session transcript renders the rebuilt parked reply
+      // The #517/#528 summoned layer renders the rebuilt parked reply
       // as the assistant message that owns the official approval gate. It exposes no #508
       // pending-reply slot marker, BranchPicker or whole-reply Refresh; the canonical history
       // read still carries only the prior committed runs.
@@ -2471,7 +2514,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         'the rebuilt parked gate states the exact start_vto approval copy before any decision',
       ).toContainText(APPROVAL_PROMPT);
       wording.pendingAssistantProse.rebuilt = await parkedAssistantProse(page, 'The rebuilt parked try-on reply');
-      await expectNoWithdrawnReplyControls(page, 'The rebuilt parked try-on reply');
+      await expectSingleBranchReplyControls(page, 'The rebuilt parked try-on reply');
       // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
       // every prior run restored from the history read (the active durable run is excluded)
       // followed by this parked run's journal snapshot — not the snapshot alone. The history
@@ -3256,7 +3299,7 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
 
       // The official surface settles to the one committed reply: no open approval control, and
       // the completed start_vto ToolFallback carries the denial result.
-      await expectNoWithdrawnReplyControls(page, 'The terminal denied reply');
+      await expectSingleBranchReplyControls(page, 'The terminal denied reply');
       await expect.poll(async () => await renderedTopLevelReplyCount(page), {
         timeout: AGENT_CARD_WAIT_MS,
         intervals: [100, 250, 500, 1_000],
@@ -3471,7 +3514,7 @@ test.describe('Stylist chat approved error returns no saved outfit with no effec
       // The official surface settles to the one committed reply: the Allow decision was the
       // historical action (the approved resume above), the open gate is gone, and the completed
       // start_vto ToolFallback carries the no-saved-outfit error.
-      await expectNoWithdrawnReplyControls(page, 'The terminal approved-error reply');
+      await expectSingleBranchReplyControls(page, 'The terminal approved-error reply');
       await expect.poll(async () => await renderedTopLevelReplyCount(page), {
         timeout: AGENT_CARD_WAIT_MS,
         intervals: [100, 250, 500, 1_000],
@@ -3568,10 +3611,14 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
     wording.readDirectThreadDom = false;
     try {
       const park = await postRunAgentInputTurn(page.request, serviceUrl, headers, {
-      threadId,
-      runId: randomUUID(),
-      messages,
-    }, 'The contaminated-history try-on park');
+        threadId,
+        runId: randomUUID(),
+        messages,
+        forwardedProps: {
+          turnId: randomUUID(),
+          runConfig: { anywear: { expectedRevision: '0' } },
+        },
+      }, 'The contaminated-history try-on park');
     expect(park.status, 'the direct new-thread try-on turn must be accepted as a stream').toBe(200);
     expectWellFormedAguiStream(park.stream, 'The contaminated-history parked protocol run');
     const parked = expectInterruptingPark(park.stream, 'The contaminated-history parked protocol run');
@@ -3593,6 +3640,8 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
     expect(park.requestBody.messages.map((message) => message.role),
       'the seeded transcript alternates user and assistant before the current user turn')
       .toEqual(['user', 'assistant', 'user', 'assistant', 'user']);
+    expect(singleBranchAdmissionOf(park.requestBody).expectedRevision,
+      'the first admission of a brand-new thread carries expectedRevision "0"').toBe('0');
 
     const pending = await waitForPendingApproval(page.request, serviceUrl, headers, interrupt.id, {
       timeout: AGENT_APPROVAL_ROW_WAIT_MS,
@@ -4783,7 +4832,7 @@ test.describe('Stylist chat exchanges images in both directions across turns, re
 // The model-owned choices are named in each prompt; every assertion then reads the Agent's
 // published AG-UI journal (wire identity, attribution and order), the official assistant-ui
 // DOM the summoned Stylist layer renders (top-level reply count, task card, transcript,
-// root images, and the absence of the pre-#528 withdrawn reply controls), and the
+// root images, newest-only Retry and the absence of arbitrary branch/refresh controls), and the
 // conversation-wide canonical history read. Nothing here asserts the deferred Decision-A
 // facts: no historical reasoning full text, no complete child trace and no timing after a
 // history rebuild. Reloads happen on the Workbench and re-summon the layer, as the target
@@ -4816,6 +4865,60 @@ function normalizedRenderedText(value: string): string {
     .replace(/ *\n */g, '\n')
     .replace(/\n+/g, ' ')
     .trim();
+}
+
+/** The text of every canonical user occurrence in history order (Option B). */
+function historyUserTexts(history: {
+  readonly entries: readonly { readonly message: Record<string, unknown> }[];
+}): string[] {
+  const texts: string[] = [];
+  for (const entry of history.entries) {
+    if (entry.message.role !== 'user') continue;
+    const content = entry.message.content;
+    if (typeof content === 'string') {
+      texts.push(content);
+      continue;
+    }
+    if (!Array.isArray(content)) continue;
+    texts.push(content
+      .filter((part): part is { readonly type: 'text'; readonly text: string } => (
+        recordOf(part) && part.type === 'text' && typeof part.text === 'string'
+      ))
+      .map((part) => part.text)
+      .join(''));
+  }
+  return texts;
+}
+
+/**
+ * Assert the settled Thread renders the expected user/assistant sequence exactly once.
+ *
+ * `renderedChatMessages` reads the official message roots in DOM order. User bubbles must carry
+ * the exact prompt text; assistant roots carry the same root text plus action-bar chrome, so the
+ * committed root text must be contained in that root. This is the Option B reload proof for the
+ * deployed Client: a text-only prompt cannot disappear just because its server occurrence is not
+ * a `CUSTOM` journal row.
+ */
+async function expectRenderedTranscript(
+  page: Page,
+  expected: readonly { readonly role: 'user' | 'assistant'; readonly text: string }[],
+  description: string,
+): Promise<void> {
+  await expect.poll(async () => (await renderedChatMessages(page)).map((message) => message.role), {
+    timeout: AGENT_CARD_WAIT_MS,
+    intervals: [250, 500, 1_000],
+  }).toEqual(expected.map((message) => message.role));
+  const rendered = await renderedChatMessages(page);
+  expect(rendered, `${description}: renders every expected message exactly once`).toHaveLength(expected.length);
+  for (const [index, message] of expected.entries()) {
+    const actual = normalizedRenderedText(rendered[index].text);
+    const wanted = normalizedRenderedText(message.text);
+    if (message.role === 'user') {
+      expect(actual, `${description}: user message ${index} is the exact prompt`).toBe(wanted);
+    } else {
+      expect(actual, `${description}: assistant message ${index} carries its committed root reply`).toContain(wanted);
+    }
+  }
 }
 
 /**
@@ -4928,6 +5031,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
           && replies[0].tasks[0].state === 'done'
           && replies[0].copyButtons === 1
           && replies[0].refreshButtons === 0
+          && replies[0].retryButtons === 1
           && replies[0].moreButtons === 0;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       const liveReplies = await renderedRootReplies(page);
@@ -4935,9 +5039,11 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       const live = liveReplies[0];
       expect(live.text, 'the one reply is the root-authored text, never the child answer').toBe(expectedRootText);
       expect(live.copyButtons, 'the root reply has exactly one Copy control').toBe(1);
-      expect(live.refreshButtons, 'the pre-#528 summoned layer exposes no arbitrary-reply Refresh control').toBe(0);
+      expect(live.refreshButtons, 'the single-branch layer exposes no arbitrary-reply Refresh control').toBe(0);
+      expect(live.retryButtons, 'the newest committed reply owns exactly one Retry control').toBe(1);
       expect(live.moreButtons, 'the summoned layer exposes no Export More menu').toBe(0);
-      await expectNoWithdrawnReplyControls(page, 'The live delegated reply');
+      await expectSingleBranchReplyControls(page, 'The live delegated reply');
+      await expectNewestRetryOnly(page, 'The live delegated reply');
       expect(live.tasks, 'the one root reply owns the single delegated task card').toHaveLength(1);
       expect(live.imageIds, 'the root wardrobe image belongs to the one root reply').toEqual([primary.imageId]);
       expect(live.figures[0]?.caption, 'the root image keeps its item name caption').toBe(itemCaption);
@@ -4967,8 +5073,10 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(liveTask.expanded, 'the task card starts collapsed').toBe('false');
       expect(liveTask.allButtons, 'no child Copy or Refresh control exists inside the task card')
         .not.toContain('Copy');
-      expect(liveTask.allButtons, 'no child Copy or Refresh control exists inside the task card')
+      expect(liveTask.allButtons, 'no child Copy, Refresh or Retry control exists inside the task card')
         .not.toContain('Refresh');
+      expect(liveTask.allButtons, 'no child Copy, Refresh or Retry control exists inside the task card')
+        .not.toContain('Retry');
       expect(liveTask.actionButtons, 'a completed non-gated task card has no approval actions').toEqual([]);
 
       // The state is conveyed by text and an icon; the icon is hidden from the accessible name.
@@ -5067,8 +5175,10 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(reloaded.text, 'reload keeps the final root reply text and excludes child text').toBe(expectedRootText);
       expect(reloaded.copyButtons, 'reload keeps one root Copy action bar').toBe(1);
       expect(reloaded.refreshButtons, 'reload exposes no arbitrary-reply Refresh control').toBe(0);
+      expect(reloaded.retryButtons, 'the single rebuilt newest reply exposes Retry').toBe(1);
       expect(reloaded.moreButtons, 'reload exposes no Export More menu').toBe(0);
-      await expectNoWithdrawnReplyControls(page, 'The reloaded delegated reply');
+      await expectSingleBranchReplyControls(page, 'The reloaded delegated reply');
+      await expectNewestRetryOnly(page, 'The reloaded delegated reply');
       expect(reloaded.imageIds, 'reload keeps the root show image on the one reply').toEqual([primary.imageId]);
       const reloadedFigure = await expectRootFigureLoaded(
         page,
@@ -5090,6 +5200,10 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .toContain(DELEGATED_CARD_LABEL);
       expect(reloaded.tasks[0].cardText).toContain('Done');
       expect(reloaded.tasks[0].expanded, 'the rebuilt card is collapsed by default (no fabricated open state)').toBe('false');
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: DELEGATED_SHOW_PROMPT },
+        { role: 'assistant', text: expectedRootText },
+      ], 'The reloaded delegated conversation');
 
       // ---- Next turn: a new reply is added, the old reply stays one reply with its images. ---
       const followTurn = await chatTurnFrom(
@@ -5143,7 +5257,8 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         expect(afterFollow[0].text, 'the earlier reply keeps child text out of its root text').not.toContain(needle);
       }
 
-      // Reload after the next turn: both replies come from canonical history with no child sibling.
+      // Reload after the next turn: canonical history supplies the prior run while the terminal
+      // latest_run's journal fold supplies the current run; both render once with no child sibling.
       await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
       await expect.poll(async () => {
         const replies = await renderedRootReplies(page);
@@ -5170,9 +5285,17 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .toBe(expectedRootText);
       expect(historyReplyText(nextHistory, followRunId), 'the follow-up tail reply is canonical after the next turn')
         .toBe(followReplyText);
+      expect(historyUserTexts(nextHistory), 'Option B keeps both text-only prompts after reload, once and in order')
+        .toEqual([DELEGATED_SHOW_PROMPT, DELEGATED_PLAIN_FOLLOW_UP]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: DELEGATED_SHOW_PROMPT },
+        { role: 'assistant', text: expectedRootText },
+        { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
+        { role: 'assistant', text: followReplyText },
+      ], 'The reloaded two-turn delegated conversation');
 
       // ---- A further ordinary turn: the earlier replies stay in order and the transcript
-      // ---- grows by exactly one reply; no branch or replacement is promised before #528. ----
+      // ---- grows by exactly one reply; Retry belongs only to the newest committed reply. ----
       const thirdTurn = await chatTurnFrom(
         page,
         agentOrigin,
@@ -5227,7 +5350,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         expect(thirdReplyText, 'the third turn never adopts the earlier child answer').not.toContain(needle);
       }
       await expectDesktopReplyCopyReveal(page, 'The three ordinary turns in the summoned layer');
-      await expectNoWithdrawnReplyControls(page, 'The three ordinary turns in the summoned layer');
+      await expectSingleBranchReplyControls(page, 'The three ordinary turns in the summoned layer');
       const thirdHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(
         [...new Set(thirdHistory.entries
@@ -5241,6 +5364,8 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .toBe(followReplyText);
       expect(historyReplyText(thirdHistory, thirdRunId), 'the third reply is canonical in order')
         .toBe(thirdReplyText);
+      expect(historyUserTexts(thirdHistory), 'Option B carries all three prompts once in canonical order')
+        .toEqual([DELEGATED_SHOW_PROMPT, DELEGATED_PLAIN_FOLLOW_UP, DELEGATED_TAIL_PROMPT]);
 
       // ---- A final reload rebuilds all three ordinary replies from the conversation history. ----
       await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
@@ -5252,12 +5377,20 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
           && replies[2].text === thirdReplyText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       await expectDesktopReplyCopyReveal(page, 'The reloaded three-reply conversation');
-      await expectNoWithdrawnReplyControls(page, 'The reloaded three-reply conversation');
+      await expectSingleBranchReplyControls(page, 'The reloaded three-reply conversation');
       const afterFinalReload = await renderedRootReplies(page);
       expect(afterFinalReload, 'reload rebuilds exactly the three ordinary replies in order').toHaveLength(3);
       expect(afterFinalReload[0].imageIds, 'the first delegated reply keeps its root image after the final reload')
         .toEqual([primary.imageId]);
       expect(afterFinalReload[2].tasks, 'the ordinary third reply creates no task card').toHaveLength(0);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: DELEGATED_SHOW_PROMPT },
+        { role: 'assistant', text: expectedRootText },
+        { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
+        { role: 'assistant', text: followReplyText },
+        { role: 'user', text: DELEGATED_TAIL_PROMPT },
+        { role: 'assistant', text: thirdReplyText },
+      ], 'The final reloaded delegated conversation');
 
       // The product assertion stands on its own; DirectTeardown runs separately in afterEach.
       productResult = 'passed';
@@ -5414,17 +5547,26 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       await expect.poll(async () => {
         const replies = await renderedRootReplies(page);
         return replies.length === 1 && replies[0].text.length > 0
-          && replies[0].refreshButtons === 0 && replies[0].moreButtons === 0;
+          && replies[0].refreshButtons === 0 && replies[0].retryButtons === 1 && replies[0].moreButtons === 0;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       const oldReply = (await renderedRootReplies(page))[0];
       expect(oldReply.text.length, 'the ordinary reply has a committed root text').toBeGreaterThan(0);
-      expect(oldReply.refreshButtons, 'the pre-#528 summoned layer exposes no arbitrary-reply Refresh control').toBe(0);
-      await expectNoWithdrawnReplyControls(page, 'The first ordinary reply after Stop');
+      expect(oldReply.refreshButtons, 'the single-branch layer exposes no arbitrary-reply Refresh control').toBe(0);
+      expect(oldReply.retryButtons, 'the first committed ordinary reply exposes Retry').toBe(1);
+      await expectSingleBranchReplyControls(page, 'The first ordinary reply after Stop');
+      await expectNewestRetryOnly(page, 'The first ordinary reply after Stop');
       const oldReplyText = oldReply.text;
       const oldHistory = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
       expect(historyReplyText(oldHistory, oldRunId), 'the ordinary reply is canonical history').toBe(oldReplyText);
+      expect(historyUserTexts(oldHistory), 'the cancelled user occurrence and the next ordinary prompt are both canonical')
+        .toEqual([WARDROBE_QUESTION, DELEGATED_PLAIN_FOLLOW_UP]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: WARDROBE_QUESTION },
+        { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
+        { role: 'assistant', text: oldReplyText },
+      ], 'The first ordinary reply after Stop');
 
-      // One more ordinary new turn adds one reply; no branch, replacement or refresh is promised.
+      // One more ordinary new turn adds one reply; the newest committed reply alone offers Retry.
       const tailTurn = await chatTurnFrom(
         page,
         agentOrigin,
@@ -5470,8 +5612,17 @@ test.describe('Stop on an active delegated card settles the authoritative root r
         .toBe(oldReplyText);
       expect(historyReplyText(tailHistory, tailRunId), 'the second ordinary reply is canonical history')
         .toBe(tailReplyText);
+      await expectNewestRetryOnly(page, 'The two ordinary replies after Stop');
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: WARDROBE_QUESTION },
+        { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
+        { role: 'assistant', text: oldReplyText },
+        { role: 'user', text: DELEGATED_TAIL_PROMPT },
+        { role: 'assistant', text: tailReplyText },
+      ], 'The two ordinary replies after Stop');
 
-      // ---- Reload: the two ordinary replies persist, rebuilt from canonical history. ------------
+      // ---- Reload: canonical history plus the terminal current run's journal fold keep both
+      // ---- ordinary replies. ----------------------------------------------------------------------
       await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
       await expect.poll(async () => {
         const texts = (await renderedRootReplies(page)).map((reply) => reply.text);
@@ -5480,9 +5631,1178 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       expect((await renderedRootReplies(page)).map((reply) => reply.text),
         'after reload the two ordinary replies are still visible in order')
         .toEqual([oldReplyText, tailReplyText]);
-      await expectNoWithdrawnReplyControls(page, 'The reloaded ordinary replies after Stop');
+      await expectSingleBranchReplyControls(page, 'The reloaded ordinary replies after Stop');
+      await expectNewestRetryOnly(page, 'The reloaded ordinary replies after Stop');
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: WARDROBE_QUESTION },
+        { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
+        { role: 'assistant', text: oldReplyText },
+        { role: 'user', text: DELEGATED_TAIL_PROMPT },
+        { role: 'assistant', text: tailReplyText },
+      ], 'The reloaded ordinary replies after Stop');
 
       // The product assertion stands on its own; DirectTeardown runs separately in afterEach.
+      productResult = 'passed';
+    } finally {
+      traffic.stop();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Single-branch stylist transcript (#528): destructive earlier-user Edit, newest-leaf
+// success-only Retry, and the Beta-only cutover boundary.
+//
+// The browser drives only the deployed Client's official message actions and dialog; the
+// assertions read the public AG-UI wire, the canonical conversation read, the run journal and
+// the rendered transcript. Edit replaces the user occurrence and the entire suffix at
+// admission. Retry is a separate action offered only on the newest committed reply and keeps
+// that reply canonical until terminal activation. No branch picker, arbitrary-reply Refresh or
+// hidden sibling is accepted anywhere.
+// ---------------------------------------------------------------------------------------------
+
+const SINGLE_BRANCH_SCENARIO_TIMEOUT_MS = 1_800_000;
+const SINGLE_BRANCH_UI_WAIT_MS = 120_000;
+const EDIT_FIRST_PROMPT = 'Remember OLD-APRICOT-528. Reply with exactly that token and nothing else. Do not call any tools.';
+const EDIT_REPLACED_PROMPT = 'Remember NEW-CEDAR-528. Reply with exactly that token and nothing else. Do not call any tools.';
+const EDIT_LATER_PROMPT = 'Remember OLD-BIRCH-528. Reply with exactly that token and nothing else. Do not call any tools.';
+const EDIT_NEXT_PROMPT = 'Remember NEXT-WILLOW-528. Reply with exactly that token and nothing else. Do not call any tools.';
+const RETRY_FIRST_PROMPT = 'Remember FIRST-FERN-528. Reply with exactly that token and nothing else. Do not call any tools.';
+const RETRY_SECOND_PROMPT = 'Remember SECOND-MAPLE-528. Reply with exactly that token and nothing else. Do not call any tools.';
+const RETRY_PREFIX_PROMPT = 'Remember PREFIX-ALDER-528. Reply with exactly that token and nothing else. Do not call any tools.';
+const RETRY_STOP_PROMPT = 'Ask the wardrobe scout what is in my wardrobe, then answer with one short sentence.';
+const EDIT_DIALOG_TITLE = 'Replace this message?';
+const EDIT_DIALOG_BODY = 'Editing replaces this message and everything after it. This cannot be undone.';
+const EDIT_DIALOG_COMPLETED_ACTIONS = 'Actions that already completed are not undone.';
+
+interface CompletedOrdinaryTurn {
+  readonly turn: ChatTurn;
+  readonly identity: ProtocolIdentity;
+}
+
+/** Send one ordinary text-only turn and require its terminal success. */
+async function completedOrdinaryTurn(
+  page: Page,
+  agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  prompt: string,
+  description: string,
+): Promise<CompletedOrdinaryTurn> {
+  const turn = await chatTurnFrom(
+    page,
+    agentOrigin,
+    serviceUrl,
+    headers,
+    async () => {
+      await messageInput(page).fill(prompt);
+      assertE2EExecution();
+      await sendMessage(page).click();
+    },
+    description,
+  );
+  expect(turn.status, `${description}: the turn is accepted as a stream`).toBe(200);
+  expectWellFormedAguiStream(turn.stream, description);
+  const identity = protocolIdentityOf(turn.stream, description);
+  const runPage = await waitForAgentRunPage(
+    page.request,
+    serviceUrl,
+    headers,
+    identity.durableRunId,
+    (candidate) => candidate.terminal && candidate.events.length > 0
+      && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+    {
+      timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+      description: `${description}: its terminal status and RUN_FINISHED must be committed`,
+    },
+  );
+  expect(runPage.status, `${description}: the ordinary turn succeeds terminally`).toBe('succeeded');
+  return { turn, identity };
+}
+
+/** POST a deliberately refused shape to the Agent and return its HTTP status and JSON body. */
+async function postRefusedChat(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  body: Record<string, unknown>,
+): Promise<{ readonly status: number; readonly body: unknown }> {
+  const response = await page.request.post(agentURLOf(serviceUrl, ''), {
+    headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
+    data: JSON.stringify(body),
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  const text = await response.text();
+  let parsed: unknown = text;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    // The caller's failure report carries the raw text when the refusal was not JSON.
+  }
+  return { status: response.status(), body: parsed };
+}
+
+/** The flat owner-scoped 404 for an unknown or cleared thread/run ID. */
+async function expectFlatNotFound(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  path: string,
+  description: string,
+): Promise<void> {
+  const response = await page.request.get(agentURLOf(serviceUrl, path), {
+    headers: { ...headers, Accept: 'application/json' },
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  expect(response.status(), `${description}: GET /chat${path} answers 404`).toBe(404);
+  expect(await response.json(), `${description}: the unknown/cleared ID is the flat not_found body`)
+    .toEqual({ error: 'not_found' });
+}
+
+/** Assert one retired run's owner-facing event read is a content-free 410. */
+async function expectRetiredRun(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  runId: string,
+  threadId: string,
+  transcriptRevision: string,
+  accept: 'application/json' | 'text/event-stream',
+  description: string,
+): Promise<void> {
+  const response = await page.request.get(
+    agentURLOf(serviceUrl, `/runs/${encodeURIComponent(runId)}/events?after_seq=0`),
+    {
+      headers: { ...headers, Accept: accept },
+      timeout: AGENT_READ_TIMEOUT_MS,
+    },
+  );
+  expect(response.status(), `${description}: the retired run answers 410 rather than a journal`).toBe(410);
+  const text = await response.text();
+  let body: unknown;
+  try {
+    body = JSON.parse(text) as unknown;
+  } catch {
+    throw new Error(`${description}: the 410 body is not content-free JSON: ${text.slice(0, 400)}`);
+  }
+  expect(body, `${description}: only the content-free retirement descriptor is returned`)
+    .toEqual({ error: 'run_retired', thread_id: threadId, transcript_revision: transcriptRevision });
+  expect(text, `${description}: the retired response carries no AG-UI event or old content`)
+    .not.toContain('RUN_STARTED');
+}
+
+/**
+ * Assert no visible, enabled Edit or Retry control exists while a run/approval blocks them.
+ *
+ * The delivered Client may hide the action bar or render a disabled button; either is
+ * unavailable to the person. A role locator excludes the hidden nodes, and any remaining
+ * button must be disabled. The poll is bounded because eligibility is re-read after the run
+ * enters its active/parked state.
+ */
+async function expectReplyActionsUnavailable(page: Page): Promise<void> {
+  await expect.poll(async () => {
+    const buttons = stylistLayer(page).getByRole('button', { name: /^(Edit|Retry)$/ });
+    const count = await buttons.count();
+    for (let index = 0; index < count; index += 1) {
+      if (await buttons.nth(index).isEnabled()) return false;
+    }
+    return true;
+  }, {
+    timeout: AGENT_CARD_WAIT_MS,
+    intervals: [100, 250, 500, 1_000],
+  }).toBe(true);
+}
+
+test.describe('Edit earlier stylist prompt is destructive after confirmation and leaves one linear transcript @regression @full-stack', () => {
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('replaces an earlier prompt only after Replace message and removes its retired suffix everywhere', async ({ page }) => {
+    test.setTimeout(SINGLE_BRANCH_SCENARIO_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+
+    // ---- A fresh Beta account starts with no chat history, and cleared IDs are gone. --------
+    expect(await listChatThreads(page, serviceUrl, headers),
+      'a fresh post-cutover account starts with an empty conversation list').toEqual([]);
+    const clearedThreadId = randomUUID();
+    const clearedRunId = randomUUID();
+    await expectFlatNotFound(page, serviceUrl, headers, `/threads/${clearedThreadId}`,
+      'an old or unknown thread detail');
+    await expectFlatNotFound(page, serviceUrl, headers, `/threads/${clearedThreadId}/messages?limit=50`,
+      'an old or unknown thread history');
+    await expectFlatNotFound(page, serviceUrl, headers, `/runs/${clearedRunId}/events?after_seq=0`,
+      'an old or unknown run journal');
+
+    // The cutover barrier refuses an old-shaped ordinary send and the retired reloadTarget
+    // before creating a conversation row, even when the named old thread is now absent.
+    const oldShapeMessages = [{ id: randomUUID(), role: 'user', content: 'OLD-CLIENT-SHOULD-NOT-ADMIT' }];
+    const missingRevision = await postRefusedChat(page, serviceUrl, headers, {
+      threadId: clearedThreadId,
+      runId: randomUUID(),
+      messages: oldShapeMessages,
+      forwardedProps: { turnId: randomUUID() },
+    });
+    expect(missingRevision.status, 'an old Client send without expectedRevision is refused before mutation').toBe(409);
+    expect(missingRevision.body, 'the missing-revision refusal names the current revision 0').toEqual({
+      error: 'revision_conflict',
+      transcript_revision: '0',
+    });
+    const reloadTargetRefusal = await postRefusedChat(page, serviceUrl, headers, {
+      threadId: clearedThreadId,
+      runId: randomUUID(),
+      messages: oldShapeMessages,
+      forwardedProps: {
+        turnId: randomUUID(),
+        runConfig: {
+          anywear: {
+            expectedRevision: '0',
+            reloadTarget: { version: 1, targetAssistantId: 'history:missing:1' },
+          },
+        },
+      },
+    });
+    expect(reloadTargetRefusal.status, 'the retired whole-reply reloadTarget is refused before mutation').toBe(422);
+    expect(reloadTargetRefusal.body, 'the reloadTarget refusal is the named content-free error')
+      .toMatchObject({ error: 'reload_target_unsupported' });
+    expect(await listChatThreads(page, serviceUrl, headers),
+      'neither old-shaped refusal creates a conversation row').toEqual([]);
+
+    await openStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+    const capabilities = await readAgentImageCapabilities(page.request, serviceUrl, headers);
+    expect({
+      edit: capabilities.edit,
+      retry: capabilities.retry,
+      revisionCursor: capabilities.revisionCursor,
+    }, 'the deployed Agent advertises the #528 single-branch capabilities before the Client offers them')
+      .toEqual({ edit: true, retry: true, revisionCursor: true });
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    try {
+      // ---- Two text-only turns; only their prompts/replies form the transcript. -----------
+      const first = await completedOrdinaryTurn(
+        page, agentOrigin, serviceUrl, headers, EDIT_FIRST_PROMPT,
+        'The first ordinary turn before an earlier-prompt Edit',
+      );
+      const firstRunId = first.identity.durableRunId;
+      const second = await completedOrdinaryTurn(
+        page, agentOrigin, serviceUrl, headers, EDIT_LATER_PROMPT,
+        'The later ordinary turn that becomes the retired suffix',
+      );
+      const threadId = second.identity.threadId;
+      expect(first.identity.threadId, 'both ordinary turns stay in the one conversation').toBe(threadId);
+      const secondRunId = second.identity.durableRunId;
+      expect(secondRunId, 'the two ordinary turns own two distinct reply runs').not.toBe(firstRunId);
+
+      const historyBeforeEdit = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyBeforeEdit.operations, 'a settled two-reply conversation permits send, Edit and Retry')
+        .toEqual({ send: true, edit: true, retry: true });
+      const usersBefore = historyBeforeEdit.entries.filter((entry) => entry.message.role === 'user');
+      expect(usersBefore, 'Option B returns both text-only prompts').toHaveLength(2);
+      expect(usersBefore.map((entry) => entry.message.content), 'the canonical prompts are the exact text-only turns')
+        .toEqual([EDIT_FIRST_PROMPT, EDIT_LATER_PROMPT]);
+      expect(usersBefore.map((entry) => entry.occurrenceId), 'every user occurrence has its deterministic id')
+        .toEqual([`user:${firstRunId}:0`, `user:${secondRunId}:0`]);
+      expect(usersBefore.every((entry) => entry.message.id === entry.occurrenceId),
+        'a text-only Option B user message id equals its canonical occurrence id').toBe(true);
+      const firstReplyText = historyReplyText(historyBeforeEdit, firstRunId);
+      const secondReplyText = historyReplyText(historyBeforeEdit, secondRunId);
+      expect(firstReplyText.length, 'the first ordinary turn has a visible committed reply').toBeGreaterThan(0);
+      expect(secondReplyText.length, 'the second ordinary turn has a visible committed reply').toBeGreaterThan(0);
+      const firstOccurrenceId = usersBefore[0].occurrenceId;
+      if (firstOccurrenceId === undefined) throw new Error('the first Option B prompt has no occurrence id');
+
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([firstReplyText, secondReplyText]);
+
+      // ---- Reload: both text-only prompts are visible once, interleaved in order. ----------
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: EDIT_FIRST_PROMPT },
+        { role: 'assistant', text: firstReplyText },
+        { role: 'user', text: EDIT_LATER_PROMPT },
+        { role: 'assistant', text: secondReplyText },
+      ], 'The reloaded two-turn conversation before Edit');
+      await expectSingleBranchReplyControls(page, 'The reloaded two-turn conversation before Edit');
+      await expectNewestRetryOnly(page, 'The reloaded two-turn conversation before Edit');
+      await expect(stylistLayer(page).getByText(/\b\d+\s*\/\s*\d+\b/),
+        'the reloaded single-branch layer renders no branch count').toHaveCount(0);
+
+      // Every canonical user message, including the earlier one, exposes the official Edit action.
+      const userRoots = page.locator('[data-slot="aui_user-message-root"][data-role="user"]');
+      await expect(userRoots, 'both reloaded text-only user prompts are rendered').toHaveCount(2);
+      for (let index = 0; index < 2; index += 1) {
+        const root = userRoots.nth(index);
+        await root.hover();
+        await expect(root.getByRole('button', { name: 'Edit', exact: true }),
+          `user message ${index} exposes an accessible Edit action, including the earlier prompt`)
+          .toBeVisible({ timeout: SINGLE_BRANCH_UI_WAIT_MS });
+      }
+      await userRoots.nth(0).hover();
+      await userRoots.nth(0).getByRole('button', { name: 'Edit', exact: true }).click();
+
+      const editor = stylistLayer(page).locator('[data-slot="aui_edit-composer-wrapper"]');
+      await expect(editor, 'the official Edit composer opens for the earlier prompt').toBeVisible({
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+      });
+      const editInput = editor.getByRole('textbox');
+      await expect(editInput, 'the Edit composer starts with the canonical prompt text').toHaveValue(EDIT_FIRST_PROMPT);
+      await editInput.fill(EDIT_REPLACED_PROMPT);
+      const update = editor.getByRole('button', { name: 'Update', exact: true });
+      const countChatPosts = (): number => traffic.requests
+        .filter((request) => request.method === 'POST' && request.path === '/chat').length;
+      const chatPostsBeforeDialog = countChatPosts();
+
+      // Update opens the official destructive Dialog with the exact approved copy.
+      await update.click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog, 'submitting the Edit opens the official destructive confirmation Dialog').toBeVisible({
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+      });
+      await expect(dialog.getByText(EDIT_DIALOG_TITLE, { exact: true }),
+        'the Dialog title is the approved destructive question').toBeVisible();
+      await expect(dialog.getByText(EDIT_DIALOG_BODY, { exact: true }),
+        'the Dialog body states the complete destructive consequence').toBeVisible();
+      await expect(dialog.getByText(EDIT_DIALOG_COMPLETED_ACTIONS, { exact: true }),
+        'the Dialog states that completed actions are not undone').toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Replace message', exact: true }),
+        'the Dialog has the destructive Replace message confirm action').toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Cancel', exact: true }),
+        'the Dialog has a Cancel action').toBeVisible();
+
+      // Escape sends nothing and keeps the transcript. A reopened composer (or the same draft)
+      // is allowed to prepare the next confirmation attempt; neither sends a request itself.
+      await page.keyboard.press('Escape');
+      await expect(dialog, 'Escape dismisses the destructive Dialog').toHaveCount(0);
+      expect(countChatPosts(), 'Escape sends no POST /chat').toBe(chatPostsBeforeDialog);
+      const historyAfterEscape = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyAfterEscape.transcriptRevision, 'Escape changes no transcript revision')
+        .toBe(historyBeforeEdit.transcriptRevision);
+      expect(historyAfterEscape.entries, 'Escape keeps the full canonical transcript')
+        .toEqual(historyBeforeEdit.entries);
+      if (!(await editor.isVisible())) {
+        await userRoots.nth(0).hover();
+        await userRoots.nth(0).getByRole('button', { name: 'Edit', exact: true }).click();
+        await expect(editor, 'the official Edit composer reopens after Escape').toBeVisible({
+          timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        });
+      }
+      if ((await editInput.inputValue()) !== EDIT_REPLACED_PROMPT) {
+        await editInput.fill(EDIT_REPLACED_PROMPT);
+      }
+
+      // Cancel sends nothing and leaves the canonical transcript intact.
+      await update.click();
+      await expect(dialog, 'Update reopens the destructive Dialog after Escape').toBeVisible();
+      await expect(dialog.getByText(EDIT_DIALOG_TITLE, { exact: true })).toBeVisible();
+      await expect(dialog.getByText(EDIT_DIALOG_BODY, { exact: true })).toBeVisible();
+      await expect(dialog.getByText(EDIT_DIALOG_COMPLETED_ACTIONS, { exact: true })).toBeVisible();
+      await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(dialog, 'Cancel dismisses the destructive Dialog').toHaveCount(0);
+      expect(countChatPosts(), 'Cancel sends no POST /chat').toBe(chatPostsBeforeDialog);
+      const historyAfterCancel = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyAfterCancel.transcriptRevision, 'Cancel changes no transcript revision')
+        .toBe(historyBeforeEdit.transcriptRevision);
+      expect(historyAfterCancel.entries, 'Cancel keeps every original prompt and reply')
+        .toEqual(historyBeforeEdit.entries);
+      if (!(await editor.isVisible())) {
+        await userRoots.nth(0).hover();
+        await userRoots.nth(0).getByRole('button', { name: 'Edit', exact: true }).click();
+        await expect(editor, 'the official Edit composer reopens after Cancel').toBeVisible({
+          timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        });
+      }
+      if ((await editInput.inputValue()) !== EDIT_REPLACED_PROMPT) {
+        await editInput.fill(EDIT_REPLACED_PROMPT);
+      }
+
+      // ---- Confirm: the Edit is committed at admission, then its reply streams. -----------
+      await update.click();
+      await expect(dialog, 'the Dialog opens again for the confirmed Edit').toBeVisible();
+      const editTurn = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await dialog.getByRole('button', { name: 'Replace message', exact: true }).click();
+        },
+        'The confirmed destructive Edit turn',
+      );
+      expect(editTurn.status, 'the confirmed Edit is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(editTurn.stream, 'The confirmed destructive Edit protocol run');
+      const editIdentity = protocolIdentityOf(editTurn.stream, 'The confirmed destructive Edit protocol run');
+      expect(editIdentity.threadId, 'Edit stays in the same conversation').toBe(threadId);
+      const editRunId = editIdentity.durableRunId;
+      expect(editRunId, 'Edit admits a new run rather than reusing the retired one').not.toBe(firstRunId);
+      expect(editRunId, 'Edit admits a new run rather than reusing the later retired one').not.toBe(secondRunId);
+      const editAdmission = singleBranchAdmissionOf(editTurn.requestBody);
+      expect(typeof editAdmission.turnId === 'string' && editAdmission.turnId.length > 0,
+        'Edit carries the required non-empty turnId').toBe(true);
+      expect(editAdmission.expectedRevision, 'Edit sends the canonical revision the Client saw')
+        .toBe(historyBeforeEdit.transcriptRevision);
+      expect(editAdmission.editTarget, 'Edit names the version-1 canonical user occurrence target')
+        .toEqual({ version: 1, targetUserId: firstOccurrenceId });
+      expect(editAdmission.retryTarget, 'Edit is not Retry').toBeUndefined();
+      expect(editAdmission.reloadTargetPresent, 'Edit never uses the retired reloadTarget').toBe(false);
+      expect(editAdmission.trailingUserTexts, 'Edit admits exactly the one edited user turn')
+        .toEqual([EDIT_REPLACED_PROMPT]);
+      expect(countChatPosts(), 'only the confirmed Replace message sends the Edit POST /chat')
+        .toBe(chatPostsBeforeDialog + 1);
+
+      const editPage = await waitForAgentRunPage(
+        page.request,
+        serviceUrl,
+        headers,
+        editRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+        {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The confirmed Edit reply must reach its terminal status',
+        },
+      );
+      expect(editPage.status, 'the confirmed Edit reply succeeds terminally').toBe('succeeded');
+      const historyAfterEdit = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(Number(historyAfterEdit.transcriptRevision),
+        'the accepted Edit advances the canonical transcript revision exactly once')
+        .toBe(Number(historyBeforeEdit.transcriptRevision) + 1);
+      const usersAfter = historyAfterEdit.entries.filter((entry) => entry.message.role === 'user');
+      expect(usersAfter, 'the retired prompts are gone; only the edited occurrence remains')
+        .toHaveLength(1);
+      expect(usersAfter[0].occurrenceId, 'the edited user message has a new canonical occurrence id')
+        .toBe(`user:${editRunId}:0`);
+      expect(usersAfter[0].occurrenceId, 'the edited occurrence id permanently retires the earlier target')
+        .not.toBe(firstOccurrenceId);
+      expect(usersAfter[0].message.id, 'the text-only edited entry uses its new deterministic id')
+        .toBe(usersAfter[0].occurrenceId);
+      expect(usersAfter[0].message.content, 'the edited text is the remaining user prompt')
+        .toBe(EDIT_REPLACED_PROMPT);
+      const assistantRunsAfterEdit = [...new Set(historyAfterEdit.entries
+        .filter((entry) => entry.message.role === 'assistant')
+        .map((entry) => entry.runId))];
+      expect(assistantRunsAfterEdit, 'only the Edit run replies in the remaining single branch')
+        .toEqual([editRunId]);
+      const editReplyText = historyReplyText(historyAfterEdit, editRunId);
+      expect(editReplyText.length, 'the Edit run commits a visible replacement reply').toBeGreaterThan(0);
+      expect(historyAfterEdit.operations, 'the settled edited conversation still permits send, Edit and Retry')
+        .toEqual({ send: true, edit: true, retry: true });
+
+      const historyAfterEditText = JSON.stringify(historyAfterEdit.entries);
+      for (const retiredPrompt of [EDIT_FIRST_PROMPT, EDIT_LATER_PROMPT]) {
+        expect(historyAfterEditText, `canonical history no longer carries the retired user text ${retiredPrompt}`)
+          .not.toContain(retiredPrompt);
+      }
+      for (const retiredReply of [firstReplyText, secondReplyText]) {
+        if (!editReplyText.includes(retiredReply)) {
+          expect(historyAfterEditText, 'canonical history no longer carries a distinct retired reply')
+            .not.toContain(retiredReply);
+        }
+      }
+      for (const retiredRun of [firstRunId, secondRunId]) {
+        expect(historyAfterEditText, 'canonical history no longer names a retired reply run').not.toContain(retiredRun);
+      }
+
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([editReplyText]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: EDIT_REPLACED_PROMPT },
+        { role: 'assistant', text: editReplyText },
+      ], 'The thread immediately after the destructive Edit');
+      await expectSingleBranchReplyControls(page, 'The thread immediately after the destructive Edit');
+      await expectNewestRetryOnly(page, 'The thread immediately after the destructive Edit');
+
+      // ---- Retired content is unreadable through JSON and SSE; stale targets are refused. --
+      await expectRetiredRun(page, serviceUrl, headers, firstRunId, threadId,
+        historyAfterEdit.transcriptRevision, 'application/json',
+        'the first retired run after Edit (JSON)');
+      await expectRetiredRun(page, serviceUrl, headers, secondRunId, threadId,
+        historyAfterEdit.transcriptRevision, 'application/json',
+        'the later retired run after Edit (JSON)');
+      await expectRetiredRun(page, serviceUrl, headers, firstRunId, threadId,
+        historyAfterEdit.transcriptRevision, 'text/event-stream',
+        'the first retired run after Edit (SSE)');
+      await expectRetiredRun(page, serviceUrl, headers, secondRunId, threadId,
+        historyAfterEdit.transcriptRevision, 'text/event-stream',
+        'the later retired run after Edit (SSE)');
+
+      const staleEdit = await postRefusedChat(page, serviceUrl, headers, {
+        threadId,
+        runId: randomUUID(),
+        messages: [{ id: randomUUID(), role: 'user', content: 'STALE-TARGET-MUST-NOT-ADMIT' }],
+        forwardedProps: {
+          turnId: randomUUID(),
+          runConfig: {
+            anywear: {
+              expectedRevision: historyAfterEdit.transcriptRevision,
+              editTarget: { version: 1, targetUserId: firstOccurrenceId },
+            },
+          },
+        },
+      });
+      expect(staleEdit.status, 'a fresh request targeting the retired occurrence answers 409').toBe(409);
+      expect(staleEdit.body, 'the stale target refusal is the named edit_target_retired error')
+        .toEqual({ error: 'edit_target_retired' });
+      const historyAfterStaleEdit = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyAfterStaleEdit.transcriptRevision, 'the stale Edit refusal changes no revision')
+        .toBe(historyAfterEdit.transcriptRevision);
+      expect(historyAfterStaleEdit.entries, 'the stale Edit refusal changes no canonical entry')
+        .toEqual(historyAfterEdit.entries);
+
+      // ---- The Client dropped its retired run pointers from persisted chat state. ---------
+      await expect.poll(async () => await page.evaluate((retired) => {
+        const stored = JSON.stringify(Object.entries(localStorage));
+        return retired.filter((value) => stored.includes(value));
+      }, [firstRunId, secondRunId, EDIT_FIRST_PROMPT, EDIT_LATER_PROMPT]), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([]);
+
+      // ---- The next ordinary request is built from the surviving prefix + edited text only.
+      const next = await completedOrdinaryTurn(
+        page, agentOrigin, serviceUrl, headers, EDIT_NEXT_PROMPT,
+        'The ordinary turn after the destructive Edit',
+      );
+      const nextRunId = next.identity.durableRunId;
+      expect(next.identity.threadId, 'the next turn stays in the edited conversation').toBe(threadId);
+      expect(nextRunId, 'the next ordinary turn creates its own run').not.toBe(editRunId);
+      const nextAdmission = singleBranchAdmissionOf(next.turn.requestBody);
+      expect(nextAdmission.expectedRevision, 'the next ordinary turn sends the post-Edit canonical revision')
+        .toBe(historyAfterEdit.transcriptRevision);
+      expect(nextAdmission.editTarget, 'the ordinary next turn is not a stale Edit').toBeUndefined();
+      expect(nextAdmission.retryTarget, 'the ordinary next turn is not a Retry').toBeUndefined();
+      expect(nextAdmission.trailingUserTexts, 'the ordinary next turn admits only its new prompt')
+        .toEqual([EDIT_NEXT_PROMPT]);
+      const nextRequestText = nextAdmission.messageTexts.join('\n');
+      expect(nextRequestText, 'the next request carries the edited prompt').toContain(EDIT_REPLACED_PROMPT);
+      expect(nextRequestText, 'the next request carries the Edit reply').toContain(editReplyText);
+      expect(nextRequestText, 'the next request carries its own new prompt').toContain(EDIT_NEXT_PROMPT);
+      for (const retiredPrompt of [EDIT_FIRST_PROMPT, EDIT_LATER_PROMPT]) {
+        expect(nextRequestText, `the next request carries no retired prompt ${retiredPrompt}`)
+          .not.toContain(retiredPrompt);
+      }
+      for (const retiredReply of [firstReplyText, secondReplyText]) {
+        if (!editReplyText.includes(retiredReply)) {
+          expect(nextRequestText, 'the next request carries no distinct retired reply').not.toContain(retiredReply);
+        }
+      }
+
+      const historyAfterNext = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyUserTexts(historyAfterNext), 'Option B keeps the edited and next prompts once in order after reload')
+        .toEqual([EDIT_REPLACED_PROMPT, EDIT_NEXT_PROMPT]);
+      const nextReplyText = historyReplyText(historyAfterNext, nextRunId);
+      expect(nextReplyText.length, 'the next ordinary turn commits its visible reply').toBeGreaterThan(0);
+      expect([...new Set(historyAfterNext.entries
+        .filter((entry) => entry.message.role === 'assistant')
+        .map((entry) => entry.runId))], 'the canonical assistant runs are the Edit replacement then the next reply')
+        .toEqual([editRunId, nextRunId]);
+
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: EDIT_REPLACED_PROMPT },
+        { role: 'assistant', text: editReplyText },
+        { role: 'user', text: EDIT_NEXT_PROMPT },
+        { role: 'assistant', text: nextReplyText },
+      ], 'The reloaded edited conversation and its next turn');
+      await expectSingleBranchReplyControls(page, 'The reloaded edited conversation and its next turn');
+      await expectNewestRetryOnly(page, 'The reloaded edited conversation and its next turn');
+      await expect(stylistLayer(page).getByText(/\b\d+\s*\/\s*\d+\b/),
+        'the edited and reloaded conversation renders no branch count').toHaveCount(0);
+      await expect.poll(async () => await page.evaluate((retired) => {
+        const stored = JSON.stringify(Object.entries(localStorage));
+        return retired.filter((value) => stored.includes(value));
+      }, [firstRunId, secondRunId, EDIT_FIRST_PROMPT, EDIT_LATER_PROMPT]), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([]);
+
+      productResult = 'passed';
+    } finally {
+      traffic.stop();
+    }
+  });
+});
+
+test.describe('Retry replaces only the newest committed stylist reply on terminal success @regression @full-stack', () => {
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('replaces the newest reply in place without duplicating its parent prompt', async ({ page }) => {
+    test.setTimeout(SINGLE_BRANCH_SCENARIO_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+    await openStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    try {
+      const first = await completedOrdinaryTurn(
+        page, agentOrigin, serviceUrl, headers, RETRY_FIRST_PROMPT,
+        'The older ordinary reply that Retry must never target',
+      );
+      const firstRunId = first.identity.durableRunId;
+      const second = await completedOrdinaryTurn(
+        page, agentOrigin, serviceUrl, headers, RETRY_SECOND_PROMPT,
+        'The newest ordinary reply offered to Retry',
+      );
+      const threadId = second.identity.threadId;
+      const secondRunId = second.identity.durableRunId;
+      expect(secondRunId, 'the two ordinary turns have separate reply runs').not.toBe(firstRunId);
+      let historyBefore = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyBefore.operations, 'the settled conversation permits Retry before the candidate is admitted')
+        .toEqual({ send: true, edit: true, retry: true });
+      const firstReplyText = historyReplyText(historyBefore, firstRunId);
+      const secondReplyText = historyReplyText(historyBefore, secondRunId);
+      expect(firstReplyText.length, 'the older committed reply is visible').toBeGreaterThan(0);
+      expect(secondReplyText.length, 'the newest committed reply is visible').toBeGreaterThan(0);
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([firstReplyText, secondReplyText]);
+      await expectSingleBranchReplyControls(page, 'The two committed replies before Retry');
+      await expectNewestRetryOnly(page, 'The two committed replies before Retry');
+
+      // A terminal reload still prefers the journal for the current run when its recovery
+      // pointer exists. The rebuilt newest reply therefore exposes the root assistant
+      // TEXT_MESSAGE_CONTENT wire messageId (the final text-bearing joined row), not the
+      // canonical history:<runId>:<stepNo> id. Derive that same authoritative anchor from
+      // the reply run's public journal after the reload has settled the view.
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      historyBefore = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyReplyText(historyBefore, secondRunId), 'the reloaded newest reply is still canonical history')
+        .toBe(secondReplyText);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_FIRST_PROMPT },
+        { role: 'assistant', text: firstReplyText },
+        { role: 'user', text: RETRY_SECOND_PROMPT },
+        { role: 'assistant', text: secondReplyText },
+      ], 'The reloaded two-reply conversation before Retry');
+      await expectSingleBranchReplyControls(page, 'The reloaded two-reply conversation before Retry');
+      await expectNewestRetryOnly(page, 'The reloaded two-reply conversation before Retry');
+      expect(historyBefore.entries.filter((entry) => entry.message.role === 'assistant'),
+        'the two ordinary turns have two assistant history entries').toHaveLength(2);
+      const secondJournal = await readAgentRunPage(
+        page.request, serviceUrl, secondRunId, headers, 0,
+      );
+      const newestAssistantId = newestRootVisibleReplyWireId(
+        wireEventsOf(secondJournal), 'The second ordinary reply journal at Retry',
+      );
+      expect(newestAssistantId, 'the rebuilt reply anchor is the journal wire id, not a synthesized history id')
+        .not.toMatch(/^history:/);
+
+      // ---- Retry the newest reply only. The wire targets its rebuilt journal-wire anchor. ----
+      const retryTurn = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await assistantReplyRoot(page, 1).getByRole('button', { name: 'Retry', exact: true }).click();
+        },
+        'The newest-leaf Retry candidate request',
+      );
+      expect(retryTurn.status, 'the Retry candidate is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(retryTurn.stream, 'The newest-leaf Retry candidate protocol run');
+      const retryIdentity = protocolIdentityOf(retryTurn.stream, 'The newest-leaf Retry candidate protocol run');
+      expect(retryIdentity.threadId, 'Retry stays in the same conversation').toBe(threadId);
+      const retryRunId = retryIdentity.durableRunId;
+      expect(retryRunId, 'Retry admits its own fresh candidate run').not.toBe(firstRunId);
+      expect(retryRunId, 'Retry admits its own fresh candidate run rather than the old reply run').not.toBe(secondRunId);
+      const retryAdmission = singleBranchAdmissionOf(retryTurn.requestBody);
+      expect(typeof retryAdmission.turnId === 'string' && retryAdmission.turnId.length > 0,
+        'Retry carries the required non-empty turnId').toBe(true);
+      expect(retryAdmission.expectedRevision, 'Retry sends the canonical revision before its admission')
+        .toBe(historyBefore.transcriptRevision);
+      expect(retryAdmission.retryTarget, 'Retry targets only the newest committed reply anchor')
+        .toEqual({ version: 1, targetAssistantId: newestAssistantId });
+      expect(retryAdmission.editTarget, 'Retry is not Edit').toBeUndefined();
+      expect(retryAdmission.reloadTargetPresent, 'Retry never reuses the retired reloadTarget').toBe(false);
+      expect(retryAdmission.trailingUserTexts, 'Retry admits no new user occurrence and reuses the parent prompt')
+        .toEqual([]);
+
+      const retryPage = await waitForAgentRunPage(
+        page.request,
+        serviceUrl,
+        headers,
+        retryRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+        {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The Retry candidate must reach its terminal status with a committed finish',
+        },
+      );
+      expect(['succeeded', 'succeeded_with_tool_errors'],
+        'the Retry candidate terminates with an activating success status').toContain(retryPage.status);
+
+      // ---- Terminal success swaps the whole reply once; the parent prompt is not duplicated. -
+      const historyAfter = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(Number(historyAfter.transcriptRevision),
+        'successful Retry activation advances the transcript revision exactly once')
+        .toBe(Number(historyBefore.transcriptRevision) + 1);
+      expect(historyUserTexts(historyAfter), 'Retry leaves the two canonical user prompts once and unchanged')
+        .toEqual([RETRY_FIRST_PROMPT, RETRY_SECOND_PROMPT]);
+      expect(historyAfter.entries.filter((entry) => entry.message.role === 'user'),
+        'Retry does not admit a duplicate parent user occurrence').toHaveLength(2);
+      expect([...new Set(historyAfter.entries
+        .filter((entry) => entry.message.role === 'assistant')
+        .map((entry) => entry.runId))], 'the activation installs the Retry run in the newest reply position')
+        .toEqual([firstRunId, retryRunId]);
+      const firstReplyAfter = historyReplyText(historyAfter, firstRunId);
+      const retryReplyText = historyReplyText(historyAfter, retryRunId);
+      expect(firstReplyAfter, 'the older canonical reply is byte-identical after the newest reply retry')
+        .toBe(firstReplyText);
+      expect(retryReplyText.length, 'the activated Retry run has a visible committed root reply').toBeGreaterThan(0);
+      expect(JSON.stringify(historyAfter.entries), 'canonical history no longer contains the retired reply run')
+        .not.toContain(secondRunId);
+      expect(historyAfter.operations, 'the swapped single branch still permits send, Edit and Retry')
+        .toEqual({ send: true, edit: true, retry: true });
+      await expectRetiredRun(page, serviceUrl, headers, secondRunId, threadId,
+        historyAfter.transcriptRevision, 'application/json',
+        'the retired original newest reply after successful Retry');
+      await expectRetiredRun(page, serviceUrl, headers, secondRunId, threadId,
+        historyAfter.transcriptRevision, 'text/event-stream',
+        'the retired original newest reply after successful Retry (SSE)');
+
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([firstReplyAfter, retryReplyText]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_FIRST_PROMPT },
+        { role: 'assistant', text: firstReplyAfter },
+        { role: 'user', text: RETRY_SECOND_PROMPT },
+        { role: 'assistant', text: retryReplyText },
+      ], 'The in-place reply replacement after successful Retry');
+      await expectSingleBranchReplyControls(page, 'The in-place reply replacement after successful Retry');
+      await expectNewestRetryOnly(page, 'The in-place reply replacement after successful Retry');
+
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_FIRST_PROMPT },
+        { role: 'assistant', text: firstReplyAfter },
+        { role: 'user', text: RETRY_SECOND_PROMPT },
+        { role: 'assistant', text: retryReplyText },
+      ], 'The reloaded conversation after successful Retry');
+      await expectSingleBranchReplyControls(page, 'The reloaded conversation after successful Retry');
+      await expectNewestRetryOnly(page, 'The reloaded conversation after successful Retry');
+      await expect(stylistLayer(page).getByText(/\b\d+\s*\/\s*\d+\b/),
+        'the Retry-swapped single-branch layer renders no branch count').toHaveCount(0);
+
+      productResult = 'passed';
+    } finally {
+      traffic.stop();
+    }
+  });
+});
+
+test.describe('Retry Deny and Stop roll back the newest stylist reply without changing canonical history @regression @full-stack', () => {
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('keeps the old reply canonical when a newest-leaf Retry is denied or stopped', async ({ page }) => {
+    test.setTimeout(SINGLE_BRANCH_SCENARIO_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+    await openStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    try {
+      // An older ordinary reply gives the thread a non-last reply that can never own Retry.
+      const prefix = await completedOrdinaryTurn(
+        page, agentOrigin, serviceUrl, headers, RETRY_PREFIX_PROMPT,
+        'The older ordinary reply before the Retry rollback turns',
+      );
+      const threadId = prefix.identity.threadId;
+      const prefixRunId = prefix.identity.durableRunId;
+      const prefixReplyText = historyReplyText(
+        await readThreadHistory(page.request, serviceUrl, headers, threadId),
+        prefixRunId,
+      );
+      expect(prefixReplyText.length, 'the older ordinary reply is committed and visible').toBeGreaterThan(0);
+
+      // ---- A real try-on turn parks and is denied, producing the newest committed reply. -----
+      const tryOnTurn = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(TRY_ON_SENTENCE);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The try-on turn before the Retry tests',
+      );
+      expect(tryOnTurn.status, 'the try-on turn is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(tryOnTurn.stream, 'The try-on approval park before Retry');
+      const tryOnPark = expectInterruptingPark(tryOnTurn.stream, 'The try-on approval park before Retry');
+      expect(tryOnPark.identity.threadId, 'the try-on turn stays in the prefix conversation').toBe(threadId);
+      const tryOnRunId = tryOnPark.identity.durableRunId;
+      expect(tryOnRunId, 'the try-on turn is its own run').not.toBe(prefixRunId);
+      expect(tryOnPark.interrupts, 'the try-on turn parks on its one start_vto approval').toHaveLength(1);
+      const originalGate = await renderedStartVtoGate(page, 'The original try-on turn');
+      const originalApproval = await waitForPendingApproval(
+        page.request,
+        serviceUrl,
+        headers,
+        tryOnPark.interrupts[0].id,
+        {
+          timeout: AGENT_APPROVAL_ROW_WAIT_MS,
+          description: 'The original try-on approval must be listed as pending',
+        },
+      );
+      expect(originalApproval.runId, 'the original pending approval belongs to the try-on run').toBe(tryOnRunId);
+      expect(originalApproval.toolName, 'the original pending approval gates start_vto').toBe(APPROVAL_TOOL);
+      const denyTurn = await pressDeny(
+        page, agentOrigin, serviceUrl, headers, originalGate.gate,
+        'The original Deny continuation that creates the newest committed reply',
+      );
+      expect(denyTurn.status, 'the original Deny continuation is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(denyTurn.stream, 'The original Deny continuation');
+      const denyAnswers = expectCoveredResume(
+        denyTurn, threadId, tryOnPark.interrupts, 'The original Deny continuation',
+      );
+      expect(denyAnswers[0].payload, 'the original Deny sends the S1 approved:false payload')
+        .toEqual({ approved: false });
+      const deniedPage = await waitForAgentRunPage(
+        page.request,
+        serviceUrl,
+        headers,
+        tryOnRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+        {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'the original denied try-on run must reach its terminal status',
+        },
+      );
+      expect(deniedPage.status, 'the original denied try-on ends with its recorded tool error reply')
+        .toBe('succeeded_with_tool_errors');
+
+      let historyBeforeRetry = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      const deniedReplyText = historyReplyText(historyBeforeRetry, tryOnRunId);
+      expect(deniedReplyText.length, 'the original denied reply is committed and visible').toBeGreaterThan(0);
+      expect([...new Set(historyBeforeRetry.entries
+        .filter((entry) => entry.message.role === 'assistant')
+        .map((entry) => entry.runId))], 'the original thread has the prefix and denied replies in order')
+        .toEqual([prefixRunId, tryOnRunId]);
+      expect(historyUserTexts(historyBeforeRetry), 'both original user prompts remain canonical before Retry')
+        .toEqual([RETRY_PREFIX_PROMPT, TRY_ON_SENTENCE]);
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([prefixReplyText, deniedReplyText]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+      ], 'The original two-reply conversation before Retry');
+      await expectSingleBranchReplyControls(page, 'The original two-reply conversation before Retry');
+      await expectNewestRetryOnly(page, 'The original two-reply conversation before Retry');
+      // Reload/re-summon settles the terminal view; the current run's journal rows are still
+      // preferred, so derive the rebuilt newest reply's wire messageId from its public journal.
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      historyBeforeRetry = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyReplyText(historyBeforeRetry, tryOnRunId), 'the reloaded denied reply stays canonical history')
+        .toBe(deniedReplyText);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+      ], 'The reloaded two-reply conversation before Retry');
+      await expectSingleBranchReplyControls(page, 'The reloaded two-reply conversation before Retry');
+      await expectNewestRetryOnly(page, 'The reloaded two-reply conversation before Retry');
+      const deniedJournal = await readAgentRunPage(
+        page.request, serviceUrl, tryOnRunId, headers, 0,
+      );
+      const deniedAnchorId = newestRootVisibleReplyWireId(
+        wireEventsOf(deniedJournal), 'The original denied reply journal at Retry',
+      );
+      expect(deniedAnchorId, 'the rebuilt denied reply anchor is the journal wire id, not a synthesized history id')
+        .not.toMatch(/^history:/);
+
+      // ---- Retry the newest denied reply: it parks on the same approval. ---------------------
+      const retryTurn = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await assistantReplyRoot(page, 1).getByRole('button', { name: 'Retry', exact: true }).click();
+        },
+        'The newest-leaf Retry candidate that parks on approval',
+      );
+      expect(retryTurn.status, 'the Retry candidate is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(retryTurn.stream, 'The newest-leaf Retry parked candidate');
+      const retryPark = expectInterruptingPark(
+        retryTurn.stream, 'The newest-leaf Retry candidate approval park',
+      );
+      expect(retryPark.identity.threadId, 'the Retry candidate stays in the conversation').toBe(threadId);
+      const retryRunId = retryPark.identity.durableRunId;
+      expect(retryRunId, 'the Retry candidate is a fresh run').not.toBe(prefixRunId);
+      expect(retryRunId, 'the Retry candidate is never the old denied reply run').not.toBe(tryOnRunId);
+      const retryAdmission = singleBranchAdmissionOf(retryTurn.requestBody);
+      expect(typeof retryAdmission.turnId === 'string' && retryAdmission.turnId.length > 0,
+        'the Retry candidate carries a non-empty turnId').toBe(true);
+      expect(retryAdmission.expectedRevision, 'the Retry candidate uses the pre-admission revision')
+        .toBe(historyBeforeRetry.transcriptRevision);
+      expect(retryAdmission.retryTarget, 'the Retry request anchors the newest denied reply')
+        .toEqual({ version: 1, targetAssistantId: deniedAnchorId });
+      expect(retryAdmission.editTarget, 'the Retry request is not an Edit').toBeUndefined();
+      expect(retryAdmission.trailingUserTexts, 'Retry admits no new user occurrence').toEqual([]);
+
+      const retryGate = await renderedStartVtoGate(page, 'The Retry candidate approval turn');
+      const retryApproval = await waitForPendingApproval(
+        page.request,
+        serviceUrl,
+        headers,
+        retryPark.interrupts[0].id,
+        {
+          timeout: AGENT_APPROVAL_ROW_WAIT_MS,
+          description: 'The Retry candidate approval must remain an unresolved pending row',
+        },
+      );
+      expect(retryApproval.runId, 'the unresolved approval belongs to the Retry candidate').toBe(retryRunId);
+      expect(retryApproval.toolName, 'the unresolved approval gates start_vto').toBe(APPROVAL_TOOL);
+
+      // While parked, the old reply remains canonical and Edit/Retry are unavailable.
+      const historyWhileParked = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyWhileParked.transcriptRevision, 'Retry admission does not advance the transcript revision')
+        .toBe(historyBeforeRetry.transcriptRevision);
+      expect(historyWhileParked.entries, 'Retry admission leaves the canonical transcript byte-identical')
+        .toEqual(historyBeforeRetry.entries);
+      await expect.poll(async () => (await renderedRootReplies(page))
+        .some((reply) => reply.text === deniedReplyText), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBe(true);
+      await expectReplyActionsUnavailable(page);
+      await expectSingleBranchReplyControls(page, 'The parked newest-leaf Retry candidate');
+
+      // ---- Deny the Retry candidate: the server cancels it as retry_denied. -----------------
+      const retryDenyTurn = await pressDeny(
+        page, agentOrigin, serviceUrl, headers, retryGate.gate,
+        'The Deny decision on the newest-leaf Retry candidate',
+      );
+      expect(retryDenyTurn.status, 'the Retry candidate Deny continuation is accepted as a stream').toBe(200);
+      const retryDenyAnswers = expectCoveredResume(
+        retryDenyTurn, threadId, retryPark.interrupts, 'The Deny decision on the Retry candidate',
+      );
+      expect(retryDenyAnswers[0].payload, 'the Retry Deny sends the S1 approved:false answer')
+        .toEqual({ approved: false });
+      const rejectedPage = await waitForAgentRunPage(
+        page.request,
+        serviceUrl,
+        headers,
+        retryRunId,
+        (candidate) => candidate.terminal && candidate.status === 'cancelled'
+          && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+        {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'the Deny must atomically cancel the Retry candidate without activation',
+        },
+      );
+      expect(rejectedPage.status, 'the denied Retry candidate is terminal cancelled').toBe('cancelled');
+      const rejectedEvents = wireEventsOf(rejectedPage);
+      expect(rejectedEvents.filter((event) => event.type === 'RUN_ERROR'),
+        'the denied Retry candidate has no RUN_ERROR').toEqual([]);
+      const deniedRead = await page.request.post(agentURLOf(serviceUrl, `/runs/${retryRunId}/cancel`), {
+        headers,
+        timeout: AGENT_READ_TIMEOUT_MS,
+      });
+      expect(deniedRead.status(), 'the idempotent cancel read of the denied candidate answers 200').toBe(200);
+      expect(await deniedRead.json(), 'the server recorded the Deny as retry_denied with no pending work')
+        .toMatchObject({
+          run_id: retryRunId,
+          status: 'cancelled',
+          terminal: true,
+          outcome: 'already_cancelled',
+          stop_reason: 'retry_denied',
+          error_code: null,
+        });
+      const historyAfterRetryDeny = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyAfterRetryDeny.transcriptRevision, 'a denied Retry leaves the revision unchanged')
+        .toBe(historyBeforeRetry.transcriptRevision);
+      expect(historyAfterRetryDeny.entries, 'a denied Retry leaves the old reply canonical and byte-identical')
+        .toEqual(historyBeforeRetry.entries);
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([prefixReplyText, deniedReplyText]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+      ], 'The conversation after the Retry Deny rollback');
+      await expectNewestRetryOnly(page, 'The conversation after the Retry Deny rollback');
+      await expectSingleBranchReplyControls(page, 'The conversation after the Retry Deny rollback');
+
+      // ---- A new delegated turn becomes the newest reply, then its Retry is explicitly stopped.
+      const wardrobe = await completedOrdinaryTurn(
+        page, agentOrigin, serviceUrl, headers, RETRY_STOP_PROMPT,
+        'The delegated ordinary turn used for the Retry Stop rollback',
+      );
+      const wardrobeRunId = wardrobe.identity.durableRunId;
+      expect(wardrobe.identity.threadId, 'the delegated turn remains in the same conversation').toBe(threadId);
+      expect(wardrobeRunId, 'the delegated turn is a new canonical reply run').not.toBe(tryOnRunId);
+      let historyBeforeStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      const wardrobeReplyText = historyReplyText(historyBeforeStop, wardrobeRunId);
+      expect(wardrobeReplyText.length, 'the delegated reply has committed root text').toBeGreaterThan(0);
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([prefixReplyText, deniedReplyText, wardrobeReplyText]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+        { role: 'user', text: RETRY_STOP_PROMPT },
+        { role: 'assistant', text: wardrobeReplyText },
+      ], 'The three-reply conversation before the Retry Stop');
+      await expectSingleBranchReplyControls(page, 'The three-reply conversation before the Retry Stop');
+      await expectNewestRetryOnly(page, 'The three-reply conversation before the Retry Stop');
+      // The terminal reload keeps the journal row for this current run, so its newest root
+      // visible reply is anchored by the final root TEXT_MESSAGE_CONTENT wire messageId.
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      historyBeforeStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyReplyText(historyBeforeStop, wardrobeRunId), 'the reloaded delegated reply stays canonical history')
+        .toBe(wardrobeReplyText);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+        { role: 'user', text: RETRY_STOP_PROMPT },
+        { role: 'assistant', text: wardrobeReplyText },
+      ], 'The reloaded three-reply conversation before the Retry Stop');
+      await expectSingleBranchReplyControls(page, 'The reloaded three-reply conversation before the Retry Stop');
+      await expectNewestRetryOnly(page, 'The reloaded three-reply conversation before the Retry Stop');
+      const wardrobeJournal = await readAgentRunPage(
+        page.request, serviceUrl, wardrobeRunId, headers, 0,
+      );
+      const wardrobeAnchorId = newestRootVisibleReplyWireId(
+        wireEventsOf(wardrobeJournal), 'The completed delegated reply journal at Retry Stop',
+      );
+      expect(wardrobeAnchorId, 'the rebuilt delegated reply anchor is the journal wire id, not a synthesized history id')
+        .not.toMatch(/^history:/);
+
+      const retryAccepted = page.waitForResponse(
+        agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }),
+      );
+      await assistantReplyRoot(page, 2).getByRole('button', { name: 'Retry', exact: true }).click();
+      const retryResponse = await retryAccepted;
+      expect(retryResponse.status(), 'the Retry candidate whose Stop will be pressed is accepted as a stream').toBe(200);
+      const stopRetryAdmission = singleBranchAdmissionOf(requestBodyOf(retryResponse));
+      expect(typeof stopRetryAdmission.turnId === 'string' && stopRetryAdmission.turnId.length > 0,
+        'the stopped Retry candidate carries a non-empty turnId').toBe(true);
+      expect(stopRetryAdmission.expectedRevision, 'the stopped Retry candidate sends the pre-admission revision')
+        .toBe(historyBeforeStop.transcriptRevision);
+      expect(stopRetryAdmission.retryTarget, 'the stopped Retry candidate anchors the newest delegated reply')
+        .toEqual({ version: 1, targetAssistantId: wardrobeAnchorId });
+      expect(stopRetryAdmission.editTarget, 'the stopped Retry request is not an Edit').toBeUndefined();
+      expect(stopRetryAdmission.trailingUserTexts, 'the stopped Retry candidate admits no new user occurrence')
+        .toEqual([]);
+      const stoppedRetryStream = retryResponse.text();
+      stoppedRetryStream.catch(() => undefined);
+
+      // Wait for an attributed child inside the active pending Retry reply, not for "Working" alone.
+      const workingTask = page.locator('[data-slot="task-card"][data-state="working"]');
+      await expect(workingTask, 'the Retry candidate renders one active delegated task card')
+        .toHaveCount(1, { timeout: DELEGATED_UI_WAIT_MS });
+      const workingHeader = workingTask.locator(':scope > button');
+      await expect(workingHeader, 'the active task card starts collapsed').toHaveAttribute('aria-expanded', 'false', {
+        timeout: DELEGATED_UI_WAIT_MS,
+      });
+      await workingHeader.click();
+      await expect(workingHeader, 'the active task card opens its child trace').toHaveAttribute('aria-expanded', 'true', {
+        timeout: DELEGATED_UI_WAIT_MS,
+      });
+      await expect.poll(async () => await workingTask
+        .locator('[data-slot="aui_task-transcript-message"]').count(), {
+        timeout: DELEGATED_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBeGreaterThan(0);
+
+      const historyWhileStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyWhileStop.transcriptRevision, 'an active Retry candidate does not advance the transcript revision')
+        .toBe(historyBeforeStop.transcriptRevision);
+      expect(historyWhileStop.entries, 'an active Retry candidate leaves the old canonical transcript intact')
+        .toEqual(historyBeforeStop.entries);
+      await expect.poll(async () => (await renderedRootReplies(page))
+        .some((reply) => reply.text === wardrobeReplyText), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toBe(true);
+      await expectReplyActionsUnavailable(page);
+      await expectSingleBranchReplyControls(page, 'The active newest-leaf Retry candidate');
+      const stopControl = page.getByRole('button', { name: 'Stop generating', exact: true });
+      await expect(stopControl, 'the official Stop-generating control exists while the Retry candidate is active')
+        .toBeVisible({ timeout: DELEGATED_UI_WAIT_MS });
+      const cancelAccepted = page.waitForResponse(delegatedCancelResponse(agentOrigin));
+      await stopControl.click();
+      const cancelResponse = await cancelAccepted;
+      expect(cancelResponse.status(), 'the durable Stop of the Retry candidate is accepted').toBe(200);
+      const cancelBody: Record<string, unknown> = await cancelResponse.json();
+      expect(cancelBody.status, 'the stopped Retry candidate is cancelled').toBe('cancelled');
+      expect(cancelBody.terminal, 'the stopped Retry candidate is terminal').toBe(true);
+      expect(cancelBody.outcome, 'the Stop won the race against activation').toBe('cancelled');
+      expect(cancelBody.stop_reason, 'the Stop records the client cancel reason').toBe('client_cancel');
+      expect(cancelBody.error_code, 'cancellation is not a failure').toBeNull();
+      const stoppedRetryRunId = cancelBody.run_id;
+      if (typeof stoppedRetryRunId !== 'string' || stoppedRetryRunId.length === 0) {
+        throw new AgentWireFailure('the Retry cancel response carries no run_id');
+      }
+      expect(stoppedRetryRunId, 'the stopped candidate is not the canonical delegated reply run')
+        .not.toBe(wardrobeRunId);
+      const stoppedPage = await waitForAgentRunPage(
+        page.request,
+        serviceUrl,
+        headers,
+        stoppedRetryRunId,
+        (candidate) => candidate.terminal && candidate.status === 'cancelled'
+          && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+        {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'the stopped Retry candidate must commit its cancelled root terminator',
+        },
+      );
+      expect(stoppedPage.status, 'the stopped Retry candidate is terminal cancelled').toBe('cancelled');
+      expect(wireEventsOf(stoppedPage).filter((event) => event.type === 'RUN_ERROR'),
+        'the stopped Retry candidate is not a failed reply').toEqual([]);
+
+      const historyAfterStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyAfterStop.transcriptRevision, 'stopping the Retry candidate leaves the revision unchanged')
+        .toBe(historyBeforeStop.transcriptRevision);
+      expect(historyAfterStop.entries, 'stopping the Retry candidate leaves the old reply canonical, byte-identical')
+        .toEqual(historyBeforeStop.entries);
+      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+        timeout: SINGLE_BRANCH_UI_WAIT_MS,
+        intervals: [250, 500, 1_000],
+      }).toEqual([prefixReplyText, deniedReplyText, wardrobeReplyText]);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+        { role: 'user', text: RETRY_STOP_PROMPT },
+        { role: 'assistant', text: wardrobeReplyText },
+      ], 'The conversation after the Retry Stop rollback');
+      await expectNewestRetryOnly(page, 'The conversation after the Retry Stop rollback');
+      await expectSingleBranchReplyControls(page, 'The conversation after the Retry Stop rollback');
+
       productResult = 'passed';
     } finally {
       traffic.stop();

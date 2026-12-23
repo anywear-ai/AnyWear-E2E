@@ -75,7 +75,7 @@ export const KEEPALIVE_COMMENT = 'anywear-keepalive';
 /**
  * The distinct root of the delivered #508 I+B one-slot pending reply.
  *
- * The #517 summoned layer's pre-#528 session transcript renders live, parked and settled
+ * The #517/#528 summoned layer renders live, parked and settled
  * assistant replies as `aui_assistant-message-root` and does not render this marker. The
  * selector survives because `renderedAssistantTranscript` reads both shapes and the delivered
  * `/stylist` route still uses the pending slot until the Client rollout replaces it.
@@ -678,7 +678,7 @@ export function expectedAssistantTranscript(input: {
  * signature as {@link expectedAssistantTranscript}.
  *
  * The reader accepts both the delivered #508 I+B one-slot pending reply
- * (`aui_assistant-message-pending`) and the #517 summoned layer's pre-#528 session transcript,
+ * (`aui_assistant-message-pending`) and the #517/#528 summoned layer transcript,
  * which renders the live/parked/settled assistant reply as
  * `aui_assistant-message-root`. In DOM order the reader therefore covers either the parked
  * pending slot after the committed prefix or the session's own root, so the rebuilt transcript
@@ -969,6 +969,74 @@ export function resumeOfRunInput(body: unknown): ResumeEntry[] | undefined {
 export function threadIdOfRunInput(body: unknown): string | undefined {
   if (!isRecord(body)) return undefined;
   return textOf(body.threadId);
+}
+
+/** The new-root admission controls #528 carries on `RunAgentInput`. */
+export interface SingleBranchAdmission {
+  /** The idempotency key rides `forwardedProps.turnId`. */
+  readonly turnId: string | undefined;
+  /** The opaque `transcript_revision` token, under `forwardedProps.runConfig.anywear`. */
+  readonly expectedRevision: unknown;
+  readonly editTarget: unknown;
+  readonly retryTarget: unknown;
+  /** Whether the retired #508 whole-reply anchor is present, whatever its value. */
+  readonly reloadTargetPresent: boolean;
+  /** The trailing consecutive user turns the Agent will admit as the new occurrence(s). */
+  readonly trailingUserTexts: readonly string[];
+  /** Every textual user/assistant turn the browser placed on this request. */
+  readonly messageTexts: readonly string[];
+}
+
+function messageTextOf(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined;
+  if (typeof value.content === 'string') return value.content;
+  if (!Array.isArray(value.content)) return undefined;
+  const parts: string[] = [];
+  for (const part of value.content) {
+    if (!isRecord(part) || part.type !== 'text' || typeof part.text !== 'string') continue;
+    parts.push(part.text);
+  }
+  return parts.join('');
+}
+
+/**
+ * Read the #528 admission fields and message texts from one browser `POST /chat` body.
+ *
+ * This is a structural read of the published AG-UI wire, not a Client-state guess: the
+ * admission fields live at `forwardedProps.runConfig.anywear` and the stable turn key at
+ * `forwardedProps.turnId` (ADR-0054 §2). A missing field is returned as `undefined` or `null`
+ * so a scenario can name the refusal without throwing a parsing error first.
+ */
+export function singleBranchAdmissionOf(body: unknown): SingleBranchAdmission {
+  const forwardedProps = isRecord(body) && isRecord(body.forwardedProps) ? body.forwardedProps : undefined;
+  const runConfig = forwardedProps !== undefined && isRecord(forwardedProps.runConfig)
+    ? forwardedProps.runConfig
+    : undefined;
+  const anywear = runConfig !== undefined && isRecord(runConfig.anywear) ? runConfig.anywear : undefined;
+  const rawMessages = isRecord(body) && Array.isArray(body.messages) ? body.messages : [];
+  const trailing: string[] = [];
+  for (let index = rawMessages.length - 1; index >= 0; index -= 1) {
+    const message = rawMessages[index];
+    if (!isRecord(message) || message.role !== 'user') break;
+    const text = messageTextOf(message);
+    if (text === undefined) continue;
+    trailing.unshift(text);
+  }
+  const messageTexts: string[] = [];
+  for (const message of rawMessages) {
+    if (!isRecord(message) || (message.role !== 'user' && message.role !== 'assistant')) continue;
+    const text = messageTextOf(message);
+    if (text !== undefined) messageTexts.push(text);
+  }
+  return {
+    turnId: forwardedProps === undefined ? undefined : textOf(forwardedProps.turnId),
+    expectedRevision: anywear?.expectedRevision,
+    editTarget: anywear?.editTarget,
+    retryTarget: anywear?.retryTarget,
+    reloadTargetPresent: anywear !== undefined && Object.prototype.hasOwnProperty.call(anywear, 'reloadTarget'),
+    trailingUserTexts: trailing,
+    messageTexts,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
