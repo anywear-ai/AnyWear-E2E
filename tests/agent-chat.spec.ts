@@ -5670,6 +5670,7 @@ const RETRY_PREFIX_PROMPT = 'Remember PREFIX-ALDER-528. Reply with exactly that 
 const RETRY_STOP_PROMPT = 'Ask the wardrobe scout what is in my wardrobe, then answer with one short sentence.';
 const EDIT_DIALOG_TITLE = 'Replace this message?';
 const EDIT_DIALOG_BODY = 'Editing replaces this message and everything after it. This cannot be undone.';
+const EDIT_DIALOG_COMPLETED_ACTIONS = 'Actions that already completed are not undone.';
 
 interface CompletedOrdinaryTurn {
   readonly turn: ChatTurn;
@@ -5962,6 +5963,8 @@ test.describe('Edit earlier stylist prompt is destructive after confirmation and
         'the Dialog title is the approved destructive question').toBeVisible();
       await expect(dialog.getByText(EDIT_DIALOG_BODY, { exact: true }),
         'the Dialog body states the complete destructive consequence').toBeVisible();
+      await expect(dialog.getByText(EDIT_DIALOG_COMPLETED_ACTIONS, { exact: true }),
+        'the Dialog states that completed actions are not undone').toBeVisible();
       await expect(dialog.getByRole('button', { name: 'Replace message', exact: true }),
         'the Dialog has the destructive Replace message confirm action').toBeVisible();
       await expect(dialog.getByRole('button', { name: 'Cancel', exact: true }),
@@ -5993,6 +5996,7 @@ test.describe('Edit earlier stylist prompt is destructive after confirmation and
       await expect(dialog, 'Update reopens the destructive Dialog after Escape').toBeVisible();
       await expect(dialog.getByText(EDIT_DIALOG_TITLE, { exact: true })).toBeVisible();
       await expect(dialog.getByText(EDIT_DIALOG_BODY, { exact: true })).toBeVisible();
+      await expect(dialog.getByText(EDIT_DIALOG_COMPLETED_ACTIONS, { exact: true })).toBeVisible();
       await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
       await expect(dialog, 'Cancel dismisses the destructive Dialog').toHaveCount(0);
       expect(countChatPosts(), 'Cancel sends no POST /chat').toBe(chatPostsBeforeDialog);
@@ -6061,8 +6065,8 @@ test.describe('Edit earlier stylist prompt is destructive after confirmation and
       expect(editPage.status, 'the confirmed Edit reply succeeds terminally').toBe('succeeded');
       const historyAfterEdit = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(Number(historyAfterEdit.transcriptRevision),
-        'the accepted Edit advances the canonical transcript revision')
-        .toBeGreaterThan(Number(historyBeforeEdit.transcriptRevision));
+        'the accepted Edit advances the canonical transcript revision exactly once')
+        .toBe(Number(historyBeforeEdit.transcriptRevision) + 1);
       const usersAfter = historyAfterEdit.entries.filter((entry) => entry.message.role === 'user');
       expect(usersAfter, 'the retired prompts are gone; only the edited occurrence remains')
         .toHaveLength(1);
@@ -6120,6 +6124,9 @@ test.describe('Edit earlier stylist prompt is destructive after confirmation and
       await expectRetiredRun(page, serviceUrl, headers, firstRunId, threadId,
         historyAfterEdit.transcriptRevision, 'text/event-stream',
         'the first retired run after Edit (SSE)');
+      await expectRetiredRun(page, serviceUrl, headers, secondRunId, threadId,
+        historyAfterEdit.transcriptRevision, 'text/event-stream',
+        'the later retired run after Edit (SSE)');
 
       const staleEdit = await postRefusedChat(page, serviceUrl, headers, {
         threadId,
@@ -6243,25 +6250,41 @@ test.describe('Retry replaces only the newest committed stylist reply on termina
       const threadId = second.identity.threadId;
       const secondRunId = second.identity.durableRunId;
       expect(secondRunId, 'the two ordinary turns have separate reply runs').not.toBe(firstRunId);
-      const historyBefore = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      let historyBefore = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(historyBefore.operations, 'the settled conversation permits Retry before the candidate is admitted')
         .toEqual({ send: true, edit: true, retry: true });
       const firstReplyText = historyReplyText(historyBefore, firstRunId);
       const secondReplyText = historyReplyText(historyBefore, secondRunId);
       expect(firstReplyText.length, 'the older committed reply is visible').toBeGreaterThan(0);
       expect(secondReplyText.length, 'the newest committed reply is visible').toBeGreaterThan(0);
-      const assistantEntries = historyBefore.entries.filter((entry) => entry.message.role === 'assistant');
-      expect(assistantEntries, 'the two ordinary turns have two assistant history entries').toHaveLength(2);
-      const newestAssistantId = assistantEntries[assistantEntries.length - 1].message.id;
-      if (typeof newestAssistantId !== 'string' || newestAssistantId.length === 0) {
-        throw new Error('the newest assistant history entry carries no anchor id');
-      }
       await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
         timeout: SINGLE_BRANCH_UI_WAIT_MS,
         intervals: [250, 500, 1_000],
       }).toEqual([firstReplyText, secondReplyText]);
       await expectSingleBranchReplyControls(page, 'The two committed replies before Retry');
       await expectNewestRetryOnly(page, 'The two committed replies before Retry');
+
+      // A live reply's visible anchor is its wire messageId metadata. Reload/re-summon
+      // rebuilds the newest reply from canonical history, so its visible anchor is the
+      // deterministic history:<runId>:<stepNo> id the Agent accepts for Retry.
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      historyBefore = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyReplyText(historyBefore, secondRunId), 'the reloaded newest reply is still canonical history')
+        .toBe(secondReplyText);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_FIRST_PROMPT },
+        { role: 'assistant', text: firstReplyText },
+        { role: 'user', text: RETRY_SECOND_PROMPT },
+        { role: 'assistant', text: secondReplyText },
+      ], 'The reloaded two-reply conversation before Retry');
+      await expectSingleBranchReplyControls(page, 'The reloaded two-reply conversation before Retry');
+      await expectNewestRetryOnly(page, 'The reloaded two-reply conversation before Retry');
+      const assistantEntries = historyBefore.entries.filter((entry) => entry.message.role === 'assistant');
+      expect(assistantEntries, 'the two ordinary turns have two assistant history entries').toHaveLength(2);
+      const newestAssistantId = assistantEntries[assistantEntries.length - 1].message.id;
+      if (typeof newestAssistantId !== 'string' || newestAssistantId.length === 0) {
+        throw new Error('the newest assistant history entry carries no anchor id');
+      }
 
       // ---- Retry the newest reply only. The wire targets its canonical anchor. ---------------
       const retryTurn = await chatTurnFrom(
@@ -6454,7 +6477,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       expect(deniedPage.status, 'the original denied try-on ends with its recorded tool error reply')
         .toBe('succeeded_with_tool_errors');
 
-      const historyBeforeRetry = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      let historyBeforeRetry = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       const deniedReplyText = historyReplyText(historyBeforeRetry, tryOnRunId);
       expect(deniedReplyText.length, 'the original denied reply is committed and visible').toBeGreaterThan(0);
       expect([...new Set(historyBeforeRetry.entries
@@ -6475,6 +6498,20 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       ], 'The original two-reply conversation before Retry');
       await expectSingleBranchReplyControls(page, 'The original two-reply conversation before Retry');
       await expectNewestRetryOnly(page, 'The original two-reply conversation before Retry');
+      // Reload before Retry so the newest visible reply is the canonical-history row and its
+      // visibleReplyAnchor is the accepted history:<runId>:<stepNo> id, not a live wire id.
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      historyBeforeRetry = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyReplyText(historyBeforeRetry, tryOnRunId), 'the reloaded denied reply stays canonical history')
+        .toBe(deniedReplyText);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+      ], 'The reloaded two-reply conversation before Retry');
+      await expectSingleBranchReplyControls(page, 'The reloaded two-reply conversation before Retry');
+      await expectNewestRetryOnly(page, 'The reloaded two-reply conversation before Retry');
       const deniedAssistant = historyBeforeRetry.entries
         .filter((entry) => entry.message.role === 'assistant')
         .at(-1);
@@ -6610,7 +6647,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       const wardrobeRunId = wardrobe.identity.durableRunId;
       expect(wardrobe.identity.threadId, 'the delegated turn remains in the same conversation').toBe(threadId);
       expect(wardrobeRunId, 'the delegated turn is a new canonical reply run').not.toBe(tryOnRunId);
-      const historyBeforeStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      let historyBeforeStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       const wardrobeReplyText = historyReplyText(historyBeforeStop, wardrobeRunId);
       expect(wardrobeReplyText.length, 'the delegated reply has committed root text').toBeGreaterThan(0);
       await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
@@ -6627,6 +6664,20 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       ], 'The three-reply conversation before the Retry Stop');
       await expectSingleBranchReplyControls(page, 'The three-reply conversation before the Retry Stop');
       await expectNewestRetryOnly(page, 'The three-reply conversation before the Retry Stop');
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
+      historyBeforeStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(historyReplyText(historyBeforeStop, wardrobeRunId), 'the reloaded delegated reply stays canonical history')
+        .toBe(wardrobeReplyText);
+      await expectRenderedTranscript(page, [
+        { role: 'user', text: RETRY_PREFIX_PROMPT },
+        { role: 'assistant', text: prefixReplyText },
+        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'assistant', text: deniedReplyText },
+        { role: 'user', text: RETRY_STOP_PROMPT },
+        { role: 'assistant', text: wardrobeReplyText },
+      ], 'The reloaded three-reply conversation before the Retry Stop');
+      await expectSingleBranchReplyControls(page, 'The reloaded three-reply conversation before the Retry Stop');
+      await expectNewestRetryOnly(page, 'The reloaded three-reply conversation before the Retry Stop');
       const wardrobeAssistant = historyBeforeStop.entries
         .filter((entry) => entry.message.role === 'assistant')
         .at(-1);
