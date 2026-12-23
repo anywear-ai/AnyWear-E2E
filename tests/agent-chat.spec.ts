@@ -405,7 +405,6 @@ interface Generation {
   id: string;
   status: string;
   imageId: string | null;
-  outfitId?: string;
 }
 
 interface GenerationList {
@@ -7395,12 +7394,14 @@ async function listOutfits(
 }
 
 /**
- * Register every generation the Service now lists, best effort, before teardown.
+ * Register every generation and saved Outfit the Service now lists, best effort, before
+ * teardown.
  *
- * A red assertion after an approved dispatch must still dispose of the generation it created:
- * the attempt-scoped teardown only deletes the refs captured in `captured`.
+ * A red assertion after an approved dispatch must still dispose of the generation it created
+ * and the Outfit that owns it: the attempt-scoped teardown only deletes the refs captured in
+ * `captured`, and an Outfit must be released after its generations.
  */
-async function captureAllGenerationsBestEffort(
+async function captureAllSelectionEffectsBestEffort(
   page: Page,
   serviceUrl: string,
   headers: Record<string, string>,
@@ -7413,6 +7414,15 @@ async function captureAllGenerationsBestEffort(
     }
   } catch {
     // The scenario's own assertion is the result; a capture read must not mask it.
+  }
+  try {
+    for (const outfit of await listOutfits(page, serviceUrl, headers)) {
+      if (!captured.some((ref) => ref.kind === 'outfit' && ref.id === outfit.id)) {
+        captured.push({ kind: 'outfit', id: outfit.id });
+      }
+    }
+  } catch {
+    // Best-effort cleanup registration only; the scenario's own result stands.
   }
 }
 
@@ -7771,8 +7781,10 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
       const approvedGenerationId = approvedPayload === undefined ? undefined : textOf(approvedPayload.generationId);
       expect(typeof approvedGenerationId, 'the approved result names its generation handle').toBe('string');
 
-      // One effect on the chosen older Outfit only: one generation with that outfitId, one
-      // credit, no new Outfit and no generation on the newer or later Outfits.
+      // One effect on the chosen older Outfit only: one generation the owner-scoped Outfit read
+      // names as its latest, one credit, no new Outfit and no generation on the newer or later
+      // Outfits. The VTO history item exposes no outfitId, so ownership is read from the Outfit
+      // read model's own latestGeneration relationship.
       const generations = await listGenerations(page, serviceUrl, headers);
       for (const generation of generations.generations) {
         captured.push({ kind: 'outfit_generation', id: generation.id });
@@ -7781,8 +7793,6 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
       expect(generations.generations).toHaveLength(1);
       expect(generations.generations[0].id, 'the recorded generation matches the approved handle')
         .toBe(approvedGenerationId);
-      expect(generations.generations[0].outfitId, 'the generation belongs to the chosen older Outfit')
-        .toBe(olderOutfit.id);
       expect(await dailyCredits(page, serviceUrl, headers),
         'the chosen older Outfit spends exactly one credit').toBe(baselineCredits - 1);
       const outfitsAfterAllow = await listOutfits(page, serviceUrl, headers);
@@ -7790,6 +7800,13 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
         'a saved-Outfit try-on creates no Outfit').toEqual([
         olderOutfit.id, newerOutfit.id, laterOutfit.id,
       ]);
+      expect(outfitsAfterAllow.find((outfit) => outfit.id === olderOutfit.id)?.latestGeneration?.id,
+        'the owner-scoped Outfit read names the approved generation as the chosen older Outfit\'s latest')
+        .toBe(approvedGenerationId);
+      expect(outfitsAfterAllow.find((outfit) => outfit.id === newerOutfit.id)?.latestGeneration,
+        'the newest Outfit saved before the gate has no generation').toBeNull();
+      expect(outfitsAfterAllow.find((outfit) => outfit.id === laterOutfit.id)?.latestGeneration,
+        'the Outfit saved after the gate has no generation').toBeNull();
       expect(outfitsAfterAllow.find((outfit) => outfit.id === olderOutfit.id)?.generationCount,
         'the chosen older Outfit gains one generation row').toBe(1);
       expect(outfitsAfterAllow.find((outfit) => outfit.id === newerOutfit.id)?.generationCount,
@@ -7891,8 +7908,11 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
       const reusedGeneration = reuseGenerations.generations.find((generation) => (
         generation.id !== approvedGenerationId
       ));
-      expect(reusedGeneration?.outfitId, 'the direct set\'s Mode B dispatch reuses the matching saved Outfit')
-        .toBe(olderOutfit.id);
+      const reusedGenerationId = reusedGeneration?.id;
+      expect(typeof reusedGenerationId, 'the direct reuse produces a distinct second generation').toBe('string');
+      if (reusedGenerationId === undefined) {
+        throw new AgentWireFailure('the direct reuse turn names no second generation');
+      }
       expect(await dailyCredits(page, serviceUrl, headers),
         'the direct garment reuse spends one more credit').toBe(baselineCredits - 2);
       const outfitsAfterReuse = await listOutfits(page, serviceUrl, headers);
@@ -7900,6 +7920,8 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
         'the matching saved Outfit is reused rather than a new Outfit created').toEqual([
         olderOutfit.id, newerOutfit.id, laterOutfit.id,
       ]);
+      expect(outfitsAfterReuse.find((outfit) => outfit.id === olderOutfit.id)?.latestGeneration?.id,
+        'the reused Outfit\'s owner read names the new generation as its latest').toBe(reusedGenerationId);
       expect(outfitsAfterReuse.find((outfit) => outfit.id === olderOutfit.id)?.generationCount,
         'the reused Outfit gains the second generation row').toBe(2);
 
@@ -7917,7 +7939,7 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
 
       productResult = 'passed';
     } finally {
-      await captureAllGenerationsBestEffort(page, serviceUrl, headers);
+      await captureAllSelectionEffectsBestEffort(page, serviceUrl, headers);
       traffic.stop();
     }
   });
@@ -8176,11 +8198,20 @@ test.describe('Stylist chat try-on Change selection revises the gate to the fina
       expect(await dailyCredits(page, serviceUrl, headers),
         'the final revised selection spends exactly one credit').toBe(baselineCredits - 1);
       const outfitsAfter = await listOutfits(page, serviceUrl, headers);
+      // Capture the owning Outfit as soon as the Service read shows it, before any assertion can
+      // fail: this Allow is the only path that creates it and the attempt's own teardown must be
+      // able to release it on a red path too.
+      for (const outfit of outfitsAfter) {
+        if (!captured.some((ref) => ref.kind === 'outfit' && ref.id === outfit.id)) {
+          captured.push({ kind: 'outfit', id: outfit.id });
+        }
+      }
       expect(outfitsAfter, 'the final revised direct-garment selection saves one Outfit only after Allow')
         .toHaveLength(1);
       const createdOutfit = outfitsAfter[0];
-      expect(createdOutfit.id, 'the generation\'s Outfit is the one new saved Outfit')
-        .toBe(generation.outfitId);
+      expect(createdOutfit.latestGeneration?.id,
+        'the newly saved Outfit\'s owner read names the approved generation as its latest')
+        .toBe(generation.id);
       expect([...createdOutfit.wearableItems.map((member) => member.id)].sort(),
         'the saved Outfit holds both approved garment ids').toEqual(
         [firstGarment.id, secondGarment.id].sort(),
@@ -8208,7 +8239,7 @@ test.describe('Stylist chat try-on Change selection revises the gate to the fina
 
       productResult = 'passed';
     } finally {
-      await captureAllGenerationsBestEffort(page, serviceUrl, headers);
+      await captureAllSelectionEffectsBestEffort(page, serviceUrl, headers);
       traffic.stop();
     }
   });
@@ -8236,17 +8267,24 @@ test.describe('Stylist chat try-on clarifies bare and ambiguous references and r
     captured.push({ kind: 'wardrobe_item', id: secondGarment.id });
 
     // Two saved Outfits share the exact name "Weekend Casual" but hold different members; a
-    // third unique Outfit lets the archived-selection turn name one unambiguous saved Outfit.
+    // third unique Outfit must also use a distinct member set because the existing Service
+    // `POST /outfits` is find-or-create by member signature and would return (and keep the stored
+    // name of) an already-existing Outfit for the same set. It holds both garments, so once the
+    // first garment is archived that Outfit's whole member set is invalid under the Agent rules.
     const sharedOne = await createNamedOutfit(page, serviceUrl, headers, 'Weekend Casual', [firstGarment.id]);
     captured.push({ kind: 'outfit', id: sharedOne.id });
     const sharedTwo = await createNamedOutfit(page, serviceUrl, headers, 'Weekend Casual', [secondGarment.id]);
     captured.push({ kind: 'outfit', id: sharedTwo.id });
-    const archivedOutfit = await createNamedOutfit(page, serviceUrl, headers, 'Archived Jacket Look', [firstGarment.id]);
+    const archivedOutfit = await createNamedOutfit(
+      page, serviceUrl, headers, 'Archived Jacket Look', [firstGarment.id, secondGarment.id],
+    );
     captured.push({ kind: 'outfit', id: archivedOutfit.id });
     const seeded = await listOutfits(page, serviceUrl, headers);
     expect(seeded.map((outfit) => outfit.id), 'the three fixture Outfits exist in creation order').toEqual([
       sharedOne.id, sharedTwo.id, archivedOutfit.id,
     ]);
+    expect(new Set(seeded.map((outfit) => [...outfit.wearableItems.map((member) => member.id)].sort().join(','))).size,
+      'the three fixture Outfits use three distinct member signatures').toBe(3);
     expect(seeded.filter((outfit) => outfit.name === 'Weekend Casual'),
       'two distinct saved Outfits carry the same ambiguous name').toHaveLength(2);
 
@@ -8343,7 +8381,7 @@ test.describe('Stylist chat try-on clarifies bare and ambiguous references and r
 
       productResult = 'passed';
     } finally {
-      await captureAllGenerationsBestEffort(page, serviceUrl, headers);
+      await captureAllSelectionEffectsBestEffort(page, serviceUrl, headers);
       traffic.stop();
     }
   });
