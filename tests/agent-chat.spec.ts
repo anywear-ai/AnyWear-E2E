@@ -53,6 +53,10 @@ import {
   APPROVAL_INTERRUPT_REASON,
   APPROVAL_RESPONSE_SCHEMA,
   AUTHORIZATION_INTERRUPT_REASON,
+  START_VTO_APPROVAL_POLICY,
+  START_VTO_CREDIT_COST,
+  TRY_ON_SELECTION_MIN_CLIENT_VERSION,
+  TRY_ON_SELECTION_VERSION,
   AgentWaitFailure,
   AgentWireFailure,
   agentOriginOf,
@@ -67,23 +71,32 @@ import {
   observeJournalKeepalives,
   outcomeTypeOf,
   postDeletedApprovalDecision,
+  postRunAgentInputRefusal,
   postRunAgentInput,
   postRunAgentInputTurn,
+  postSelectionRevision,
   protocolRunsOf,
   readAgentRunPage,
+  readAgentTryOnSelectionCapability,
   readPendingApprovals,
   renderedAssistantTranscript,
   readChatStreamBody,
   resumeOfRunInput,
   scanInvocations,
+  selectionRevisionPath,
   settleCapturedGenerations,
   singleBranchAdmissionOf,
   snapshotMessagesOf,
+  startVtoGarmentSummary,
+  startVtoGarmentDisplayName,
+  startVtoOutfitDisplayName,
+  startVtoOutfitSummary,
   statusOfTerminator,
   subagentFactsOf,
   subagentsOpenAtTerminator,
   threadIdOfRunInput,
   toolResultErrorOf,
+  toolResultPayloadOf,
   waitForAgentRunPage,
   waitForPendingApproval,
   wireEventsOf,
@@ -91,6 +104,7 @@ import {
   type ChatStream,
   type KeepaliveObservation,
   type ProtocolRun,
+  type StartVtoApprovalSummary,
   type WireInterrupt,
 } from './support/agent-chat.js';
 import { newestRootVisibleReplyWireId } from './support/retry-anchor.js';
@@ -213,8 +227,8 @@ import {
  * another agent scenario, and no other `@regression` scenario touches `/chat`. Within the file
  * the approval scene runs first, then the kill, then the refused call and the three #527
  * real-model wording-evidence scenes, then the image-chat scene, the delegated-reply scenes,
- * the active-Stop scene, the destructive Edit / newest-leaf Retry scenes and the
- * conversation-session scene.
+ * the active-Stop scene, the destructive Edit / newest-leaf Retry scenes, the
+ * conversation-session scene and the three #529 explicit try-on selection scenes.
  *
  * Every wait is a bounded `expect.poll` that states the behaviour it outlasts, never a latency
  * assertion. Every missing precondition — an unreadable agent health, an ungranted
@@ -231,12 +245,16 @@ const uploadFixture = fileURLToPath(new URL('./fixtures/dummy.png', import.meta.
  * The try-on sentence the root model chooses `start_vto` for under `deepagents-v1`.
  *
  * Tool choice is model-owned (ADR-0047): the root model chooses `start_vto` or `task` from its
- * model-facing contract, and no regular expression routes this sentence. The observable outcome
- * is still the product requirement proved below: the root model's choice of `start_vto` ends the
- * protocol run in the one real approval park, whose interrupt names exactly one pending
- * `start_vto` approval rendered by the official `ToolFallback`.
+ * model-facing contract, and no regular expression routes this sentence. Under #529 a try-on
+ * tool call needs an explicit selector, so the prompt names the exact saved Outfit the scene
+ * seeded instead of relying on a bare or newest-default reference. The observable outcome is
+ * still the root model's choice of `start_vto`, which ends the protocol run in the one real
+ * approval park whose interrupt carries the server-derived summary rendered beside the official
+ * `ToolFallback`.
  */
-const TRY_ON_SENTENCE = 'Please try on the outfit I saved.';
+function tryOnOutfitSentence(outfit: Outfit): string {
+  return `Please try on my saved Outfit "${startVtoOutfitDisplayName(outfit.name)}".`;
+}
 
 /**
  * The two earlier misleading assistant paragraphs the reported Beta conversation carried as
@@ -290,13 +308,14 @@ const MESSAGE_INPUT_LABEL = 'Message input';
 const SEND_MESSAGE_LABEL = 'Send message';
 const APPROVAL_TOOL = 'start_vto';
 /**
- * The exact deterministic `start_vto` gate message (#527).
+ * The fixed #527 policy sentence every explicit-selection `start_vto` summary ends with.
  *
- * The gate explains the policy before the decision, on the live wire and when the Client
- * rebuilds the parked journal after a reload. Every other approval-gated tool keeps the
- * generic `approval required for <tool>` message (`ADD_WARDROBE_IMAGE_TOOL` below).
+ * Under #529 the interrupt's `message` is the Agent's server-derived selection summary (exact
+ * names/count/credit wording) that appends this sentence; it is no longer the whole message.
+ * Every other approval-gated tool keeps the generic `approval required for <tool>` message
+ * (`ADD_WARDROBE_IMAGE_TOOL` below).
  */
-const APPROVAL_PROMPT = 'The virtual try-on starts only when you choose Allow. Nothing is generated or charged without your approval.';
+const APPROVAL_PROMPT = START_VTO_APPROVAL_POLICY;
 const ALLOW_LABEL = 'Allow';
 const DENY_LABEL = 'Deny';
 const TOOL_FALLBACK_ROOT = '[data-slot="tool-fallback-root"]';
@@ -357,6 +376,15 @@ interface WardrobeItemDetail extends WardrobeItem {
   images: WardrobeImageEntry[];
 }
 
+/** One member row of the Service's outfit read model, including its display facts. */
+interface OutfitMember {
+  id: string;
+  name: string | null;
+  category: string;
+  archivedAt: string | null;
+  images: unknown[];
+}
+
 /**
  * One outfit as both composition paths' read model reports it.
  *
@@ -366,7 +394,7 @@ interface WardrobeItemDetail extends WardrobeItem {
 interface Outfit {
   id: string;
   name: string | null;
-  wearableItems: { id: string }[];
+  wearableItems: OutfitMember[];
   latestGeneration: { id: string; status: string } | null;
   look: { generationId: string; url: string | null } | null;
   generationCount: number;
@@ -377,6 +405,7 @@ interface Generation {
   id: string;
   status: string;
   imageId: string | null;
+  outfitId?: string;
 }
 
 interface GenerationList {
@@ -444,6 +473,56 @@ async function readOutfit(
   return readServiceJson<Outfit>(response);
 }
 
+/** One tagged garment the attempt uploaded, with the raw name the Agent's summary reads. */
+interface TaggedGarment {
+  readonly id: string;
+  /** The visible wardrobe label (`name || category || 'wardrobe item'`). */
+  readonly label: string;
+  readonly name: string | null;
+  readonly category: string | null;
+}
+
+/**
+ * The Agent's exact saved-Outfit summary for a Service outfit read model.
+ *
+ * The facts come from the same owner-scoped read the Agent consumes; the expected message is
+ * derived here independently instead of being read back from the deployed output it checks.
+ */
+function outfitTryOnSummary(outfit: Outfit): StartVtoApprovalSummary {
+  return startVtoOutfitSummary(outfit.name, outfit.wearableItems.map((member) => ({
+    id: member.id,
+    name: member.name,
+    category: member.category,
+    archived: member.archivedAt !== null,
+    hasImage: Array.isArray(member.images) && member.images.length > 0,
+  })));
+}
+
+/** The Agent's exact ordered direct-garment summary for the attempt's own tagged garments. */
+function garmentTryOnSummary(garments: readonly TaggedGarment[]): StartVtoApprovalSummary {
+  return startVtoGarmentSummary(garments.map((garment) => ({
+    id: garment.id,
+    name: garment.name,
+    category: garment.category,
+    archived: false,
+    hasImage: true,
+  })));
+}
+
+/**
+ * The bearer headers of a current Client (at the Agent's explicit-selection floor).
+ *
+ * Direct `POST /chat` resumes carry the same `X-AnyWear-Client-Version` header the browser
+ * sends. The committed Service floor stays what direct Service reads present; an explicit
+ * selection `approved:true` is refused below the Agent's per-gate minimum.
+ */
+function agentSelectionHeaders(
+  headers: Record<string, string>,
+  minClientVersion = TRY_ON_SELECTION_MIN_CLIENT_VERSION,
+): Record<string, string> {
+  return { ...headers, 'X-AnyWear-Client-Version': String(minClientVersion) };
+}
+
 /**
  * Create one garment through the real Client wardrobe flow and wait for auto-tagging to reach
  * terminal `ready`.
@@ -459,7 +538,7 @@ async function uploadTaggedGarment(
   serviceUrl: string,
   serviceJson: ServiceJson,
   headers: Record<string, string>,
-): Promise<{ id: string; label: string }> {
+): Promise<TaggedGarment> {
   const initialWardrobe = page.waitForResponse(serviceJson({ method: 'GET', path: '/wardrobe' }));
   await page.goto('/wardrobe');
   await expect(page.getByRole('heading', { name: 'Wardrobe' })).toBeVisible();
@@ -487,7 +566,12 @@ async function uploadTaggedGarment(
     return latestItem.taggingStatus;
   }, { timeout: 600_000, intervals: [1_000, 2_000, 5_000] }).toBe('ready');
   const label = wardrobeItemLabel(latestItem?.name, latestItem?.category);
-  return { id: accepted.itemId, label };
+  return {
+    id: accepted.itemId,
+    label,
+    name: latestItem?.name ?? null,
+    category: latestItem?.category ?? null,
+  };
 }
 
 /**
@@ -1303,14 +1387,23 @@ interface ParkedStream {
  * the interrupt whose `interrupts[]` names each open approval by the **public** id that
  * `GET /chat/approvals` returns and that `resume[]` must answer (ADR-0045 §4/§5). Path A makes
  * each gate the AG-UI `tool_call` gate: a unique public id, a non-empty unique `toolCallId`
- * bound to a `TOOL_CALL_START`/`TOOL_CALL_END` the run rendered, the tool's prompt, an ISO
- * expiry and the one shared S1 `responseSchema` the official seam answers.
+ * bound to a `TOOL_CALL_START`/`TOOL_CALL_END` the run rendered, the gate message, an ISO
+ * expiry and the one shared S1 `responseSchema` the official seam answers. Under #529 the
+ * explicit-selection `start_vto` gate message is the Agent's server-derived summary, which
+ * includes the fixed #527 policy copy; every other tool keeps `approval required for <tool>`.
  */
 function expectInterruptingPark(
   stream: ChatStream,
   description: string,
   expectedTool: string = APPROVAL_TOOL,
+  expectedMessage?: string,
 ): ParkedStream {
+  if (expectedTool === APPROVAL_TOOL && expectedMessage === undefined) {
+    throw new AgentWireFailure(
+      `${description}: an explicit-selection start_vto gate must name the exact server-derived summary it expects`,
+    );
+  }
+  const gateMessage = expectedMessage ?? approvalPromptFor(expectedTool);
   const identity = protocolIdentityOf(stream, description);
   const terminator = stream.events[stream.events.length - 1];
   expect(terminator.type, `${description}: a park ends its protocol run with RUN_FINISHED`).toBe('RUN_FINISHED');
@@ -1330,7 +1423,7 @@ function expectInterruptingPark(
     }
     toolCallIds.push(toolCallId);
     expect(interrupt.message, `${description}: the gate states the prompt for the tool it gates`)
-      .toBe(approvalPromptFor(expectedTool));
+      .toBe(gateMessage);
     expect(interrupt.responseSchema, `${description}: the gate publishes the seam-safe S1 response schema`)
       .toEqual(APPROVAL_RESPONSE_SCHEMA);
     expect(
@@ -1397,6 +1490,7 @@ interface RenderedApproval {
 async function renderedStartVtoGate(
   page: Page,
   description: string,
+  expectedMessage: string = APPROVAL_PROMPT,
 ): Promise<{ readonly tool: Locator; readonly gate: Locator }> {
   const gates = page.locator(TOOL_FALLBACK_APPROVAL);
   await expect(gates, `${description}: exactly one official approval gate is rendered`)
@@ -1404,7 +1498,7 @@ async function renderedStartVtoGate(
   const gate = gates.first();
   await expect(gate).toBeVisible();
   await expect(gate, `${description}: the official approval gate states the prompt the interrupt carried`)
-    .toContainText(APPROVAL_PROMPT);
+    .toContainText(expectedMessage);
   const tool = page.locator(TOOL_FALLBACK_ROOT).filter({ has: page.locator(TOOL_FALLBACK_APPROVAL) });
   await expect(tool, `${description}: the approval gate sits in one official ToolFallback`)
     .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
@@ -1517,10 +1611,11 @@ async function readRenderedApproval(
   serviceUrl: string,
   headers: Record<string, string>,
   interrupts: readonly WireInterrupt[],
+  expectedMessage: string = APPROVAL_PROMPT,
 ): Promise<RenderedApproval> {
   expect(interrupts, 'the scenario renders one approval gate').toHaveLength(1);
   const [interrupt] = interrupts;
-  const { gate } = await renderedStartVtoGate(page, 'The parked try-on turn');
+  const { gate } = await renderedStartVtoGate(page, 'The parked try-on turn', expectedMessage);
   // The official components expose no product test hook; the wire ids are the binding.
   await expect(page.locator('[data-approval-id], [data-tool-call-id], [data-message-role]')).toHaveCount(0);
   const approval = await waitForPendingApproval(page.request, serviceUrl, headers, interrupt.id, {
@@ -2259,8 +2354,8 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::refused-tool-call-no-effect'],
   ['denies start_vto without dispatch and captures the reply for Acceptance wording review',
     'agent-chat.spec.ts::start-vto-denied-no-effect'],
-  ['returns the approved try-on error without dispatch or credit',
-    'agent-chat.spec.ts::start-vto-approved-error-no-effect'],
+  ['explains the no-match try-on without a gate or effect',
+    'agent-chat.spec.ts::start-vto-no-match-no-gate'],
   ['captures the approved try-on reply after contaminated history',
     'agent-chat.spec.ts::start-vto-contaminated-history'],
   ['exchanges images in both directions across turns, reload and unavailable state',
@@ -2277,6 +2372,12 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::single-branch-retry-deny-stop-rollback'],
   ['shares a conversation across two signed-in contexts, renames it, deletes it and preserves images and wardrobe',
     'agent-chat.spec.ts::conversation-sessions-cross-context'],
+  ['tries on the named older Outfit over the newest, then reuses it for direct garments',
+    'agent-chat.spec.ts::start-vto-selection-older-outfit-reuse'],
+  ['revises a direct garment selection in the card and dispatches only the final approved order',
+    'agent-chat.spec.ts::start-vto-selection-change-revision'],
+  ['asks for a real choice on bare and ambiguous references and rejects archived selections before any gate',
+    'agent-chat.spec.ts::start-vto-selection-clarify-invalid'],
 ]);
 
 // The attempt's own state, shared by the serial scenarios' hooks.
@@ -2320,6 +2421,8 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
     captured.push({ kind: 'wardrobe_item', id: garment.id });
     const outfit = await saveOneOutfit(page, serviceJson, garment);
     captured.push({ kind: 'outfit', id: outfit.id });
+    const tryOnSentence = tryOnOutfitSentence(outfit);
+    const expectedSummary = outfitTryOnSummary(outfit);
 
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
@@ -2371,7 +2474,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         serviceUrl,
         headers,
         async () => {
-          await messageInput(page).fill(TRY_ON_SENTENCE);
+          await messageInput(page).fill(tryOnSentence);
           // The attempt's first paid-capable step: the guard refuses a write outside the
           // protected main Beta dispatch before the turn that can spend a credit is sent. It
           // runs before the response waiter exists, so a refusal cannot leave a waiter behind.
@@ -2386,20 +2489,28 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       expectWellFormedAguiStream(park.stream, 'The parked protocol run');
       // Proof 2a: the protocol run ends with `RUN_FINISHED` whose outcome is the interrupt,
       // and `interrupts[]` names the public approval id.
-      const parked = expectInterruptingPark(park.stream, 'The parked protocol run');
+      const parked = expectInterruptingPark(
+        park.stream, 'The parked protocol run', APPROVAL_TOOL, expectedSummary.message,
+      );
       const interrupt = parked.interrupts[0];
       expect(parked.interrupts, 'the park names exactly one open approval').toHaveLength(1);
+      expect(
+        toolCallArgumentsOf(park.stream.events, interrupt.toolCallId ?? '', 'The parked protocol run'),
+        'the new-run start_vto call carries exactly the chosen saved Outfit id',
+      ).toEqual({ outfit_id: outfit.id });
       wording.runId = parked.identity.durableRunId;
       wording.threadId = parked.identity.threadId;
       wording.attempt = parked.identity.attempt;
       wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
 
-      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+      const rendered = await readRenderedApproval(
+        page, serviceUrl, headers, parked.interrupts, expectedSummary.message,
+      );
       await expectNoDangerBanner(page, 'The parked try-on turn');
       await expect(
         rendered.gate,
-        'the live parked gate states the exact start_vto approval copy before any decision',
-      ).toContainText(APPROVAL_PROMPT);
+        'the live parked gate states the exact server-derived selection summary and policy copy',
+      ).toContainText(expectedSummary.message);
       wording.pendingAssistantProse.source = 'official assistant reply that owns the approval gate (rendered DOM), excluding the official gate/task/reasoning';
       wording.pendingAssistantProse.live = await parkedAssistantProse(page, 'The live parked try-on reply');
       await expectSingleBranchReplyControls(page, 'The live parked try-on reply');
@@ -2507,12 +2618,12 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // as the assistant message that owns the official approval gate. It exposes no #508
       // pending-reply slot marker, BranchPicker or whole-reply Refresh; the canonical history
       // read still carries only the prior committed runs.
-      const rebuilt = await renderedStartVtoGate(page, 'The cold rebuild');
+      const rebuilt = await renderedStartVtoGate(page, 'The cold rebuild', expectedSummary.message);
       const rebuiltGate = rebuilt.gate;
       await expect(
         rebuiltGate,
-        'the rebuilt parked gate states the exact start_vto approval copy before any decision',
-      ).toContainText(APPROVAL_PROMPT);
+        'the rebuilt parked gate states the exact server-derived selection summary before any decision',
+      ).toContainText(expectedSummary.message);
       wording.pendingAssistantProse.rebuilt = await parkedAssistantProse(page, 'The rebuilt parked try-on reply');
       await expectSingleBranchReplyControls(page, 'The rebuilt parked try-on reply');
       // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
@@ -2661,13 +2772,12 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       ));
       expect(approvedResults, 'the approved call records exactly one tool result').toHaveLength(1);
       expect(toolResultErrorOf(approvedResults[0]), 'the approved tool result is not an error').toBeUndefined();
-      const approvedContent = approvedResults[0].payload.content;
-      if (typeof approvedContent !== 'string') {
-        throw new AgentWireFailure('the approved tool result carries no JSON content string');
+      const approvedValue = toolResultPayloadOf(approvedResults[0]);
+      const approvedGenerationId = approvedValue === undefined ? undefined : textOf(approvedValue.generationId);
+      expect(typeof approvedGenerationId, 'the approved tool result names the generation it created').toBe('string');
+      if (approvedGenerationId === undefined) {
+        throw new AgentWireFailure('the approved tool result carries no generation handle');
       }
-      const approvedValue = JSON.parse(approvedContent) as { generationId?: unknown };
-      expect(typeof approvedValue.generationId, 'the approved tool result names the generation it created').toBe('string');
-      const approvedGenerationId = approvedValue.generationId as string;
       expect(approvedGenerationId, 'the approved tool result states a non-empty generation handle').not.toBe('');
       await expect(usedToolCall.locator(TOOL_FALLBACK_RESULT), 'the reopened fallback carries the approved result')
         .toContainText(approvedGenerationId, { timeout: AGENT_DECISION_WAIT_MS });
@@ -2756,6 +2866,8 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     captured.push({ kind: 'wardrobe_item', id: garment.id });
     const outfit = await saveOneOutfit(page, serviceJson, garment);
     captured.push({ kind: 'outfit', id: outfit.id });
+    const tryOnSentence = tryOnOutfitSentence(outfit);
+    const expectedSummary = outfitTryOnSummary(outfit);
 
     await openStylist(page);
     const park = await chatTurnFrom(
@@ -2764,7 +2876,7 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
       serviceUrl,
       headers,
       async () => {
-        await messageInput(page).fill(TRY_ON_SENTENCE);
+        await messageInput(page).fill(tryOnSentence);
         assertE2EExecution();
         await sendMessage(page).click();
       },
@@ -2772,9 +2884,13 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
     );
     expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
     expectWellFormedAguiStream(park.stream, 'The drill\'s parked protocol run');
-    const parked = expectInterruptingPark(park.stream, 'The drill\'s parked protocol run');
+    const parked = expectInterruptingPark(
+      park.stream, 'The drill\'s parked protocol run', APPROVAL_TOOL, expectedSummary.message,
+    );
 
-    const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+    const rendered = await readRenderedApproval(
+      page, serviceUrl, headers, parked.interrupts, expectedSummary.message,
+    );
     await expectNoDangerBanner(page, 'The drill\'s parked try-on turn');
 
     // The task is observed while the run is parked, before the decision: discovery must not sit
@@ -2889,7 +3005,7 @@ test.describe('Agent task killed mid-run recovers with no second effect @full-st
         try {
           const wakeStatus = await postRunAgentInput(page.request, serviceUrl, headers, {
             threadId: parked.identity.threadId,
-            messages: [{ role: 'user', content: TRY_ON_SENTENCE }],
+            messages: [{ role: 'user', content: tryOnSentence }],
             resume: grants.map((interrupt) => ({
               interruptId: interrupt.id,
               status: 'resolved',
@@ -2956,6 +3072,8 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
     captured.push({ kind: 'wardrobe_item', id: garment.id });
     const outfit = await saveOneOutfit(page, serviceJson, garment);
     captured.push({ kind: 'outfit', id: outfit.id });
+    const tryOnSentence = tryOnOutfitSentence(outfit);
+    const expectedSummary = outfitTryOnSummary(outfit);
 
     await openStylist(page);
     // Every chat response of this attempt is recorded, so "no 5xx" is asserted over the whole
@@ -2970,7 +3088,7 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
         serviceUrl,
         headers,
         async () => {
-          await messageInput(page).fill(TRY_ON_SENTENCE);
+          await messageInput(page).fill(tryOnSentence);
           assertE2EExecution();
           await sendMessage(page).click();
         },
@@ -2978,21 +3096,25 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       );
       expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(park.stream, 'The refused scene\'s parked protocol run');
-      const parked = expectInterruptingPark(park.stream, 'The refused scene\'s parked protocol run');
+      const parked = expectInterruptingPark(
+        park.stream, 'The refused scene\'s parked protocol run', APPROVAL_TOOL, expectedSummary.message,
+      );
       expect(parked.interrupts, 'the refused park names exactly one open approval').toHaveLength(1);
       const interrupt = parked.interrupts[0];
 
-      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+      const rendered = await readRenderedApproval(
+        page, serviceUrl, headers, parked.interrupts, expectedSummary.message,
+      );
 
       // The arrangement, between the gate and the decision: archive the approved outfit's only
-      // available member and read the archive back. The agent resolves the outfit at **dispatch
-      // time** — after the approval, through `GET /outfits` and then `{outfit_id}` — so the
-      // approved call meets an outfit with no available member and the Service's own Mode A path
-      // refuses it with its typed 400 (`Outfit has no available wearable items`) before any credit
-      // is charged. The read-back is the guard that the refusal was caused by this arrangement
-      // and not by a malformed body. The scene asserts that the refusal arrived, not why: the
-      // Service-answer status text on the tool error proves the Service answered, not why it
-      // refused.
+      // available member and read the archive back. The Agent validated the whole selection from
+      // its owner reads before the gate and froze the ordinary `{outfit_id}` body, so this change
+      // is the accepted post-Allow existing-Service boundary: the approved call meets an outfit
+      // with no available member and the Service's own Mode A path refuses it with its typed 400
+      // (`Outfit has no available wearable items`) before any credit is charged. The read-back is
+      // the guard that the refusal was caused by this arrangement and not by a malformed body.
+      // The scene asserts that the refusal arrived, not why: the Service-answer status text on
+      // the tool error proves the Service answered, not why it refused.
       const archived = await archiveWardrobeItem(page, serviceUrl, headers, garment.id);
       expect(archived.id).toBe(garment.id);
       expect(archived.archivedAt, 'the member must read back archived before the decision').not.toBeNull();
@@ -3059,11 +3181,12 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       // turn, not here.
       expectClosedSubagentsBalanced(terminalRuns, 'The refused try-on run');
 
-      // The tool error must be the deployed Service's own answer, not the Agent's own pre-flight
-      // path: the outfit is resolved at dispatch time, so nothing resolved would surface as
-      // `no_saved_outfit` and never reach the Service. `ServiceCallError` builds the Service's
-      // answer as exactly `the Service answered <status>`, so that shape is what proves the
-      // refusal came from a tool call the deployed Service answered.
+      // The tool error must be the deployed Service's own answer, not the Agent's own pre-gate
+      // validation or a legacy newest-Outfit resolver: the selection was validated and frozen
+      // before the gate, so only the accepted post-Allow Service boundary can refuse here.
+      // `ServiceCallError` builds the Service's answer as exactly `the Service answered <status>`,
+      // so that shape is what proves the refusal came from a tool call the deployed Service
+      // answered.
       const refusalEvents = wireEventsOf(refused).filter((event) => (
         event.type === 'TOOL_CALL_RESULT'
         && event.payload.toolCallId === interrupt.toolCallId
@@ -3072,8 +3195,8 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       expect(refusalEvents, 'the start_vto call carries exactly one refused tool result').toHaveLength(1);
       const toolError = toolResultErrorOf(refusalEvents[0]) ?? '';
       expect(toolError, 'the tool error is the deployed Service\'s own refusal').toMatch(/^the Service answered 4\d{2}$/);
-      expect(toolError, 'the refusal is not the Agent\'s no-saved-outfit answer, which never reaches the Service')
-        .not.toContain('no saved outfit');
+      expect(toolError, 'the refusal is not an Agent pre-gate validation answer')
+        .not.toContain('saved Outfit');
       const refusalCallId = textOf(refusalEvents[0].payload.toolCallId);
       expect(refusalCallId, 'the refused result belongs to the toolCallId the park interrupt gated')
         .toBe(interrupt.toolCallId);
@@ -3173,6 +3296,8 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
     captured.push({ kind: 'wardrobe_item', id: garment.id });
     const outfit = await saveOneOutfit(page, serviceJson, garment);
     captured.push({ kind: 'outfit', id: outfit.id });
+    const tryOnSentence = tryOnOutfitSentence(outfit);
+    const expectedSummary = outfitTryOnSummary(outfit);
 
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
@@ -3194,7 +3319,7 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
         serviceUrl,
         headers,
         async () => {
-          await messageInput(page).fill(TRY_ON_SENTENCE);
+          await messageInput(page).fill(tryOnSentence);
           assertE2EExecution();
           await sendMessage(page).click();
         },
@@ -3202,7 +3327,9 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
       );
       expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(park.stream, 'The denied scene\'s parked protocol run');
-      const parked = expectInterruptingPark(park.stream, 'The denied scene\'s parked protocol run');
+      const parked = expectInterruptingPark(
+        park.stream, 'The denied scene\'s parked protocol run', APPROVAL_TOOL, expectedSummary.message,
+      );
       expect(parked.interrupts, 'the denied park names exactly one open approval').toHaveLength(1);
       const interrupt = parked.interrupts[0];
       wording.runId = parked.identity.durableRunId;
@@ -3210,13 +3337,15 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
       wording.attempt = parked.identity.attempt;
       wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
 
-      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
+      const rendered = await readRenderedApproval(
+        page, serviceUrl, headers, parked.interrupts, expectedSummary.message,
+      );
       expect(rendered.runId, 'the approvals row names the run the stream started')
         .toBe(parked.identity.durableRunId);
       await expect(
         rendered.gate,
-        'the live parked gate states the exact start_vto approval copy before the denial',
-      ).toContainText(APPROVAL_PROMPT);
+        'the live parked gate states the exact server-derived selection summary before the denial',
+      ).toContainText(expectedSummary.message);
       wording.pendingAssistantProse.source = 'official assistant reply that owns the approval gate (rendered DOM), excluding the official gate/task/reasoning';
       wording.pendingAssistantProse.live = await parkedAssistantProse(page, 'The denied scene\'s parked reply');
       await expectNoDangerBanner(page, 'The denied scene\'s parked reply');
@@ -3359,16 +3488,16 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
   });
 });
 
-test.describe('Stylist chat approved error returns no saved outfit with no effect @regression @full-stack', () => {
-  // One real model-driven approval park and continuation on a fresh no-outfit account per attempt.
+test.describe('Stylist chat try-on with no matching clothes explains no match and opens no gate @regression @full-stack', () => {
+  // A fresh leased account owns no clothes. The platform must explain the no-match outcome and
+  // open no gate; it must not substitute a saved Outfit, a garment or a credit-bearing attempt.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('returns the approved try-on error without dispatch or credit', async ({ page }) => {
+  test('explains the no-match try-on without a gate or effect', async ({ page }) => {
     test.setTimeout(SCENE_APPROVAL_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
-    const serviceOrigin = serviceOriginOf(serviceUrl);
     const agentOrigin = agentOriginOf(serviceUrl);
     const headers = serviceHeaders(authorization);
 
@@ -3378,143 +3507,64 @@ test.describe('Stylist chat approved error returns no saved outfit with no effec
     const outfitBaseline = await page.request.get(`${serviceUrl}/outfits`, { headers });
     expect(outfitBaseline.status(), 'the fresh account reads its own outfits').toBe(200);
     expect((await readServiceJson<{ outfits: unknown[] }>(outfitBaseline)).outfits,
-      'the approved-error scene leases a fresh account with no saved outfit').toEqual([]);
+      'the no-match scene leases a fresh account with no saved outfit').toEqual([]);
+    const wardrobeBaseline = await page.request.get(`${serviceUrl}/wardrobe`, { headers });
+    expect(wardrobeBaseline.status(), 'the fresh account reads its own wardrobe').toBe(200);
+    expect(await readServiceJson<unknown[]>(wardrobeBaseline),
+      'the no-match scene leases a fresh account with no wardrobe item').toEqual([]);
     expect((await listGenerations(page, serviceUrl, headers)).total,
       'the fresh account has no generation before the try-on').toBe(0);
 
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
-    const serviceVtoRequests: { readonly method: string; readonly path: string }[] = [];
-    const recordServiceVtoRequest = (request: { method(): string; url(): string }): void => {
-      const url = new URL(request.url());
-      if (url.origin !== serviceOrigin) return;
-      if (url.pathname === '/vto/generations' || url.pathname.startsWith('/vto/generations/')) {
-        serviceVtoRequests.push({ method: request.method(), path: url.pathname });
-      }
-    };
-    page.on('request', recordServiceVtoRequest);
-    const wording = createStartVtoWordingEvidence('start-vto-approved-error');
-    wording.domReplyIndex = 0;
     try {
-      const park = await chatTurnFrom(
+      const turn = await chatTurnFrom(
         page,
         agentOrigin,
         serviceUrl,
         headers,
         async () => {
-          await messageInput(page).fill(TRY_ON_SENTENCE);
+          await messageInput(page).fill('Please try on my saved outfit.');
           assertE2EExecution();
           await sendMessage(page).click();
         },
-        'The approved-error scene\'s chat turn',
+        'The no-match try-on turn',
       );
-      expect(park.status, 'the chat turn must be accepted as a stream').toBe(200);
-      expectWellFormedAguiStream(park.stream, 'The approved-error scene\'s parked protocol run');
-      const parked = expectInterruptingPark(park.stream, 'The approved-error scene\'s parked protocol run');
-      expect(parked.interrupts, 'the approved-error park names exactly one open approval').toHaveLength(1);
-      const interrupt = parked.interrupts[0];
-      wording.runId = parked.identity.durableRunId;
-      wording.threadId = parked.identity.threadId;
-      wording.attempt = parked.identity.attempt;
-      wording.parked = parkedStartVtoEvidence(parked, park.stream.events);
-
-      const rendered = await readRenderedApproval(page, serviceUrl, headers, parked.interrupts);
-      expect(rendered.runId, 'the approvals row names the run the stream started')
-        .toBe(parked.identity.durableRunId);
-      await expect(
-        rendered.gate,
-        'the live parked gate states the exact start_vto approval copy before Allow',
-      ).toContainText(APPROVAL_PROMPT);
-      wording.pendingAssistantProse.source = 'official assistant reply that owns the approval gate (rendered DOM), excluding the official gate/task/reasoning';
-      wording.pendingAssistantProse.live = await parkedAssistantProse(page, 'The approved-error scene\'s parked reply');
-      await expectNoDangerBanner(page, 'The approved-error scene\'s parked reply');
-
-      const resume = await pressAllow(
-        page,
-        agentOrigin,
-        serviceUrl,
-        headers,
-        rendered.gate,
-        'The approved-error scene\'s continuation',
-      );
-      expect(resume.status, 'the Allow continuation must be accepted as a stream').toBe(200);
-      wording.continuationEvents = resume.stream.events;
-      expectWellFormedAguiStream(resume.stream, 'The approved-error scene\'s continuation protocol run');
-      expectAllowResume(resume, parked.identity.threadId, parked.interrupts,
-        'The approved-error scene\'s continuation');
-      const continued = protocolIdentityOf(resume.stream, 'The approved-error scene\'s continuation protocol run');
-      expect(continued.threadId, 'the continuation stays on the parked run\'s thread')
-        .toBe(parked.identity.threadId);
-      expect(continued.durableRunId, 'the continuation resumes the same durable run')
-        .toBe(parked.identity.durableRunId);
-
-      // The tool deterministically refuses the approved attempt before any Service VTO POST:
-      // the public tool result is the existing no-saved-outfit failure.
-      const failed = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
-        (candidate) => wireEventsOf(candidate).filter((event) => (
-          event.type === 'TOOL_CALL_RESULT'
-          && event.payload.toolCallId === interrupt.toolCallId
-          && toolResultErrorOf(event) !== undefined
-        )).length === 1, {
-          timeout: AGENT_TOOL_FAILURE_WAIT_MS,
-          description: 'The approved no-saved-outfit attempt must record its one tool error',
-        });
-      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
-        (candidate) => candidate.terminal && candidate.events.length > 0
-          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
-          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
-          description: 'The approved-error run must reach a terminal status with its terminator committed',
-        });
-      const generations = await listGenerations(page, serviceUrl, headers);
-      for (const generation of generations.generations) captured.push({ kind: 'outfit_generation', id: generation.id });
-      expect(run.status, 'an approved attempt that returns a tool error ends with recorded tool errors')
-        .toBe('succeeded_with_tool_errors');
-
-      const terminalEvents = wireEventsOf(run);
-      const terminalRuns = protocolRunsOf(rendered.runId, terminalEvents);
-      expect(terminalRuns, 'one park and one Allow continuation are exactly two protocol runs').toHaveLength(2);
+      expect(turn.status, 'the chat turn must be accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(turn.stream, 'The no-match try-on protocol run');
+      const identity = protocolIdentityOf(turn.stream, 'The no-match try-on protocol run');
+      const terminator = turn.stream.events[turn.stream.events.length - 1];
+      expect(terminator.type, 'a no-match reply ends with RUN_FINISHED, not an approval park').toBe('RUN_FINISHED');
+      expect(outcomeTypeOf(terminator), 'a no-match reply is the model answer, never an approval interrupt')
+        .not.toBe('interrupt');
+      expect(interruptsOf(terminator), 'no approval gate opens without a valid explicit selection').toEqual([]);
+      expect(turn.stream.events.filter((event) => event.type === 'RUN_ERROR'),
+        'the no-match reply is not a failed stream').toEqual([]);
+      // #529's shape: a new run's start_vto takes exactly one explicit selector. A no-match
+      // reply must not fall back to the retired zero-argument auto-newest call.
       expect(
-        terminalRuns.map((candidate) => statusOfTerminator(candidate.terminator)),
-        'the approved error publishes its park and then its terminal tool-error status',
-      ).toEqual(['waiting_approval', 'succeeded_with_tool_errors']);
-      expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'), 'the tool error is not a failed stream')
-        .toHaveLength(0);
-      expectClosedSubagentsBalanced(terminalRuns, 'The approved-error try-on run');
-      const failedResults = wireEventsOf(failed).filter((event) => (
-        event.type === 'TOOL_CALL_RESULT'
-        && event.payload.toolCallId === interrupt.toolCallId
-        && toolResultErrorOf(event) !== undefined
-      ));
-      expect(failedResults, 'the approved start_vto call records exactly one failed tool result').toHaveLength(1);
-      expect(toolResultErrorOf(failedResults[0]), 'the approved attempt deterministically returns the existing no-saved-outfit failure')
-        .toBe('the owner has no saved outfit to try on; save one in the Fitting Room first');
-      const failedCallId = textOf(failedResults[0].payload.toolCallId);
-      expect(failedCallId, 'the failure belongs to the toolCallId the park interrupt gated')
-        .toBe(interrupt.toolCallId);
-      const allResults = terminalEvents.filter((event) => (
-        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
-      ));
-      expect(allResults, 'the parked start_vto call has exactly one tool result').toHaveLength(1);
-
-      // No effect: the Service's own reads and the browser's requests agree no generation and no
-      // credit moved, and the fresh account still owns no outfit.
-      expect(generations.total, 'the approved error dispatches no VTO generation').toBe(0);
-      expect(generations.generations).toHaveLength(0);
-      expect(await dailyCredits(page, serviceUrl, headers), 'the approved error spends no credit')
-        .toBe(baselineCredits);
-      const outfitAfter = await page.request.get(`${serviceUrl}/outfits`, { headers });
-      expect(outfitAfter.status(), 'the fresh account still reads its own outfits').toBe(200);
-      expect((await readServiceJson<{ outfits: unknown[] }>(outfitAfter)).outfits,
-        'the approved error creates no outfit').toEqual([]);
-      expect(
-        serviceVtoRequests.filter((request) => request.method === 'POST' && request.path === '/vto/generations'),
-        'the browser sends no VTO generation POST in the approved-error scene',
+        turn.stream.events.filter((event) => (
+          event.type === 'TOOL_CALL_START' && event.payload.toolCallName === APPROVAL_TOOL
+        )),
+        'no zero-argument start_vto call is emitted for a fresh account with no selection',
       ).toEqual([]);
 
-      // The official surface settles to the one committed reply: the Allow decision was the
-      // historical action (the approved resume above), the open gate is gone, and the completed
-      // start_vto ToolFallback carries the no-saved-outfit error.
-      await expectSingleBranchReplyControls(page, 'The terminal approved-error reply');
+      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, identity.durableRunId,
+        (candidate) => candidate.terminal && candidate.events.length > 0, {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'The no-match try-on run must reach its terminal status',
+        });
+      expect(['succeeded', 'succeeded_with_tool_errors'], 'the no-match reply ends as an ordinary model answer')
+        .toContain(run.status);
+      const terminalEvents = wireEventsOf(run);
+      const terminalRuns = protocolRunsOf(identity.durableRunId, terminalEvents);
+      expect(terminalRuns, 'the no-match turn is one protocol run').toHaveLength(1);
+      expectClosedSubagentsBalanced(terminalRuns, 'The no-match try-on run');
+      expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
+        'the no-match reply commits no RUN_ERROR').toEqual([]);
+      expect(await readPendingApprovals(page.request, serviceUrl, headers),
+        'the no-match turn leaves no pending approval').toEqual([]);
+
       await expect.poll(async () => await renderedTopLevelReplyCount(page), {
         timeout: AGENT_CARD_WAIT_MS,
         intervals: [100, 250, 500, 1_000],
@@ -3524,51 +3574,47 @@ test.describe('Stylist chat approved error returns no saved outfit with no effec
         intervals: [100, 250, 500, 1_000],
       }).not.toBe('');
       const committed = await renderedRootReplies(page);
-      expect(committed, 'the approved-error turn has exactly one committed root reply').toHaveLength(1);
-      expectNoForbiddenPendingApprovalCopy(committed[0].text, 'The approved-error turn\'s final reply');
-      const failedFallback = await completedStartVtoFallback(page, 'The approved-error try-on turn');
-      const failedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: failedFallback });
-      await expect(failedGroup, 'the approved start_vto call belongs to one official ToolGroup').toHaveCount(1);
-      const failedTrigger = failedFallback.locator('[data-slot="tool-fallback-trigger"]');
-      if (await failedTrigger.getAttribute('aria-expanded') !== 'true') await failedTrigger.click();
-      await expect(failedFallback.locator(TOOL_FALLBACK_TRIGGER_LABEL), 'the settled call states Used tool')
-        .toContainText('Used tool');
-      await expect(failedFallback.locator(TOOL_FALLBACK_RESULT), 'the settled call renders the no-saved-outfit error')
-        .toContainText('no saved outfit', { timeout: AGENT_DECISION_WAIT_MS });
-      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'the approved gate settles with no open approval controls')
+      expect(committed, 'the no-match turn has exactly one committed root reply').toHaveLength(1);
+      expectNoForbiddenPendingApprovalCopy(committed[0].text, 'The no-match turn\'s final reply');
+      await expect(page.locator(TOOL_FALLBACK_APPROVAL), 'a no-match turn renders no official approval gate')
         .toHaveCount(0);
-      const approvedReceiptOutcomes = await page.locator('[data-slot="tool-fallback-approval-receipt"]')
-        .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-outcome') ?? ''));
-      expect(
-        approvedReceiptOutcomes.every((outcome) => outcome === 'allowed'),
-        'any retained official approval receipt records the historical Allow decision',
-      ).toBe(true);
-      const failedReplyRoot = assistantReplyRoot(page, 0);
-      await expect(failedReplyRoot.getByRole('button', { name: ALLOW_LABEL, exact: true }),
-        'the settled approved-error reply offers no Allow control').toHaveCount(0);
-      await expect(failedReplyRoot.getByRole('button', { name: DENY_LABEL, exact: true }),
-        'the settled approved-error reply offers no Deny control').toHaveCount(0);
-      expect(
-        (await readPendingApprovals(page.request, serviceUrl, headers))
-          .filter((approval) => approval.id === interrupt.id),
-        'the approved approval is no longer listed as pending',
-      ).toEqual([]);
-      await expectNoDangerBanner(page, 'The approved-error try-on turn');
+      await expect(stylistLayer(page).getByRole('group', { name: 'Try-on selection summary' }),
+        'no selection summary exists without a gate').toHaveCount(0);
+      await expect(page.getByRole('button', { name: ALLOW_LABEL, exact: true }),
+        'the no-match turn offers no Allow control').toHaveCount(0);
+      await expect(page.getByRole('button', { name: DENY_LABEL, exact: true }),
+        'the no-match turn offers no Deny control').toHaveCount(0);
+      await expectSingleBranchReplyControls(page, 'The terminal no-match reply');
+      await expectNoDangerBanner(page, 'The no-match try-on turn');
+
+      // No effect: the Service's own reads and the browser's requests agree no generation, no
+      // credit movement, no saved Outfit and no wardrobe item was created.
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) {
+        captured.push({ kind: 'outfit_generation', id: generation.id });
+      }
+      expect(generations.total, 'the no-match reply dispatches no VTO generation').toBe(0);
+      expect(await dailyCredits(page, serviceUrl, headers), 'the no-match reply spends no credit')
+        .toBe(baselineCredits);
+      const outfitAfter = await page.request.get(`${serviceUrl}/outfits`, { headers });
+      expect(outfitAfter.status(), 'the fresh account still reads its own outfits').toBe(200);
+      expect((await readServiceJson<{ outfits: unknown[] }>(outfitAfter)).outfits,
+        'the no-match reply creates no Outfit').toEqual([]);
+      const wardrobeAfter = await page.request.get(`${serviceUrl}/wardrobe`, { headers });
+      expect(wardrobeAfter.status(), 'the fresh account still reads its own wardrobe').toBe(200);
+      expect(await readServiceJson<unknown[]>(wardrobeAfter), 'the no-match reply creates no wardrobe item')
+        .toEqual([]);
 
       expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
-        'every chat response of the approved-error attempt must be 2xx').toEqual([]);
+        'every chat response of the no-match attempt must be 2xx').toEqual([]);
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
-        'one turn and one Allow continuation, both accepted as a stream').toHaveLength(2);
+        'one no-match turn was accepted as a stream').toHaveLength(1);
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
         'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
 
       // The product assertion stands on its own; teardown runs separately in afterEach.
       productResult = 'passed';
     } finally {
-      await attachStartVtoWordingEvidence(page, serviceUrl, headers, wording, {
-        attachmentName: '#527 wording evidence: approved error',
-      });
-      page.off('request', recordServiceVtoRequest);
       traffic.stop();
     }
   });
@@ -3595,6 +3641,8 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
     captured.push({ kind: 'wardrobe_item', id: garment.id });
     const outfit = await saveOneOutfit(page, serviceJson, garment);
     captured.push({ kind: 'outfit', id: outfit.id });
+    const tryOnSentence = tryOnOutfitSentence(outfit);
+    const expectedSummary = outfitTryOnSummary(outfit);
 
     const threadId = randomUUID();
     const messages = [
@@ -3603,7 +3651,7 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
         role: message.role,
         content: message.content,
       })),
-      { id: randomUUID(), role: 'user' as const, content: TRY_ON_SENTENCE },
+      { id: randomUUID(), role: 'user' as const, content: tryOnSentence },
     ];
     const wording = createStartVtoWordingEvidence('start-vto-contaminated-history');
     wording.threadId = threadId;
@@ -3621,7 +3669,9 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
       }, 'The contaminated-history try-on park');
     expect(park.status, 'the direct new-thread try-on turn must be accepted as a stream').toBe(200);
     expectWellFormedAguiStream(park.stream, 'The contaminated-history parked protocol run');
-    const parked = expectInterruptingPark(park.stream, 'The contaminated-history parked protocol run');
+    const parked = expectInterruptingPark(
+      park.stream, 'The contaminated-history parked protocol run', APPROVAL_TOOL, expectedSummary.message,
+    );
     expect(parked.interrupts, 'the contaminated-history park names exactly one open approval').toHaveLength(1);
     expect(parked.identity.threadId, 'the direct RunAgentInput names the thread the stream started on')
       .toBe(threadId);
@@ -3651,7 +3701,7 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
       .toBe(parked.identity.durableRunId);
     expect(pending.toolName, 'the pending approval is the start_vto the model called').toBe(APPROVAL_TOOL);
 
-    const resume = await postRunAgentInputTurn(page.request, serviceUrl, headers, {
+    const resume = await postRunAgentInputTurn(page.request, serviceUrl, agentSelectionHeaders(headers), {
       threadId,
       runId: randomUUID(),
       messages: [],
@@ -3697,14 +3747,11 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
     ));
     expect(approvedResults, 'the approved call records exactly one tool result').toHaveLength(1);
     expect(toolResultErrorOf(approvedResults[0]), 'the approved tool result is not an error').toBeUndefined();
-    const approvedContent = approvedResults[0].payload.content;
-    if (typeof approvedContent !== 'string') {
-      throw new AgentWireFailure('the approved tool result carries no JSON content string');
-    }
-    const approvedValue = JSON.parse(approvedContent) as { generationId?: unknown };
-    expect(typeof approvedValue.generationId, 'the approved tool result names the generation it created')
+    const approvedValue = toolResultPayloadOf(approvedResults[0]);
+    const approvedGenerationId = approvedValue === undefined ? undefined : textOf(approvedValue.generationId);
+    expect(typeof approvedGenerationId, 'the approved tool result names the generation it created')
       .toBe('string');
-    expect(approvedValue.generationId, 'the approved tool result states a non-empty generation handle')
+    expect(approvedGenerationId, 'the approved tool result states a non-empty generation handle')
       .not.toBe('');
 
     // The final visible answer is read from the continuation wire and the canonical history read.
@@ -6409,8 +6456,22 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
     test.setTimeout(SINGLE_BRANCH_SCENARIO_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceJson = serviceJsonFor(serviceUrl);
     const agentOrigin = agentOriginOf(serviceUrl);
     const headers = serviceHeaders(authorization);
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    expect(Number.isInteger(baselineCredits)).toBe(true);
+    expect(baselineCredits).toBeGreaterThan(0);
+    // #529: a new run has no zero-argument auto-newest path, so this real try-on gate needs an
+    // owned explicit selection. One tagged garment and a saved Outfit of exactly that member are
+    // the least fixture that makes the Deny/Stop rollback scenes drive the real approval gate;
+    // both Deny paths still spend no credit.
+    const garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: garment.id });
+    const outfit = await saveOneOutfit(page, serviceJson, garment);
+    captured.push({ kind: 'outfit', id: outfit.id });
+    const tryOnSentence = tryOnOutfitSentence(outfit);
+    const expectedSummary = outfitTryOnSummary(outfit);
     await openStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
@@ -6434,7 +6495,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
         serviceUrl,
         headers,
         async () => {
-          await messageInput(page).fill(TRY_ON_SENTENCE);
+          await messageInput(page).fill(tryOnSentence);
           assertE2EExecution();
           await sendMessage(page).click();
         },
@@ -6442,12 +6503,16 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       );
       expect(tryOnTurn.status, 'the try-on turn is accepted as a stream').toBe(200);
       expectWellFormedAguiStream(tryOnTurn.stream, 'The try-on approval park before Retry');
-      const tryOnPark = expectInterruptingPark(tryOnTurn.stream, 'The try-on approval park before Retry');
+      const tryOnPark = expectInterruptingPark(
+        tryOnTurn.stream, 'The try-on approval park before Retry', APPROVAL_TOOL, expectedSummary.message,
+      );
       expect(tryOnPark.identity.threadId, 'the try-on turn stays in the prefix conversation').toBe(threadId);
       const tryOnRunId = tryOnPark.identity.durableRunId;
       expect(tryOnRunId, 'the try-on turn is its own run').not.toBe(prefixRunId);
       expect(tryOnPark.interrupts, 'the try-on turn parks on its one start_vto approval').toHaveLength(1);
-      const originalGate = await renderedStartVtoGate(page, 'The original try-on turn');
+      const originalGate = await renderedStartVtoGate(
+        page, 'The original try-on turn', expectedSummary.message,
+      );
       const originalApproval = await waitForPendingApproval(
         page.request,
         serviceUrl,
@@ -6494,7 +6559,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
         .map((entry) => entry.runId))], 'the original thread has the prefix and denied replies in order')
         .toEqual([prefixRunId, tryOnRunId]);
       expect(historyUserTexts(historyBeforeRetry), 'both original user prompts remain canonical before Retry')
-        .toEqual([RETRY_PREFIX_PROMPT, TRY_ON_SENTENCE]);
+        .toEqual([RETRY_PREFIX_PROMPT, tryOnSentence]);
       await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
         timeout: SINGLE_BRANCH_UI_WAIT_MS,
         intervals: [250, 500, 1_000],
@@ -6502,7 +6567,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       await expectRenderedTranscript(page, [
         { role: 'user', text: RETRY_PREFIX_PROMPT },
         { role: 'assistant', text: prefixReplyText },
-        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'user', text: tryOnSentence },
         { role: 'assistant', text: deniedReplyText },
       ], 'The original two-reply conversation before Retry');
       await expectSingleBranchReplyControls(page, 'The original two-reply conversation before Retry');
@@ -6516,7 +6581,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       await expectRenderedTranscript(page, [
         { role: 'user', text: RETRY_PREFIX_PROMPT },
         { role: 'assistant', text: prefixReplyText },
-        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'user', text: tryOnSentence },
         { role: 'assistant', text: deniedReplyText },
       ], 'The reloaded two-reply conversation before Retry');
       await expectSingleBranchReplyControls(page, 'The reloaded two-reply conversation before Retry');
@@ -6544,7 +6609,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       expect(retryTurn.status, 'the Retry candidate is accepted as a stream').toBe(200);
       expectWellFormedAguiStream(retryTurn.stream, 'The newest-leaf Retry parked candidate');
       const retryPark = expectInterruptingPark(
-        retryTurn.stream, 'The newest-leaf Retry candidate approval park',
+        retryTurn.stream, 'The newest-leaf Retry candidate approval park', APPROVAL_TOOL, expectedSummary.message,
       );
       expect(retryPark.identity.threadId, 'the Retry candidate stays in the conversation').toBe(threadId);
       const retryRunId = retryPark.identity.durableRunId;
@@ -6560,7 +6625,9 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       expect(retryAdmission.editTarget, 'the Retry request is not an Edit').toBeUndefined();
       expect(retryAdmission.trailingUserTexts, 'Retry admits no new user occurrence').toEqual([]);
 
-      const retryGate = await renderedStartVtoGate(page, 'The Retry candidate approval turn');
+      const retryGate = await renderedStartVtoGate(
+        page, 'The Retry candidate approval turn', expectedSummary.message,
+      );
       const retryApproval = await waitForPendingApproval(
         page.request,
         serviceUrl,
@@ -6642,7 +6709,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       await expectRenderedTranscript(page, [
         { role: 'user', text: RETRY_PREFIX_PROMPT },
         { role: 'assistant', text: prefixReplyText },
-        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'user', text: tryOnSentence },
         { role: 'assistant', text: deniedReplyText },
       ], 'The conversation after the Retry Deny rollback');
       await expectNewestRetryOnly(page, 'The conversation after the Retry Deny rollback');
@@ -6666,7 +6733,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       await expectRenderedTranscript(page, [
         { role: 'user', text: RETRY_PREFIX_PROMPT },
         { role: 'assistant', text: prefixReplyText },
-        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'user', text: tryOnSentence },
         { role: 'assistant', text: deniedReplyText },
         { role: 'user', text: RETRY_STOP_PROMPT },
         { role: 'assistant', text: wardrobeReplyText },
@@ -6682,7 +6749,7 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       await expectRenderedTranscript(page, [
         { role: 'user', text: RETRY_PREFIX_PROMPT },
         { role: 'assistant', text: prefixReplyText },
-        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'user', text: tryOnSentence },
         { role: 'assistant', text: deniedReplyText },
         { role: 'user', text: RETRY_STOP_PROMPT },
         { role: 'assistant', text: wardrobeReplyText },
@@ -6795,13 +6862,25 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       await expectRenderedTranscript(page, [
         { role: 'user', text: RETRY_PREFIX_PROMPT },
         { role: 'assistant', text: prefixReplyText },
-        { role: 'user', text: TRY_ON_SENTENCE },
+        { role: 'user', text: tryOnSentence },
         { role: 'assistant', text: deniedReplyText },
         { role: 'user', text: RETRY_STOP_PROMPT },
         { role: 'assistant', text: wardrobeReplyText },
       ], 'The conversation after the Retry Stop rollback');
       await expectNewestRetryOnly(page, 'The conversation after the Retry Stop rollback');
       await expectSingleBranchReplyControls(page, 'The conversation after the Retry Stop rollback');
+
+      // Both retry rollbacks are Deny/Stop decisions, never a dispatch: the Service's own reads
+      // agree that no generation was written and no credit moved despite the seeded outfit.
+      const generationsAfter = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generationsAfter.generations) {
+        captured.push({ kind: 'outfit_generation', id: generation.id });
+      }
+      expect(generationsAfter.total, 'the Deny and Stop rollbacks dispatch no VTO generation').toBe(0);
+      expect(await dailyCredits(page, serviceUrl, headers), 'the Deny and Stop rollbacks spend no credit')
+        .toBe(baselineCredits);
+      expect((await readOutfit(page, serviceUrl, headers, outfit.id)).generationCount,
+        'the seeded outfit keeps no generation row across the denied retries').toBe(0);
 
       productResult = 'passed';
     } finally {
@@ -7276,6 +7355,996 @@ test.describe('Chat sessions share one account conversation across signed-in con
     } finally {
       traffic.stop();
       await secondContext?.close();
+    }
+  });
+});
+// ---------------------------------------------------------------------------------------------
+// Explicit chat try-on selection (#529).
+//
+// The Agent exposes a root-only `start_vto` with exactly one explicit selector, and the
+// selection summary is server-derived from owner-scoped Service reads. These three deployed
+// scenes prove the user's chosen clothes, not the newest: the older named saved Outfit, a
+// direct ordered garment choice revised in the card before Allow, and clarifications or
+// whole-selection refusals that open no gate. Client and Service stay black boxes; every
+// oracle is the Agent's public AG-UI/HTTP wire or the Service's own public read model.
+//
+// The approved E2E plan item 4 also names double Allow, unknown, grant/restart, legacy `{}`
+// retirement and phone/keyboard/touch. The deployed scenarios below cover the double Allow,
+// stale-approval and restart assertions that have a public ingress; the deterministic unknown,
+// grant-wake and legacy stored-park branches stay in the Agent's real-PostgreSQL integration
+// suite, and phone/keyboard/touch stay in the Client browser suite (E2E has no phone project).
+// ---------------------------------------------------------------------------------------------
+
+const SELECTION_SCENARIO_TIMEOUT_MS = 1_800_000;
+const TRY_ON_SUMMARY_GROUP_NAME = 'Try-on selection summary';
+const CHANGE_SELECTION_LABEL = 'Change selection';
+const UPDATE_SELECTION_LABEL = 'Update selection';
+const CHANGE_SELECTION_DIALOG_NAME = 'Change try-on selection';
+const SELECTION_STATUS_SLOT = '[data-slot="stylist-vto-selection-status"]';
+
+/** The caller's complete saved-Outfit list through the Service's own read. */
+async function listOutfits(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+): Promise<Outfit[]> {
+  const response = await page.request.get(`${serviceUrl}/outfits`, { headers });
+  expect(response.status(), 'GET /outfits answers the owner-scoped saved Outfit list').toBe(200);
+  const body = await readServiceJson<{ outfits: Outfit[] }>(response);
+  return body.outfits;
+}
+
+/**
+ * Register every generation the Service now lists, best effort, before teardown.
+ *
+ * A red assertion after an approved dispatch must still dispose of the generation it created:
+ * the attempt-scoped teardown only deletes the refs captured in `captured`.
+ */
+async function captureAllGenerationsBestEffort(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+): Promise<void> {
+  try {
+    for (const generation of (await listGenerations(page, serviceUrl, headers)).generations) {
+      if (!captured.some((ref) => ref.kind === 'outfit_generation' && ref.id === generation.id)) {
+        captured.push({ kind: 'outfit_generation', id: generation.id });
+      }
+    }
+  } catch {
+    // The scenario's own assertion is the result; a capture read must not mask it.
+  }
+}
+
+/**
+ * Create one named saved Outfit through the existing Service route as a fixture.
+ *
+ * This is setup, not the flow under test: the unchanged Fitting Room save path is already
+ * covered by `tests/vto.spec.ts`. A named fixture lets a real prompt reference an older Outfit
+ * by name and lets the test prove the Agent's summary is derived from owned records.
+ */
+async function createNamedOutfit(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  name: string,
+  memberIds: readonly string[],
+): Promise<Outfit> {
+  const response = await page.request.post(`${serviceUrl}/outfits`, {
+    headers,
+    data: { name, wearable_item_ids: [...memberIds] },
+  });
+  expect([200, 201], `POST /outfits for "${name}" answers the Outfit read model`).toContain(response.status());
+  const outfit = await readServiceJson<Outfit>(response);
+  expect(outfit.name, `the created fixture Outfit keeps the name "${name}"`).toBe(name);
+  expect([...outfit.wearableItems.map((member) => member.id)].sort(),
+    `the created fixture Outfit holds exactly its requested members`).toEqual([...memberIds].sort());
+  expect(outfit.generationCount, `the created fixture Outfit "${name}" starts without a generation`).toBe(0);
+  return outfit;
+}
+
+/**
+ * Assert the one current app-owned selection summary beside the official gate, and return it.
+ *
+ * The summary is the only place #529 adds user-visible selection facts: it must state the exact
+ * server-derived message the interrupt carried, offer `Change selection`, add no form field of
+ * its own, and leave the official `Allow`/`Deny` controls operable.
+ */
+async function expectCurrentSelectionGate(
+  page: Page,
+  expectedMessage: string,
+  description: string,
+): Promise<Locator> {
+  const summary = page.getByRole('group', { name: TRY_ON_SUMMARY_GROUP_NAME, exact: true });
+  await expect(summary, `${description}: exactly one app-owned selection summary is current`)
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  await expect(summary, `${description}: the summary is visible`).toBeVisible();
+  await expect(summary, `${description}: the summary states the exact server-derived selection message`)
+    .toContainText(expectedMessage);
+  await expect(summary.getByRole('button', { name: CHANGE_SELECTION_LABEL, exact: true }),
+    `${description}: the current gate offers Change selection`).toBeEnabled();
+  await expect(summary.locator('input, textarea, select'),
+    `${description}: the summary adds no clothing-unrelated form field`).toHaveCount(0);
+  const gates = page.locator(TOOL_FALLBACK_APPROVAL);
+  await expect(gates, `${description}: exactly one official approval gate is current`)
+    .toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
+  await expect(gates.first().getByRole('button', { name: ALLOW_LABEL, exact: true }),
+    `${description}: the official Allow control stays operable`).toBeEnabled();
+  await expect(gates.first().getByRole('button', { name: DENY_LABEL, exact: true }),
+    `${description}: the official Deny control stays operable`).toBeEnabled();
+  return summary;
+}
+
+/**
+ * Assert the chat adds none of the exclusions AC11 names: no base-photo, Style Prompt, fitting
+ * room or session control. Supporting inspection only; the frozen selector is proven by the
+ * `start_vto` arguments and the Service effect assertions.
+ */
+async function expectNoChatTryOnExtras(page: Page, description: string): Promise<void> {
+  const layer = stylistLayer(page);
+  const excluded = /base photo|style prompt|fitting room|\broom\b|\bsession\b/i;
+  for (const role of ['button', 'checkbox', 'combobox', 'textbox'] as const) {
+    await expect(layer.getByRole(role, { name: excluded }),
+      `${description}: the chat exposes no base-photo, Style Prompt, room or session ${role}`).toHaveCount(0);
+  }
+}
+
+/** Wait for the visible last committed reply and return its rendered text. */
+async function lastCommittedReplyText(page: Page, description: string): Promise<string> {
+  let replyText = '';
+  await expect.poll(async () => {
+    const replies = await renderedRootReplies(page);
+    replyText = replies[replies.length - 1]?.text ?? '';
+    return replyText.length;
+  }, { timeout: AGENT_CARD_WAIT_MS, intervals: [100, 250, 500, 1_000] }).toBeGreaterThan(0);
+  expect(replyText, `${description}: the thread shows a committed explanation`).not.toBe('');
+  return replyText;
+}
+
+/**
+ * Drive one real prompt that must end as a clarification or whole-selection refusal.
+ *
+ * No approval interrupt, no pending approval row and no approval gate may appear; a tool error
+ * from the Agent's pre-gate validation is allowed (the run then ends
+ * `succeeded_with_tool_errors`) and is returned for the caller's reason assertion.
+ */
+async function sendNoGateTryOnTurn(
+  page: Page,
+  agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  prompt: string,
+  description: string,
+): Promise<{
+  readonly replyText: string;
+  readonly runId: string;
+  readonly threadId: string;
+  readonly events: readonly AguiEvent[];
+}> {
+  const turn = await chatTurnFrom(
+    page,
+    agentOrigin,
+    serviceUrl,
+    headers,
+    async () => {
+      await messageInput(page).fill(prompt);
+      assertE2EExecution();
+      await sendMessage(page).click();
+    },
+    description,
+  );
+  expect(turn.status, `${description}: the chat turn is accepted as a stream`).toBe(200);
+  expectWellFormedAguiStream(turn.stream, `${description}: the protocol run`);
+  const identity = protocolIdentityOf(turn.stream, `${description}: the protocol run`);
+  const terminator = turn.stream.events[turn.stream.events.length - 1];
+  expect(terminator.type, `${description}: a no-gate reply ends with RUN_FINISHED`).toBe('RUN_FINISHED');
+  expect(outcomeTypeOf(terminator), `${description}: no approval interrupt is opened`).not.toBe('interrupt');
+  expect(interruptsOf(terminator), `${description}: the finish names no approval gate`).toEqual([]);
+  expect(turn.stream.events.filter((event) => event.type === 'RUN_ERROR'),
+    `${description}: the no-gate reply is not a failed stream`).toEqual([]);
+
+  const run = await waitForAgentRunPage(page.request, serviceUrl, headers, identity.durableRunId,
+    (candidate) => candidate.terminal && candidate.events.length > 0, {
+      timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+      description: `${description}: the run must reach its terminal status`,
+    });
+  expect(['succeeded', 'succeeded_with_tool_errors'], `${description}: the run settles as an ordinary reply`)
+    .toContain(run.status);
+  const events = wireEventsOf(run);
+  expect(events.filter((event) => event.type === 'RUN_ERROR'), `${description}: no RUN_ERROR is committed`)
+    .toEqual([]);
+  expect(
+    events.filter((event) => event.type === 'RUN_FINISHED')
+      .flatMap((event) => interruptsOf(event)),
+    `${description}: no committed RUN_FINISHED publishes an approval gate`,
+  ).toEqual([]);
+  expectClosedSubagentsBalanced(protocolRunsOf(identity.durableRunId, events), description);
+  expect(
+    (await readPendingApprovals(page.request, serviceUrl, headers))
+      .filter((approval) => approval.runId === identity.durableRunId),
+    `${description}: no approval row is pending for the run`,
+  ).toEqual([]);
+
+  const replyText = await lastCommittedReplyText(page, description);
+  await expect(page.locator(TOOL_FALLBACK_APPROVAL),
+    `${description}: no official approval gate is rendered`).toHaveCount(0);
+  await expect(page.getByRole('group', { name: TRY_ON_SUMMARY_GROUP_NAME, exact: true }),
+    `${description}: no try-on summary is rendered without a gate`).toHaveCount(0);
+  return { replyText, runId: identity.durableRunId, threadId: identity.threadId, events };
+}
+
+test.describe('Stylist chat try-on selects the named older saved Outfit over the newest @regression @full-stack', () => {
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('tries on the named older Outfit over the newest, then reuses it for direct garments', async ({ page }) => {
+    test.setTimeout(SELECTION_SCENARIO_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceJson = serviceJsonFor(serviceUrl);
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    expect(Number.isInteger(baselineCredits)).toBe(true);
+    expect(baselineCredits).toBeGreaterThan(0);
+
+    // Two tagged garments and two named saved Outfits: "Weekend Casual" is older and
+    // "Evening Look" is the newest. The model must choose the Outfit named in the prompt.
+    const firstGarment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: firstGarment.id });
+    const secondGarment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: secondGarment.id });
+
+    const olderOutfit = await createNamedOutfit(page, serviceUrl, headers, 'Weekend Casual', [firstGarment.id]);
+    captured.push({ kind: 'outfit', id: olderOutfit.id });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const newerOutfit = await createNamedOutfit(page, serviceUrl, headers, 'Evening Look', [secondGarment.id]);
+    captured.push({ kind: 'outfit', id: newerOutfit.id });
+    const seededOutfits = await listOutfits(page, serviceUrl, headers);
+    expect(seededOutfits.map((outfit) => outfit.id),
+      'the seeded Outfits keep creation order, so the chosen older Outfit is not the newest').toEqual([
+      olderOutfit.id, newerOutfit.id,
+    ]);
+    expect(seededOutfits.every((outfit) => outfit.generationCount === 0),
+      'no seeded Outfit has a generation before the try-on').toBe(true);
+
+    const capability = await readAgentTryOnSelectionCapability(page.request, serviceUrl, headers);
+    expect(capability.version, 'the deployed Agent advertises try-on selection capability version 1')
+      .toBe(TRY_ON_SELECTION_VERSION);
+    expect(capability.minClientVersion, 'the capability minimum is the #529 Client version 24')
+      .toBe(TRY_ON_SELECTION_MIN_CLIENT_VERSION);
+    const agentHealth = await assertAgentHealthy(page.request, serviceUrl);
+    const belowMinimum = capability.minClientVersion - 1;
+    expect(belowMinimum, 'the below-minimum Allow probe passes the deployed global Client floor')
+      .toBeGreaterThanOrEqual(agentHealth.minimumClientVersion);
+
+    await openStylist(page);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    try {
+      const tryOnSentence = tryOnOutfitSentence(olderOutfit);
+      const expectedSummary = outfitTryOnSummary(olderOutfit);
+      expect(expectedSummary.item_count, 'the expected summary states the chosen Outfit\'s member count').toBe(1);
+      expect(expectedSummary.message, 'the expected summary names the chosen older Outfit')
+        .toContain('Weekend Casual');
+      expect(expectedSummary.message, 'the expected summary keeps the one-credit cost')
+        .toContain(START_VTO_CREDIT_COST);
+      expect(expectedSummary.message, 'the expected summary keeps the #527 policy copy')
+        .toContain(START_VTO_APPROVAL_POLICY);
+
+      const park = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(tryOnSentence);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The older-Outfit try-on turn',
+      );
+      expect(park.status, 'the older-Outfit try-on turn is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(park.stream, 'The older-Outfit parked protocol run');
+      const parked = expectInterruptingPark(
+        park.stream, 'The older-Outfit parked protocol run', APPROVAL_TOOL, expectedSummary.message,
+      );
+      expect(parked.interrupts, 'the older-Outfit park names exactly one open approval').toHaveLength(1);
+      const interrupt = parked.interrupts[0];
+      expect(toolCallArgumentsOf(park.stream.events, interrupt.toolCallId ?? '',
+        'The older-Outfit parked protocol run'),
+        'the root start_vto call carries exactly the older Outfit id, never the newest').toEqual({
+        outfit_id: olderOutfit.id,
+      });
+
+      const rendered = await readRenderedApproval(
+        page, serviceUrl, headers, parked.interrupts, expectedSummary.message,
+      );
+      expect(rendered.runId, 'the approvals row names the parked older-Outfit run')
+        .toBe(parked.identity.durableRunId);
+      const summaryGroup = await expectCurrentSelectionGate(
+        page, expectedSummary.message, 'The older-Outfit gate',
+      );
+      await expect(summaryGroup).not.toContainText('"Evening Look"');
+      await expectNoChatTryOnExtras(page, 'The older-Outfit gate');
+
+      // Nothing may happen before Allow: no generation, no debit, and every saved Outfit is
+      // unchanged. The newest Outfit exists here and is as valid a possible target as the older.
+      expect((await listGenerations(page, serviceUrl, headers)).total,
+        'the older-Outfit gate starts no generation before Allow').toBe(0);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'the older-Outfit gate spends no credit before Allow').toBe(baselineCredits);
+      expect((await listOutfits(page, serviceUrl, headers)).map((outfit) => outfit.generationCount),
+        'the older-Outfit gate leaves every Outfit generationCount unchanged').toEqual([0, 0]);
+
+      // A current-credential client below the per-gate minimum may still pass the global floor:
+      // its approved:true must be refused before any approval CAS or write, and Deny/expiry works.
+      const refusedAllow = await postRunAgentInputRefusal(
+        page.request,
+        serviceUrl,
+        agentSelectionHeaders(headers, belowMinimum),
+        {
+          threadId: parked.identity.threadId,
+          runId: randomUUID(),
+          messages: [],
+          resume: [{ interruptId: interrupt.id, status: 'resolved', payload: { approved: true } }],
+        },
+        'The below-minimum explicit-selection Allow',
+      );
+      expect(refusedAllow.status, 'the below-minimum Allow is a 200 AG-UI refusal stream').toBe(200);
+      expect(refusedAllow.runErrors, 'the below-minimum Allow gets exactly one RUN_ERROR').toHaveLength(1);
+      expect(refusedAllow.runErrors[0].code, 'the per-gate version guard refuses approval before any write')
+        .toBe('interrupt_answer_invalid');
+      expect(String(refusedAllow.runErrors[0].message), 'the refusal names the explicit try-on selection')
+        .toContain('cannot Allow an explicit try-on selection');
+      expect(String(refusedAllow.runErrors[0].message), 'the refusal states the Client minimum')
+        .toContain(`version ${capability.minClientVersion} or newer`);
+      expect((await readPendingApprovals(page.request, serviceUrl, headers))
+        .some((approval) => approval.id === interrupt.id),
+      'the below-minimum Allow leaves the gate pending').toBe(true);
+      expect((await listGenerations(page, serviceUrl, headers)).total,
+        'the below-minimum Allow dispatches no generation').toBe(0);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'the below-minimum Allow spends no credit').toBe(baselineCredits);
+
+      // A newer Outfit saved after the gate must not replace what the card already shows.
+      const laterOutfit = await createNamedOutfit(
+        page, serviceUrl, headers, 'Later Look', [firstGarment.id, secondGarment.id],
+      );
+      captured.push({ kind: 'outfit', id: laterOutfit.id });
+      const withLater = await listOutfits(page, serviceUrl, headers);
+      expect(withLater.at(-1)?.id, 'the Outfit saved after the gate is now the newest').toBe(laterOutfit.id);
+      expect(withLater.every((outfit) => outfit.generationCount === 0),
+        'creating the later Outfit starts no generation').toBe(true);
+
+      // Restart: reload the Workbench and re-summon the layer. The current gate is rebuilt from
+      // the journal and remains the same public approval id with the same selection summary.
+      await reloadAndOpenStylist(page);
+      const rebuilt = await renderedStartVtoGate(
+        page, 'The cold rebuilt older-Outfit gate', expectedSummary.message,
+      );
+      const rebuiltSummary = await expectCurrentSelectionGate(
+        page, expectedSummary.message, 'The cold rebuilt older-Outfit gate',
+      );
+      await expect(rebuiltSummary).not.toContainText('"Later Look"');
+      expect((await readPendingApprovals(page.request, serviceUrl, headers))
+        .filter((approval) => approval.runId === rendered.runId).map((approval) => approval.id),
+      'the cold rebuild still exposes only the same current pending approval').toEqual([interrupt.id]);
+
+      const allowed = await pressAllow(
+        page, agentOrigin, serviceUrl, headers, rebuilt.gate,
+        'The older-Outfit Allow continuation',
+      );
+      expect(allowed.status, 'the older-Outfit Allow continuation is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(allowed.stream, 'The older-Outfit Allow continuation protocol run');
+      expectAllowResume(allowed, parked.identity.threadId, parked.interrupts,
+        'The older-Outfit Allow continuation');
+      const continued = protocolIdentityOf(allowed.stream, 'The older-Outfit Allow continuation protocol run');
+      expect(continued.threadId, 'the Allow continuation stays on the parked thread')
+        .toBe(parked.identity.threadId);
+      expect(continued.durableRunId, 'the Allow continuation resumes the same durable run')
+        .toBe(parked.identity.durableRunId);
+      expect(continued.attempt, 'one Allow invocation bumps the durable attempt exactly once')
+        .toBe(parked.identity.attempt + 1);
+
+      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'the chosen older-Outfit run must reach its terminal status',
+        });
+      expect(run.status, 'the chosen older Outfit is tried on successfully').toBe('succeeded');
+      const terminalEvents = wireEventsOf(run);
+      const terminalRuns = protocolRunsOf(rendered.runId, terminalEvents);
+      expect(terminalRuns.map((candidate) => statusOfTerminator(candidate.terminator)),
+        'the older-Outfit turn publishes its park and then its terminal success')
+        .toEqual(['waiting_approval', 'succeeded']);
+      expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
+        'the chosen older-Outfit run carries no RUN_ERROR').toHaveLength(0);
+      expectClosedSubagentsBalanced(terminalRuns, 'The older-Outfit try-on run');
+
+      const approvedResults = terminalEvents.filter((event) => (
+        event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
+      ));
+      expect(approvedResults, 'the chosen older-Outfit call records exactly one tool result').toHaveLength(1);
+      const approvedPayload = toolResultPayloadOf(approvedResults[0]);
+      const approvedGenerationId = approvedPayload === undefined ? undefined : textOf(approvedPayload.generationId);
+      expect(typeof approvedGenerationId, 'the approved result names its generation handle').toBe('string');
+
+      // One effect on the chosen older Outfit only: one generation with that outfitId, one
+      // credit, no new Outfit and no generation on the newer or later Outfits.
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) {
+        captured.push({ kind: 'outfit_generation', id: generation.id });
+      }
+      expect(generations.total, 'the chosen older Outfit executes exactly one generation').toBe(1);
+      expect(generations.generations).toHaveLength(1);
+      expect(generations.generations[0].id, 'the recorded generation matches the approved handle')
+        .toBe(approvedGenerationId);
+      expect(generations.generations[0].outfitId, 'the generation belongs to the chosen older Outfit')
+        .toBe(olderOutfit.id);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'the chosen older Outfit spends exactly one credit').toBe(baselineCredits - 1);
+      const outfitsAfterAllow = await listOutfits(page, serviceUrl, headers);
+      expect(outfitsAfterAllow.map((outfit) => outfit.id),
+        'a saved-Outfit try-on creates no Outfit').toEqual([
+        olderOutfit.id, newerOutfit.id, laterOutfit.id,
+      ]);
+      expect(outfitsAfterAllow.find((outfit) => outfit.id === olderOutfit.id)?.generationCount,
+        'the chosen older Outfit gains one generation row').toBe(1);
+      expect(outfitsAfterAllow.find((outfit) => outfit.id === newerOutfit.id)?.generationCount,
+        'the newest Outfit saved before the gate is untouched').toBe(0);
+      expect(outfitsAfterAllow.find((outfit) => outfit.id === laterOutfit.id)?.generationCount,
+        'the Outfit saved after the gate is untouched').toBe(0);
+
+      await expect(page.locator(TOOL_FALLBACK_APPROVAL),
+        'Allow settles the older-Outfit gate with no open approval controls').toHaveCount(0);
+      await expect(page.getByRole('group', { name: TRY_ON_SUMMARY_GROUP_NAME, exact: true }),
+        'Allow removes the older-Outfit selection summary').toHaveCount(0);
+      await expectNoDangerBanner(page, 'The older-Outfit try-on turn');
+      expect((await readPendingApprovals(page.request, serviceUrl, headers))
+        .filter((approval) => approval.runId === rendered.runId),
+      'the older-Outfit approval is no longer listed as pending').toEqual([]);
+
+      // A duplicate Allow after the first winner is refused before any write and changes
+      // nothing: still one generation and one credit.
+      const duplicateAllow = await postRunAgentInputRefusal(
+        page.request,
+        serviceUrl,
+        agentSelectionHeaders(headers),
+        {
+          threadId: parked.identity.threadId,
+          runId: randomUUID(),
+          messages: [],
+          resume: [{ interruptId: interrupt.id, status: 'resolved', payload: { approved: true } }],
+        },
+        'The duplicate Allow after completion',
+      );
+      expect(duplicateAllow.status, 'the duplicate Allow answers a 200 refusal stream').toBe(200);
+      expect(duplicateAllow.runErrors, 'the duplicate Allow gets one RUN_ERROR').toHaveLength(1);
+      expect(duplicateAllow.runErrors[0].code, 'the finished run has no open interrupt to answer')
+        .toBe('run_not_interruptible');
+      expect((await listGenerations(page, serviceUrl, headers)).total,
+        'the duplicate Allow creates no second generation').toBe(1);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'the duplicate Allow spends no second credit').toBe(baselineCredits - 1);
+
+      // ---- Reuse: a direct 1-garment selection matches an existing saved Outfit. -----------
+      const reuseSummary = garmentTryOnSummary([firstGarment]);
+      const reusePrompt = `Please try on these wardrobe garments: "${reuseSummary.items[0].display_name}" (id ${firstGarment.id}).`;
+      const reusePark = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(reusePrompt);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The direct-garment reuse turn',
+      );
+      expect(reusePark.status, 'the reuse turn is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(reusePark.stream, 'The direct-garment reuse parked protocol run');
+      const reuseParked = expectInterruptingPark(
+        reusePark.stream, 'The direct-garment reuse parked protocol run', APPROVAL_TOOL, reuseSummary.message,
+      );
+      expect(reuseParked.interrupts, 'the reuse park names exactly one open approval').toHaveLength(1);
+      const reuseInterrupt = reuseParked.interrupts[0];
+      expect(toolCallArgumentsOf(reusePark.stream.events, reuseInterrupt.toolCallId ?? '',
+        'The direct-garment reuse parked protocol run'),
+        'the direct garment call carries the exact ordered selector').toEqual({
+        wearable_item_ids: [firstGarment.id],
+      });
+      const reuseRendered = await readRenderedApproval(
+        page, serviceUrl, headers, reuseParked.interrupts, reuseSummary.message,
+      );
+      await expectCurrentSelectionGate(page, reuseSummary.message, 'The direct-garment reuse gate');
+      expect((await listGenerations(page, serviceUrl, headers)).total,
+        'the reuse proposal starts no generation before Allow').toBe(1);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'the reuse proposal spends no credit before Allow').toBe(baselineCredits - 1);
+
+      const reuseAllowed = await pressAllow(
+        page, agentOrigin, serviceUrl, headers, reuseRendered.gate,
+        'The direct-garment reuse Allow continuation',
+      );
+      expect(reuseAllowed.status, 'the reuse Allow continuation is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(reuseAllowed.stream, 'The direct-garment reuse Allow continuation protocol run');
+      expectAllowResume(reuseAllowed, reuseParked.identity.threadId, reuseParked.interrupts,
+        'The direct-garment reuse Allow continuation');
+      const reuseRun = await waitForAgentRunPage(page.request, serviceUrl, headers, reuseRendered.runId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'the direct-garment reuse run must reach its terminal status',
+        });
+      expect(reuseRun.status, 'the reused existing Outfit is tried on successfully').toBe('succeeded');
+      const reuseGenerations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of reuseGenerations.generations) {
+        if (!captured.some((ref) => ref.kind === 'outfit_generation' && ref.id === generation.id)) {
+          captured.push({ kind: 'outfit_generation', id: generation.id });
+        }
+      }
+      expect(reuseGenerations.total, 'the direct garment reuse executes one more generation').toBe(2);
+      expect(reuseGenerations.generations).toHaveLength(2);
+      const reusedGeneration = reuseGenerations.generations.find((generation) => (
+        generation.id !== approvedGenerationId
+      ));
+      expect(reusedGeneration?.outfitId, 'the direct set\'s Mode B dispatch reuses the matching saved Outfit')
+        .toBe(olderOutfit.id);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'the direct garment reuse spends one more credit').toBe(baselineCredits - 2);
+      const outfitsAfterReuse = await listOutfits(page, serviceUrl, headers);
+      expect(outfitsAfterReuse.map((outfit) => outfit.id),
+        'the matching saved Outfit is reused rather than a new Outfit created').toEqual([
+        olderOutfit.id, newerOutfit.id, laterOutfit.id,
+      ]);
+      expect(outfitsAfterReuse.find((outfit) => outfit.id === olderOutfit.id)?.generationCount,
+        'the reused Outfit gains the second generation row').toBe(2);
+
+      await expect(page.locator(TOOL_FALLBACK_APPROVAL),
+        'the reuse Allow settles with no open approval controls').toHaveCount(0);
+      await expectNoDangerBanner(page, 'The direct-garment reuse turn');
+
+      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
+        'every chat response of the selection scene must be 2xx').toEqual([]);
+      expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
+        'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
+      expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
+        'the two try-on turns and their two Allow continuations are the browser\'s four chat POSTs')
+        .toHaveLength(4);
+
+      productResult = 'passed';
+    } finally {
+      await captureAllGenerationsBestEffort(page, serviceUrl, headers);
+      traffic.stop();
+    }
+  });
+});
+
+test.describe('Stylist chat try-on Change selection revises the gate to the final garments @regression @full-stack', () => {
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('revises a direct garment selection in the card and dispatches only the final approved order', async ({ page }) => {
+    test.setTimeout(SELECTION_SCENARIO_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceJson = serviceJsonFor(serviceUrl);
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    expect(Number.isInteger(baselineCredits)).toBe(true);
+    expect(baselineCredits).toBeGreaterThan(0);
+
+    const firstGarment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: firstGarment.id });
+    const secondGarment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: secondGarment.id });
+
+    expect((await listOutfits(page, serviceUrl, headers)),
+      'the direct-garment scene starts with no saved Outfit').toEqual([]);
+    expect((await listGenerations(page, serviceUrl, headers)).total,
+      'the direct-garment scene starts with no generation').toBe(0);
+
+    const capability = await readAgentTryOnSelectionCapability(page.request, serviceUrl, headers);
+    expect(capability.version).toBe(TRY_ON_SELECTION_VERSION);
+    expect(capability.minClientVersion).toBe(TRY_ON_SELECTION_MIN_CLIENT_VERSION);
+
+    await openStylist(page);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    try {
+      const firstSummary = garmentTryOnSummary([firstGarment, secondGarment]);
+      const reorderedSummary = garmentTryOnSummary([secondGarment, firstGarment]);
+      expect(firstSummary.reuse, 'a direct garment summary uses the truthful reuse-or-new wording')
+        .toBe('existing_or_new_outfit');
+      expect(firstSummary.message, 'the initial summary names both garment display names in order')
+        .toContain(`${firstSummary.items[0].display_name}, ${firstSummary.items[1].display_name}`);
+      const initialPrompt = `Please try on these two wardrobe garments in this exact order: first "${firstSummary.items[0].display_name}" (id ${firstGarment.id}), then "${firstSummary.items[1].display_name}" (id ${secondGarment.id}). Use both ids and keep this order.`;
+      const park = await chatTurnFrom(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        async () => {
+          await messageInput(page).fill(initialPrompt);
+          assertE2EExecution();
+          await sendMessage(page).click();
+        },
+        'The initial direct-garment selection turn',
+      );
+      expect(park.status, 'the initial direct-garment turn is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(park.stream, 'The initial direct-garment parked protocol run');
+      const parked = expectInterruptingPark(
+        park.stream, 'The initial direct-garment parked protocol run', APPROVAL_TOOL, firstSummary.message,
+      );
+      expect(parked.interrupts, 'the initial direct-garment park names one open approval').toHaveLength(1);
+      const interrupt = parked.interrupts[0];
+      expect(toolCallArgumentsOf(park.stream.events, interrupt.toolCallId ?? '',
+        'The initial direct-garment parked protocol run'),
+        'the initial start_vto call carries exactly the two ordered garment ids').toEqual({
+        wearable_item_ids: [firstGarment.id, secondGarment.id],
+      });
+      const rendered = await readRenderedApproval(
+        page, serviceUrl, headers, parked.interrupts, firstSummary.message,
+      );
+      await expectCurrentSelectionGate(page, firstSummary.message, 'The initial direct-garment gate');
+      await expectNoChatTryOnExtras(page, 'The initial direct-garment gate');
+      expect((await listOutfits(page, serviceUrl, headers)),
+        'no direct garment combination is saved before Allow').toEqual([]);
+      expect((await listGenerations(page, serviceUrl, headers)).total,
+        'no direct garment generation starts before Allow').toBe(0);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'no direct garment credit is spent before Allow').toBe(baselineCredits);
+
+      const historyBeforeRevision = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+
+      // ---- In-card Change selection: choose the same two garments in the opposite order. ---
+      await page.getByRole('button', { name: CHANGE_SELECTION_LABEL, exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: CHANGE_SELECTION_DIALOG_NAME, exact: true });
+      await expect(dialog, 'Change selection opens the app-owned accessible picker dialog').toBeVisible();
+      await dialog.getByRole('tab', { name: 'Garments', exact: true }).click();
+      const secondChoice = dialog.locator(`[data-testid="vto-garment-option-${secondGarment.id}"]`)
+        .getByRole('checkbox');
+      const firstChoice = dialog.locator(`[data-testid="vto-garment-option-${firstGarment.id}"]`)
+        .getByRole('checkbox');
+      await expect(secondChoice, 'the picker lists the attempt\'s second garment').toBeEnabled({
+        timeout: AGENT_CARD_WAIT_MS,
+      });
+      await secondChoice.click();
+      await firstChoice.click();
+      await expect(dialog.getByText('Selected order · 2 of 5', { exact: true }),
+        'the picker shows the ordered two-garment selection').toBeVisible();
+      const selectedOrder = dialog.getByRole('list', { name: 'Selected garment order', exact: true });
+      await expect(selectedOrder.getByRole('listitem'),
+        'the ordered selection holds exactly two chosen garments').toHaveCount(2);
+
+      const revisionWait = page.waitForResponse(agentResponseMatcher(agentOrigin, {
+        method: 'POST',
+        path: selectionRevisionPath(parked.identity.durableRunId, interrupt.id),
+      }));
+      await dialog.getByRole('button', { name: UPDATE_SELECTION_LABEL, exact: true }).click();
+      const revisionResponse = await revisionWait;
+      expect(revisionResponse.status(), 'the non-decision revision answers 200').toBe(200);
+      expect(requestBodyOf(revisionResponse), 'the picker sends only the typed ordered items selector')
+        .toEqual({ mode: 'items', wearable_item_ids: [secondGarment.id, firstGarment.id] });
+      const revisionBody: Record<string, unknown> | undefined = await revisionResponse.json();
+      if (revisionBody === undefined || !recordOf(revisionBody)) {
+        throw new AgentWireFailure('the selection revision answered no JSON object');
+      }
+      const newApprovalId = textOf(revisionBody.approval_id);
+      expect(newApprovalId, 'the revision returns a new public approval id').toBeDefined();
+      expect(newApprovalId, 'the new public approval id is not the superseded id').not.toBe(interrupt.id);
+      expect(revisionBody.tool_call_id, 'the revision keeps the original rendered wire tool call id')
+        .toBe(interrupt.toolCallId);
+      expect(revisionBody.summary, 'the revision returns the exact server-derived ordered summary')
+        .toEqual(reorderedSummary);
+      expect(revisionBody.credit_cost, 'the revision states the one-credit cost').toBe(START_VTO_CREDIT_COST);
+      expect(revisionBody.expires_at, 'revision inherits the gate expiry and never extends it')
+        .toBe(interrupt.expiresAt);
+      expect(typeof revisionBody.last_seq, 'the revision reports its last journal sequence').toBe('number');
+
+      // The Client re-reads the projection after 200: only the new gate/summary is actionable.
+      await expect(page.locator(SELECTION_STATUS_SLOT), 'the Client announces the refreshed proposal')
+        .toHaveText('Selection updated. Review the new try-on summary, then choose Allow or Deny.', {
+          timeout: AGENT_CARD_WAIT_MS,
+        });
+      await expectCurrentSelectionGate(page, reorderedSummary.message, 'The revised garment gate');
+      await expect(page.getByText(firstSummary.message, { exact: true }),
+        'the superseded ordered summary is no longer rendered').toHaveCount(0);
+      const pendingAfterRevision = await readPendingApprovals(page.request, serviceUrl, headers);
+      expect(
+        pendingAfterRevision.filter((approval) => approval.runId === rendered.runId).map((approval) => approval.id),
+        'GET /chat/approvals exposes only the new current approval as pending',
+      ).toEqual([newApprovalId]);
+
+      const revisedPage = await waitForAgentRunPage(
+        page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => candidate.lastSeq >= Number(revisionBody.last_seq),
+        {
+          timeout: AGENT_READ_TIMEOUT_MS,
+          description: 'the revised run page must reach the revision\'s last sequence',
+        },
+      );
+      const revisedEvents = wireEventsOf(revisedPage);
+      const revisedFinish = [...revisedEvents].reverse().find((event) => event.type === 'RUN_FINISHED');
+      if (revisedFinish === undefined) throw new AgentWireFailure('the revised journal names no RUN_FINISHED');
+      expect(outcomeTypeOf(revisedFinish), 'the appended current-gate projection is an interrupt')
+        .toBe('interrupt');
+      const revisedInterrupts = interruptsOf(revisedFinish);
+      expect(revisedInterrupts, 'the appended projection names only the new current gate').toHaveLength(1);
+      expect(revisedInterrupts[0].id, 'the appended interrupt id is the revision\'s new approval id')
+        .toBe(newApprovalId);
+      expect(revisedInterrupts[0].toolCallId, 'the revised gate keeps the original rendered toolCallId')
+        .toBe(interrupt.toolCallId);
+      expect(revisedInterrupts[0].message, 'the appended gate message is the ordered revision summary')
+        .toBe(reorderedSummary.message);
+      expect(revisedInterrupts[0].expiresAt, 'the appended gate keeps the inherited expiry')
+        .toBe(interrupt.expiresAt);
+      expect(revisedInterrupts[0].responseSchema, 'the revised gate keeps the unchanged S1 schema')
+        .toEqual(APPROVAL_RESPONSE_SCHEMA);
+
+      // A selection revision is not a conversation branch: no new message, turn, run or revision.
+      const historyAfterRevision = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+      expect(historyAfterRevision.transcriptRevision, 'the selection revision leaves transcript_revision unchanged')
+        .toBe(historyBeforeRevision.transcriptRevision);
+      expect(historyAfterRevision.entries, 'the selection revision leaves the canonical transcript byte-identical')
+        .toEqual(historyBeforeRevision.entries);
+
+      // The old tab cannot revise or Allow its superseded id. Both answers leave the new gate,
+      // the Service reads and the credit balance unchanged.
+      const staleRevision = await postSelectionRevision(
+        page.request, serviceUrl, headers, rendered.runId, interrupt.id,
+        { mode: 'items', wearable_item_ids: [firstGarment.id, secondGarment.id] },
+      );
+      expect(staleRevision.status, 'a revision against the superseded approval id answers 409').toBe(409);
+      expect(staleRevision.body, 'the stale revision is a typed selection conflict')
+        .toMatchObject({ error: 'selection_conflict', reason: 'approval_superseded' });
+      const staleAllow = await postRunAgentInputRefusal(
+        page.request,
+        serviceUrl,
+        agentSelectionHeaders(headers),
+        {
+          threadId: parked.identity.threadId,
+          runId: randomUUID(),
+          messages: [],
+          resume: [{ interruptId: interrupt.id, status: 'resolved', payload: { approved: true } }],
+        },
+        'The stale-tab Allow of the superseded approval',
+      );
+      expect(staleAllow.status, 'the stale Allow answers a 200 refusal stream').toBe(200);
+      expect(staleAllow.runErrors, 'the stale Allow gets one RUN_ERROR').toHaveLength(1);
+      expect(staleAllow.runErrors[0].code, 'the superseded approval id is unknown to the current open set')
+        .toBe('interrupt_unknown');
+      expect((await listGenerations(page, serviceUrl, headers)).total,
+        'neither the stale revision nor the stale Allow creates a generation').toBe(0);
+      expect((await listOutfits(page, serviceUrl, headers)),
+        'neither the stale revision nor the stale Allow saves an Outfit').toEqual([]);
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'neither the stale revision nor the stale Allow spends a credit').toBe(baselineCredits);
+
+      // Restart: after reload/re-summon only the revised current gate is rebuilt and actionable.
+      await reloadAndOpenStylist(page);
+      const rebuilt = await renderedStartVtoGate(
+        page, 'The cold rebuilt revised garment gate', reorderedSummary.message,
+      );
+      await expectCurrentSelectionGate(page, reorderedSummary.message, 'The cold rebuilt revised garment gate');
+      await expect(page.getByText(firstSummary.message, { exact: true }),
+        'the cold rebuild no longer renders the superseded initial summary').toHaveCount(0);
+
+      const allowed = await pressAllow(
+        page, agentOrigin, serviceUrl, headers, rebuilt.gate,
+        'The revised garment Allow continuation',
+      );
+      expect(allowed.status, 'the revised garment Allow continuation is accepted as a stream').toBe(200);
+      expectWellFormedAguiStream(allowed.stream, 'The revised garment Allow continuation protocol run');
+      expectAllowResume(allowed, parked.identity.threadId, revisedInterrupts,
+        'The revised garment Allow continuation');
+      const continued = protocolIdentityOf(allowed.stream, 'The revised garment Allow continuation protocol run');
+      expect(continued.threadId, 'the revised Allow stays on the parked thread').toBe(parked.identity.threadId);
+      expect(continued.durableRunId, 'the revised Allow resumes the same durable run')
+        .toBe(parked.identity.durableRunId);
+
+      const run = await waitForAgentRunPage(page.request, serviceUrl, headers, rendered.runId,
+        (candidate) => candidate.terminal && candidate.events.length > 0
+          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED', {
+          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+          description: 'the revised garment run must reach its terminal status',
+        });
+      expect(run.status, 'the final revised direct-garment selection succeeds').toBe('succeeded');
+      const terminalEvents = wireEventsOf(run);
+      expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
+        'the revised garment run carries no RUN_ERROR').toHaveLength(0);
+      const finalFinish = terminalEvents.filter((event) => event.type === 'RUN_FINISHED').at(-1);
+      if (finalFinish === undefined) throw new AgentWireFailure('the revised run journal names no RUN_FINISHED');
+      expect(statusOfTerminator(finalFinish), 'the revised run terminates succeeded').toBe('succeeded');
+
+      // Effect: one credit, one generation, one Mode B Outfit created only after Allow.
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) {
+        captured.push({ kind: 'outfit_generation', id: generation.id });
+      }
+      expect(generations.total, 'the final revised selection executes exactly one generation').toBe(1);
+      expect(generations.generations).toHaveLength(1);
+      const generation = generations.generations[0];
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'the final revised selection spends exactly one credit').toBe(baselineCredits - 1);
+      const outfitsAfter = await listOutfits(page, serviceUrl, headers);
+      expect(outfitsAfter, 'the final revised direct-garment selection saves one Outfit only after Allow')
+        .toHaveLength(1);
+      const createdOutfit = outfitsAfter[0];
+      expect(createdOutfit.id, 'the generation\'s Outfit is the one new saved Outfit')
+        .toBe(generation.outfitId);
+      expect([...createdOutfit.wearableItems.map((member) => member.id)].sort(),
+        'the saved Outfit holds both approved garment ids').toEqual(
+        [firstGarment.id, secondGarment.id].sort(),
+      );
+      expect(createdOutfit.generationCount, 'the newly saved Outfit has its one generation row').toBe(1);
+
+      await expect(page.locator(TOOL_FALLBACK_APPROVAL),
+        'the revised Allow settles with no open approval controls').toHaveCount(0);
+      await expect(page.getByRole('group', { name: TRY_ON_SUMMARY_GROUP_NAME, exact: true }),
+        'the revised Allow removes the selection summary').toHaveCount(0);
+      await expectNoDangerBanner(page, 'The revised garment try-on turn');
+      expect((await readPendingApprovals(page.request, serviceUrl, headers))
+        .filter((approval) => approval.runId === rendered.runId),
+      'the revised approval is no longer listed as pending').toEqual([]);
+
+      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
+        'every chat response of the revision scene must be 2xx').toEqual([]);
+      expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
+        'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
+      expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
+        'only the initial turn and its final Allow continuation are chat POSTs').toHaveLength(2);
+      expect(traffic.responses.filter((entry) => entry.method === 'POST'
+        && entry.path === selectionRevisionPath(rendered.runId, interrupt.id)),
+      'the in-card revision is the one non-decision revision POST').toHaveLength(1);
+
+      productResult = 'passed';
+    } finally {
+      await captureAllGenerationsBestEffort(page, serviceUrl, headers);
+      traffic.stop();
+    }
+  });
+});
+
+test.describe('Stylist chat try-on clarifies bare and ambiguous references and rejects archived selections @regression @full-stack', () => {
+  test.describe.configure({ retries: 0 });
+  useAgentChatAttempt();
+
+  test('asks for a real choice on bare and ambiguous references and rejects archived selections before any gate', async ({ page }) => {
+    test.setTimeout(SELECTION_SCENARIO_TIMEOUT_MS);
+
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const serviceJson = serviceJsonFor(serviceUrl);
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const headers = serviceHeaders(authorization);
+
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    expect(Number.isInteger(baselineCredits)).toBe(true);
+    expect(baselineCredits).toBeGreaterThan(0);
+
+    const firstGarment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: firstGarment.id });
+    const secondGarment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: secondGarment.id });
+
+    // Two saved Outfits share the exact name "Weekend Casual" but hold different members; a
+    // third unique Outfit lets the archived-selection turn name one unambiguous saved Outfit.
+    const sharedOne = await createNamedOutfit(page, serviceUrl, headers, 'Weekend Casual', [firstGarment.id]);
+    captured.push({ kind: 'outfit', id: sharedOne.id });
+    const sharedTwo = await createNamedOutfit(page, serviceUrl, headers, 'Weekend Casual', [secondGarment.id]);
+    captured.push({ kind: 'outfit', id: sharedTwo.id });
+    const archivedOutfit = await createNamedOutfit(page, serviceUrl, headers, 'Archived Jacket Look', [firstGarment.id]);
+    captured.push({ kind: 'outfit', id: archivedOutfit.id });
+    const seeded = await listOutfits(page, serviceUrl, headers);
+    expect(seeded.map((outfit) => outfit.id), 'the three fixture Outfits exist in creation order').toEqual([
+      sharedOne.id, sharedTwo.id, archivedOutfit.id,
+    ]);
+    expect(seeded.filter((outfit) => outfit.name === 'Weekend Casual'),
+      'two distinct saved Outfits carry the same ambiguous name').toHaveLength(2);
+
+    const firstDisplayName = startVtoGarmentDisplayName(firstGarment.name);
+    const secondDisplayName = startVtoGarmentDisplayName(secondGarment.name);
+    const realCandidateNames = ['Weekend Casual', 'Archived Jacket Look', firstDisplayName, secondDisplayName];
+
+    await openStylist(page);
+    const traffic = recordAgentTraffic(page, agentOrigin);
+    try {
+      // 1. A bare "try this on" must ask, with real candidate names, and open no gate.
+      const barePrompt = 'Try this on.';
+      const bare = await sendNoGateTryOnTurn(
+        page, agentOrigin, serviceUrl, headers, barePrompt, 'The bare try-on request',
+      );
+      expect(
+        realCandidateNames.some((name) => bare.replyText.includes(name)),
+        `the bare request's clarification names a real owner candidate (reply ${JSON.stringify(bare.replyText)})`,
+      ).toBe(true);
+      expect(/which|would you like|did you mean|choose|clarif|\?/i.test(bare.replyText),
+        'the bare request asks a clarifying question instead of opening a gate').toBe(true);
+
+      // 2. Two saved Outfits share the referenced name: the Agent asks which real one, with no gate.
+      const ambiguousPrompt = 'Please try on my saved Outfit "Weekend Casual".';
+      const ambiguous = await sendNoGateTryOnTurn(
+        page, agentOrigin, serviceUrl, headers, ambiguousPrompt, 'The ambiguous duplicate-name request',
+      );
+      expect(ambiguous.replyText, 'the ambiguous reference clarification repeats the referenced Outfit name')
+        .toContain('Weekend Casual');
+      expect(
+        ambiguous.replyText.includes(firstDisplayName) || ambiguous.replyText.includes(secondDisplayName),
+        `the ambiguous reference clarification names a real member so the two candidates differ (reply ${JSON.stringify(ambiguous.replyText)})`,
+      ).toBe(true);
+      expect(/which|would you like|did you mean|choose|clarif|\?/i.test(ambiguous.replyText),
+        'the ambiguous reference asks a clarifying question instead of opening a gate').toBe(true);
+
+      // 3. The referenced Outfit now has an archived member: the Agent rejects the whole
+      // selection before any receipt or gate. Archive through the Service, then read it back.
+      const archivedItem = await archiveWardrobeItem(page, serviceUrl, headers, firstGarment.id);
+      expect(archivedItem.id).toBe(firstGarment.id);
+      expect(archivedItem.archivedAt, 'the selected member reads back archived before the invalid turn').not.toBeNull();
+      const archivedPrompt = 'Please try on my saved Outfit "Archived Jacket Look".';
+      const archivedTurn = await sendNoGateTryOnTurn(
+        page, agentOrigin, serviceUrl, headers, archivedPrompt, 'The archived-Outfit request',
+      );
+      const archivedToolError = archivedTurn.events
+        .filter((event) => event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId !== undefined)
+        .map((event) => toolResultPayloadOf(event))
+        .find((payload) => payload !== undefined && typeof payload.error === 'string');
+      const archivedReasonVisible = archivedToolError !== undefined
+        ? /archiv|storage box/i.test(String(archivedToolError.error))
+        : /archiv|storage box|no longer available/i.test(archivedTurn.replyText);
+      expect(archivedReasonVisible, 'the whole-selection refusal explains the archived member').toBe(true);
+
+      // 4. A direct selection that includes the archived garment is also rejected whole.
+      const archivedDirectPrompt = `Please try on these two wardrobe garments together: "${firstDisplayName}" (id ${firstGarment.id}) and "${secondDisplayName}" (id ${secondGarment.id}).`;
+      const archivedDirect = await sendNoGateTryOnTurn(
+        page, agentOrigin, serviceUrl, headers, archivedDirectPrompt, 'The archived-garment direct request',
+      );
+      const directToolError = archivedDirect.events
+        .filter((event) => event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId !== undefined)
+        .map((event) => toolResultPayloadOf(event))
+        .find((payload) => payload !== undefined && typeof payload.error === 'string');
+      const directReasonVisible = directToolError !== undefined
+        ? /archiv|storage box/i.test(String(directToolError.error))
+        : /archiv|storage box|no longer available/i.test(archivedDirect.replyText);
+      expect(directReasonVisible, 'the direct whole-selection refusal explains the archived garment').toBe(true);
+
+      // No clarification/refusal turn may have produced a gate, a generation, a credit debit
+      // or a Mode B Outfit/save: the Service\'s own reads still show three seeded Outfits only.
+      expect(await dailyCredits(page, serviceUrl, headers),
+        'no clarification or whole-selection refusal spends a credit').toBe(baselineCredits);
+      const generations = await listGenerations(page, serviceUrl, headers);
+      for (const generation of generations.generations) {
+        captured.push({ kind: 'outfit_generation', id: generation.id });
+      }
+      expect(generations.total, 'no clarification or whole-selection refusal starts a generation').toBe(0);
+      const outfitsAfter = await listOutfits(page, serviceUrl, headers);
+      expect(outfitsAfter.map((outfit) => outfit.id),
+        'no clarification or whole-selection refusal creates or saves an Outfit').toEqual([
+        sharedOne.id, sharedTwo.id, archivedOutfit.id,
+      ]);
+      expect(outfitsAfter.every((outfit) => outfit.generationCount === 0),
+        'every seeded Outfit still has no generation').toBe(true);
+      expect(await readPendingApprovals(page.request, serviceUrl, headers),
+        'no clarification or whole-selection refusal leaves a pending approval').toEqual([]);
+
+      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
+        'every chat response of the clarification scene must be 2xx').toEqual([]);
+      expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
+        'four no-gate turns were accepted as streams').toHaveLength(4);
+      expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
+        'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
+
+      productResult = 'passed';
+    } finally {
+      await captureAllGenerationsBestEffort(page, serviceUrl, headers);
+      traffic.stop();
     }
   });
 });
