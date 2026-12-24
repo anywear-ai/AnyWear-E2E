@@ -715,6 +715,26 @@ async function expectNewestRetryOnly(page: Page, description: string): Promise<v
 }
 
 /**
+ * Wait for #528's visible terminal-settlement boundary before expanding completed tools.
+ *
+ * RUN_FINISHED arms revisionPending (hiding Retry) and schedules coldRebuild -> applyRead ->
+ * readThreadHistory -> buildConversationHistory -> replaceCanonicalThread. readThreadHistory
+ * clears revisionPending before the thread replacement, but these approval/refusal replies are
+ * text-only: hydrateMessageImages has no image ids to fetch, so the rebuild completes in
+ * microtasks and replaceCanonicalThread's flushSync resets the thread in the same turn. A later
+ * browser task can observe the newest reply's visible Retry only after that reset has discarded
+ * the component-local tool-group state. Retry is gated by operations.retry and every guard
+ * (including revisionPending); do not replace this visible boundary with a sleep or wire wait.
+ */
+async function waitForTerminalCanonicalSettle(page: Page, description: string): Promise<void> {
+  await expect.poll(async () => {
+    const replies = await renderedRootReplies(page);
+    return replies.length > 0 && replies[replies.length - 1].retryButtons === 1;
+  }, { timeout: AGENT_CARD_WAIT_MS, intervals: [100, 250, 500, 1_000] }).toBe(true);
+  await expectNewestRetryOnly(page, description);
+}
+
+/**
  * Assert the approved desktop `autohide="not-last"` action-bar reveal in the summoned layer.
  *
  * At rest only the latest assistant reply's Copy action exists. An earlier reply reveals its
@@ -1561,6 +1581,8 @@ async function expectVisibleCommittedReply(
  * tool, never by assuming it is the page's or its group's only call. The wire assertions scoped
  * to the interrupt's `toolCallId` and the approval row's public id and `toolName: start_vto` are
  * what bind that rendered call to the parked approval; the official DOM exposes no such id.
+ * Callers first wait for `waitForTerminalCanonicalSettle` so they open the reconstructed
+ * completed disclosure, not component-local state that the canonical thread reset discards.
  */
 async function completedStartVtoFallback(page: Page, description: string): Promise<Locator> {
   const fallbacks = page.locator(TOOL_FALLBACK_ROOT).filter({
@@ -2712,6 +2734,9 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // completed tool calls from a permitted specialist lookup, so expand every official tool
       // group through its own trigger and bind the completed call by its start_vto trigger label,
       // not by assuming it is the page's only ToolFallback or its group's only tool call.
+      // Wait for the visible terminal settle before expanding: the canonical reset discards
+      // component-local disclosure state, so opening it early would collapse the group again.
+      await waitForTerminalCanonicalSettle(page, 'The approved continuation');
       const usedToolCall = await completedStartVtoFallback(page, 'The approved continuation');
       const usedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: usedToolCall });
       await expect(usedGroup, 'the completed start_vto call belongs to one official ToolGroup').toHaveCount(1);
@@ -3212,6 +3237,8 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       ));
       expect(refusedStarts, 'the refused start_vto call renders one TOOL_CALL_START').toHaveLength(1);
       expect(refusedStarts[0].payload.toolCallName, 'the started call is start_vto').toBe(APPROVAL_TOOL);
+      // The refusal is terminal too: wait for the visible canonical settle before expanding.
+      await waitForTerminalCanonicalSettle(page, 'The refused try-on turn');
       const toolCall = await completedStartVtoFallback(page, 'The refused try-on turn');
       const toolGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: toolCall });
       await expect(toolGroup, 'the refused tool call renders in one official ToolGroup').toHaveCount(1);
@@ -3436,6 +3463,8 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
       const committed = await renderedRootReplies(page);
       expect(committed, 'the denied turn has exactly one committed root reply').toHaveLength(1);
       expectNoForbiddenPendingApprovalCopy(committed[0].text, 'The denied turn\'s final reply');
+      // The denied run is terminal too: wait for the visible canonical settle before expanding.
+      await waitForTerminalCanonicalSettle(page, 'The denied try-on turn');
       const deniedFallback = await completedStartVtoFallback(page, 'The denied try-on turn');
       const deniedGroup = page.locator('[data-slot="tool-group-root"]').filter({ has: deniedFallback });
       await expect(deniedGroup, 'the denied start_vto call belongs to one official ToolGroup').toHaveCount(1);
