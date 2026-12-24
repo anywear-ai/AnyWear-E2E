@@ -442,7 +442,9 @@ export function expectRootWardrobeImages(
 /**
  * Assert an explicit Stop/cancel with an active delegated card left only the authoritative
  * root terminal `RUN_FINISHED` outcome `cancelled`, with no error and no fabricated child
- * terminal outcome or task result after the cancellation boundary.
+ * terminal outcome or task result after the cancellation boundary. Cancellation may land
+ * before the delegated task call or its child exists, so neither is required; when a complete
+ * task call predates cancellation its root structure is still checked.
  *
  * A lawful child `SUBAGENT_FINISHED`/`SUBAGENT_ERROR` or transport-only task result that
  * predates the Stop is preserved: once the child has already finished, cancellation may still
@@ -450,8 +452,31 @@ export function expectRootWardrobeImages(
  * is the boundary: nothing may follow it, and no child terminal or task result may appear after
  * it. A child terminal that claims `cancelled` is rejected wherever it appears.
  */
-export function expectCancelledDelegatedWire(events: readonly AguiEvent[], where: string): DelegatedTaskCall {
-  const taskCall = rootTaskCallOf(events, where);
+export function expectCancelledDelegatedWire(events: readonly AguiEvent[], where: string): DelegatedTaskCall | undefined {
+  const taskStarts = events.filter((event) => (
+    event.type === 'TOOL_CALL_START' && event.payload.toolCallName === DELEGATED_TASK_TOOL
+  ));
+  expect(taskStarts.length, `${where}: cancellation emits at most one root task TOOL_CALL_START`)
+    .toBeLessThanOrEqual(1);
+  const taskToolCallId = taskStarts.length === 0 ? undefined : textOf(taskStarts[0].payload.toolCallId);
+  if (taskStarts.length === 1 && taskToolCallId === undefined) {
+    throw new AgentWireFailure(`${where}: the task TOOL_CALL_START at seq ${taskStarts[0].seq} carries no toolCallId`);
+  }
+  const taskArgsCount = taskToolCallId === undefined ? 0 : events.filter((event) => (
+    event.type === 'TOOL_CALL_ARGS' && event.payload.toolCallId === taskToolCallId
+  )).length;
+  const taskEndCount = taskToolCallId === undefined ? 0 : events.filter((event) => (
+    event.type === 'TOOL_CALL_END' && event.payload.toolCallId === taskToolCallId
+  )).length;
+  expect(taskArgsCount, `${where}: cancellation emits at most one task TOOL_CALL_ARGS`).toBeLessThanOrEqual(1);
+  expect(taskEndCount, `${where}: cancellation emits at most one task TOOL_CALL_END`).toBeLessThanOrEqual(1);
+  const taskCall = taskStarts.length === 1 && taskArgsCount === 1 && taskEndCount === 1
+    ? rootTaskCallOf(events, where)
+    : undefined;
+  if (taskCall === undefined) {
+    expect(events.filter((event) => event.type.startsWith('SUBAGENT_')), `${where}: no child may be reported before a complete delegated task call`)
+      .toEqual([]);
+  }
   expect(
     events.filter((event) => event.type === 'RUN_ERROR'),
     `${where}: cancellation is not a failure (no RUN_ERROR)`,
@@ -475,7 +500,7 @@ export function expectCancelledDelegatedWire(events: readonly AguiEvent[], where
   ).toEqual([]);
   expect(
     afterBoundary.filter((event) => (
-      event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === taskCall.toolCallId
+      event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === taskToolCallId
     )),
     `${where}: no task TOOL_CALL_RESULT may be fabricated after the cancellation boundary`,
   ).toEqual([]);
@@ -491,8 +516,6 @@ export function expectCancelledDelegatedWire(events: readonly AguiEvent[], where
     cancelledLabelledChildTerminals,
     `${where}: cancellation invents no SUBAGENT_FINISHED/SUBAGENT_ERROR claiming a cancelled outcome`,
   ).toEqual([]);
-  const started = events.find((event) => event.type === 'SUBAGENT_STARTED');
-  expect(started, `${where}: the scene stopped after the delegated card had spawned its child`).toBeDefined();
   return taskCall;
 }
 

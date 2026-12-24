@@ -19,6 +19,14 @@
  * wire position. The helpers are Playwright-free, so `scripts/stop-cancel-outcome.test.mjs`
  * pins the accept/reject decisions offline; the deployed spec gathers the evidence and
  * asserts that the violation list is empty.
+ *
+ * A short candidate can instead finish before the official Stop is observed or clicked.
+ * That branch has no cancel response and must never claim one. The accepted POST /chat
+ * stream supplies the candidate's real `${durableRunId}#${attempt}` identity; its journal
+ * must pass the same successful terminal proof, the settled canonical/rendered reply must
+ * be the candidate, and recorded traffic must contain no exact cancel request for that
+ * candidate. Absent/broken controls, a failed/nonterminal/invalid journal, or a click that
+ * neither issued cancel traffic nor proved successful completion fail by name.
  */
 
 /** A contract-valid first Stop outcome for one live candidate. */
@@ -44,6 +52,14 @@ export class StopCancelContractViolation extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'StopCancelContractViolation';
+  }
+}
+
+/** A named rejection of a Stop lifecycle that neither clicked nor proved completion. */
+export class StopLifecycleContractViolation extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'StopLifecycleContractViolation';
   }
 }
 
@@ -79,6 +95,89 @@ export function cancelRunIdFromResponseUrl(url: string): string {
     throw new StopCancelContractViolation('the cancel response URL carries no run id');
   }
   return runId;
+}
+
+/**
+ * The AG-UI `RunAgentInput.runId` carried by an accepted browser POST /chat.
+ *
+ * This is the protocol request id, not the durable candidate id: the Agent mints the
+ * latter server-side and the accepted stream's `RUN_STARTED` names it as
+ * `${durableRunId}#${attempt}`. It is validated only to keep the request shape honest.
+ */
+export function clientRunIdFromRunAgentInput(body: unknown): string {
+  if (!isRecord(body) || typeof body.runId !== 'string' || body.runId.length === 0) {
+    throw new StopLifecycleContractViolation(
+      'the accepted POST /chat RunAgentInput has no non-empty top-level runId',
+    );
+  }
+  return body.runId;
+}
+
+/** The exact browser cancel route for one durable candidate run. */
+export function stopCancelRequestPath(runId: string): string {
+  if (runId.length === 0) {
+    throw new StopLifecycleContractViolation('a cancel route needs a non-empty durable run id');
+  }
+  return `/chat/runs/${encodeURIComponent(runId)}/cancel`;
+}
+
+/** One recorded agent request, reduced to what proves a candidate's cancel traffic. */
+export interface StopCancelTrafficRequest {
+  readonly method: string;
+  readonly path: string;
+}
+
+/** Recorded POSTs for this candidate's exact cancel path; absence is meaningful evidence. */
+export function cancelRequestsForRun(
+  requests: readonly StopCancelTrafficRequest[],
+  runId: string,
+): StopCancelTrafficRequest[] {
+  const expectedPath = stopCancelRequestPath(runId);
+  return requests.filter((request) => request.method === 'POST' && request.path === expectedPath);
+}
+
+/** The official Stop role button as observed without blocking or clicking hidden DOM. */
+export interface StopControlObservation {
+  readonly count: number;
+  readonly visible: boolean;
+  readonly enabled: boolean;
+}
+
+/** What the observed official role control currently permits. */
+export type StopControlDisposition = 'clickable' | 'absent' | 'not-clickable' | 'ambiguous';
+
+/** Classify the official role control; more than one match is a named contract failure. */
+export function stopControlDisposition(evidence: StopControlObservation): StopControlDisposition {
+  if (!Number.isSafeInteger(evidence.count) || evidence.count < 0) {
+    throw new StopLifecycleContractViolation(
+      `the official Stop control count ${JSON.stringify(evidence.count)} is not a non-negative integer`,
+    );
+  }
+  if (evidence.count > 1) return 'ambiguous';
+  if (evidence.count === 0) return 'absent';
+  return evidence.visible && evidence.enabled ? 'clickable' : 'not-clickable';
+}
+
+/** The next bounded Stop race step: completion wins when it settled first. */
+export type StopRaceDecision = 'completion-settled' | 'click-stop' | 'invalid-control' | 'await-stop';
+
+/**
+ * Decide the next race step from settled-stream evidence and a nonblocking control read.
+ *
+ * The caller gives completion priority because it has already happened: it must prove the
+ * completion and no cancel request rather than click a control that is merely still painted.
+ * If the stream is pending, an actually visible and enabled official role control is clicked
+ * immediately; an ambiguous control fails; absent/not-clickable controls keep the race bounded.
+ */
+export function stopRaceDecision(
+  streamSettled: boolean,
+  control: StopControlObservation,
+): StopRaceDecision {
+  if (streamSettled) return 'completion-settled';
+  const disposition = stopControlDisposition(control);
+  if (disposition === 'clickable') return 'click-stop';
+  if (disposition === 'ambiguous') return 'invalid-control';
+  return 'await-stop';
 }
 
 /**
@@ -276,6 +375,81 @@ export function stopCancelJournalViolations(
     add(`the candidate journal carries ${terminalTerminators} terminal terminator(s) instead of exactly one`);
   }
   return violations;
+}
+
+/**
+ * Build the terminal-success decision for a candidate that finished before any Stop.
+ *
+ * There is no cancel response to classify. The candidate journal itself must be terminal
+ * with only a successful status, then pass the same single-terminator / success-outcome /
+ * status / real-last-seq / no-error proof as an `already_terminal` Stop response.
+ */
+export function classifyPreStopTerminalSuccess(
+  journal: StopCancelJournalEvidence,
+  expectedRunId: string,
+  where = 'The candidate that completed before Stop',
+): StopCancelDecision {
+  if (expectedRunId.length === 0) {
+    throw new StopLifecycleContractViolation(`${where}: the accepted stream yielded no durable candidate run id`);
+  }
+  if (journal.runId !== expectedRunId) {
+    throw new StopCancelContractViolation(
+      `${where}: the journal names run ${JSON.stringify(journal.runId)} instead of the stream candidate ${expectedRunId}`,
+    );
+  }
+  if (journal.terminal !== true) {
+    throw new StopLifecycleContractViolation(`${where}: the candidate journal is not terminal`);
+  }
+  if (journal.status !== 'succeeded' && journal.status !== 'succeeded_with_tool_errors') {
+    throw new StopLifecycleContractViolation(
+      `${where}: the candidate journal status ${JSON.stringify(journal.status)} is not a successful terminal status`,
+    );
+  }
+  if (!isSequencePosition(journal.lastSeq)) {
+    throw new StopLifecycleContractViolation(
+      `${where}: the candidate journal last_seq ${JSON.stringify(journal.lastSeq)} is not a non-negative integer`,
+    );
+  }
+  const decision: StopCancelDecision = {
+    kind: 'terminal-success',
+    runId: expectedRunId,
+    status: journal.status,
+    lastSeq: journal.lastSeq,
+  };
+  const violations = stopCancelJournalViolations(decision, journal, where);
+  if (violations.length > 0) {
+    throw new StopCancelContractViolation(
+      `the completion before Stop is not a contract-valid terminal success: ${violations.join('; ')}`,
+    );
+  }
+  return decision;
+}
+
+/** Evidence for the no-click completion branch: stream-derived id, journal and traffic. */
+export interface StopPreStopCompletionEvidence {
+  readonly candidateRunId: string;
+  readonly journal: StopCancelJournalEvidence;
+  readonly cancelRequests: readonly StopCancelTrafficRequest[];
+}
+
+/**
+ * Admit completion before Stop only with the strict journal success and no cancel request.
+ *
+ * A recorded POST for this candidate's exact cancel path means the Stop path was exercised:
+ * the scenario must consume its actual HTTP response and classify it, never take this branch.
+ */
+export function classifyPreStopCompletionWithoutCancel(
+  evidence: StopPreStopCompletionEvidence,
+): StopCancelDecision {
+  const { candidateRunId, journal, cancelRequests } = evidence;
+  const requests = cancelRequestsForRun(cancelRequests, candidateRunId);
+  if (requests.length > 0) {
+    throw new StopLifecycleContractViolation(
+      `completion-before-Stop is not admissible: recorded traffic carries ${requests.length} POST `
+      + `${stopCancelRequestPath(candidateRunId)} request(s) for the candidate; its real cancel response must be classified`,
+    );
+  }
+  return classifyPreStopTerminalSuccess(journal, candidateRunId);
 }
 
 /** The canonical/rendered reply state a settled Stop branch must show. */
