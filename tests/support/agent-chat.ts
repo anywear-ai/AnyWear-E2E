@@ -69,6 +69,294 @@ export const APPROVAL_RESPONSE_SCHEMA = Object.freeze({
   required: Object.freeze(['approved']),
 });
 
+/**
+ * The #529 explicit try-on selection contract, as the Agent derives it from
+ * owner-scoped Service reads.
+ *
+ * These are the exact literals the Agent's own summary builder emits
+ * (`AnyWear-Agent` `src/tools/start-vto-selection.ts` and the delivered #527
+ * policy copy in `src/agui/approval.ts`). The deployed scenario compares the
+ * interrupt's `message`, rendered gate summary and revision-route `summary`
+ * against these values; no Client-side display name, count or cost is ever
+ * taken as the oracle.
+ */
+export const START_VTO_CREDIT_COST = 'one daily AI credit' as const;
+export const START_VTO_APPROVAL_POLICY = 'The virtual try-on starts only when you choose Allow. Nothing is generated or charged without your approval.';
+export const START_VTO_APPROVAL_MESSAGE_MAX_LENGTH = 2_048;
+export const TRY_ON_SELECTION_VERSION = 1;
+export const TRY_ON_SELECTION_MIN_CLIENT_VERSION = 24;
+
+/** One member fact in an Agent try-on approval summary. */
+export interface StartVtoSummaryItem {
+  readonly id: string;
+  readonly name: string | null;
+  readonly display_name: string;
+  readonly category: string | null;
+  readonly archived: boolean;
+  readonly has_image: boolean;
+}
+
+/** The server-derived `summary` of an explicit-selection gate. */
+export interface StartVtoApprovalSummary {
+  readonly kind: 'outfit' | 'garments';
+  readonly outfit_name: string | null;
+  readonly outfit_display_name: string | null;
+  readonly items: readonly StartVtoSummaryItem[];
+  readonly item_count: number;
+  readonly reuse: 'saved_outfit' | 'existing_or_new_outfit';
+  readonly credit_cost: typeof START_VTO_CREDIT_COST;
+  readonly message: string;
+}
+
+/** One member fact as the E2E read it from the Service's own read model. */
+export interface StartVtoSummaryItemFact {
+  readonly id: string;
+  readonly name: string | null;
+  readonly category: string | null;
+  readonly archived: boolean;
+  readonly hasImage: boolean;
+}
+
+/** The Agent's whitespace/control normalization of a server-derived display name. */
+function cleanStartVtoDisplayText(value: string): string {
+  let cleaned = '';
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 32 || code === 127 || /\s/.test(char)) {
+      if (!cleaned.endsWith(' ')) cleaned += ' ';
+    } else {
+      cleaned += char;
+    }
+  }
+  return cleaned.trim();
+}
+
+export function startVtoOutfitDisplayName(name: string | null): string {
+  if (name === null) return 'Untitled Outfit';
+  const cleaned = cleanStartVtoDisplayText(name);
+  return cleaned === '' ? 'Untitled Outfit' : cleaned;
+}
+
+export function startVtoGarmentDisplayName(name: string | null): string {
+  if (name === null) return 'Wardrobe item';
+  const cleaned = cleanStartVtoDisplayText(name);
+  return cleaned === '' ? 'Wardrobe item' : cleaned;
+}
+
+function startVtoSummaryItems(facts: readonly StartVtoSummaryItemFact[]): readonly StartVtoSummaryItem[] {
+  return facts.map((fact) => ({
+    id: fact.id,
+    name: fact.name,
+    display_name: startVtoGarmentDisplayName(fact.name),
+    category: fact.category,
+    archived: fact.archived,
+    has_image: fact.hasImage,
+  }));
+}
+
+/**
+ * Mirror the Agent's bounded message: the prefix keeps as much exact selection
+ * as fits while the credit sentence and the #527 policy copy always remain.
+ */
+function boundedStartVtoApprovalMessage(prefix: string): string {
+  const tail = ` One daily AI credit is the estimated cost when you choose Allow. ${START_VTO_APPROVAL_POLICY}`;
+  const budget = START_VTO_APPROVAL_MESSAGE_MAX_LENGTH - tail.length;
+  const head = prefix.length <= budget ? prefix : `${prefix.slice(0, Math.max(0, budget - 1))}…`;
+  return `${head}${tail}`;
+}
+
+function pluralStartVto(count: number, one: string, many: string): string {
+  return count === 1 ? one : many;
+}
+
+/** The exact saved-Outfit gate summary for the given owner facts. */
+export function startVtoOutfitSummary(
+  outfitName: string | null,
+  facts: readonly StartVtoSummaryItemFact[],
+): StartVtoApprovalSummary {
+  const items = startVtoSummaryItems(facts);
+  const displayName = startVtoOutfitDisplayName(outfitName);
+  const names = items.map((item) => item.display_name);
+  const prefix = `Try on saved Outfit "${displayName}" — ${items.length} ${pluralStartVto(items.length, 'garment', 'garments')}: ${names.join(', ')}.`;
+  return {
+    kind: 'outfit',
+    outfit_name: outfitName,
+    outfit_display_name: displayName,
+    items,
+    item_count: items.length,
+    reuse: 'saved_outfit',
+    credit_cost: START_VTO_CREDIT_COST,
+    message: boundedStartVtoApprovalMessage(prefix),
+  };
+}
+
+/** The exact ordered direct-garment gate summary for the given owner facts. */
+export function startVtoGarmentSummary(
+  facts: readonly StartVtoSummaryItemFact[],
+): StartVtoApprovalSummary {
+  const items = startVtoSummaryItems(facts);
+  const names = items.map((item) => item.display_name);
+  const prefix = `Try on ${items.length} selected ${pluralStartVto(items.length, 'garment', 'garments')}: ${names.join(', ')}. After you choose Allow, the existing Service reuses a matching saved Outfit if one exists; otherwise it creates and saves a new Outfit, then starts one try-on generation.`;
+  return {
+    kind: 'garments',
+    outfit_name: null,
+    outfit_display_name: null,
+    items,
+    item_count: items.length,
+    reuse: 'existing_or_new_outfit',
+    credit_cost: START_VTO_CREDIT_COST,
+    message: boundedStartVtoApprovalMessage(prefix),
+  };
+}
+
+/** The `try_on_selection` capability `GET /chat/capabilities` advertises. */
+export interface AgentTryOnSelectionCapability {
+  readonly version: 1;
+  readonly minClientVersion: number;
+}
+
+/**
+ * Read the deployed Agent's `try_on_selection` capability member.
+ *
+ * A missing or malformed member is a named failure: the picker and the
+ * per-gate Allow floor are the feature under test, never an optional detail.
+ */
+export async function readAgentTryOnSelectionCapability(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+): Promise<AgentTryOnSelectionCapability> {
+  const url = agentURLOf(serviceUrl, '/capabilities');
+  const response = await request.get(url, {
+    headers: { ...headers, Accept: 'application/json' },
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  if (response.status() !== 200) {
+    throw new Error(`The deployed agent capabilities precondition failed: GET ${url} answered HTTP ${response.status()}`);
+  }
+  const body: unknown = await response.json();
+  if (!isRecord(body) || !isRecord(body.try_on_selection)) {
+    throw new Error(`The deployed agent capabilities precondition failed: GET ${url} answered no try_on_selection object`);
+  }
+  const capability = body.try_on_selection;
+  const minClientVersion = capability.min_client_version;
+  if (capability.version !== TRY_ON_SELECTION_VERSION
+    || typeof minClientVersion !== 'number' || !Number.isSafeInteger(minClientVersion) || minClientVersion < 1) {
+    throw new Error(
+      `The deployed agent capabilities precondition failed: GET ${url} answered a malformed try_on_selection `
+      + `(version ${JSON.stringify(capability.version)}, min_client_version ${JSON.stringify(capability.min_client_version)})`,
+    );
+  }
+  return { version: TRY_ON_SELECTION_VERSION, minClientVersion };
+}
+
+/** One typed selector the non-decision revision route accepts. */
+export type StartVtoSelectionRequest =
+  | { readonly mode: 'outfit'; readonly outfit_id: string }
+  | { readonly mode: 'items'; readonly wearable_item_ids: readonly string[] };
+
+/** One direct revision-route answer: its HTTP status and parsed JSON body. */
+export interface SelectionRevisionAnswer {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+/** The one revision route path. Nothing is appended after the approval id. */
+export function selectionRevisionPath(runId: string, approvalId: string): string {
+  return `/chat/runs/${encodeURIComponent(runId)}/approvals/${encodeURIComponent(approvalId)}/selection`;
+}
+
+/**
+ * Post one non-decision selection revision directly (the stale-id probes).
+ *
+ * The browser's own revision is read from the response it received; this
+ * direct caller only proves what an old id, an old tab or a concurrent loser
+ * gets from the deployed Agent.
+ */
+export async function postSelectionRevision(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  runId: string,
+  approvalId: string,
+  selection: StartVtoSelectionRequest,
+): Promise<SelectionRevisionAnswer> {
+  const response = await request.post(agentURLOf(serviceUrl, selectionRevisionPath(runId, approvalId)), {
+    headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
+    data: JSON.stringify(selection),
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    body = undefined;
+  }
+  return { status: response.status(), body };
+}
+
+/**
+ * A `POST /chat` answer that terminates in a pre-write refusal instead of a
+ * journaled run: the bridge writes one unsequenced `RUN_ERROR` frame.
+ */
+export interface RunRefusalAnswer {
+  readonly status: number;
+  readonly body: string;
+  readonly runErrors: readonly Record<string, unknown>[];
+}
+
+/**
+ * Post one RunAgentInput whose answer is expected to be a refusal.
+ *
+ * `chatStreamOf` deliberately requires a persisted `metadata.anywear.seq`, so
+ * the unsequenced `RUN_ERROR` refusal stream is read through the SSE framing
+ * directly. Every refusal the scenarios assert is checked for both its HTTP
+ * status (200 with a `RUN_ERROR` frame, or the typed 4xx JSON) and its code.
+ */
+export async function postRunAgentInputRefusal(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  body: DirectRunAgentInputBody,
+  description: string,
+): Promise<RunRefusalAnswer> {
+  const response = await request.post(agentURLOf(serviceUrl, ''), {
+    headers: { ...headers, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+    data: JSON.stringify(body),
+    timeout: AGENT_STREAM_BODY_TIMEOUT_MS,
+  });
+  const status = response.status();
+  const raw = await response.text();
+  if (status !== 200) return { status, body: raw, runErrors: [] };
+  const runErrors: Record<string, unknown>[] = [];
+  for (const frame of parseSseFrames(raw)) {
+    for (const field of frame.fields) {
+      if (field.name !== 'data') continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(field.value);
+      } catch {
+        throw new AgentWireFailure(`${description}: the refusal stream carries a data frame that is not JSON`);
+      }
+      if (isRecord(parsed) && parsed.type === 'RUN_ERROR') runErrors.push(parsed);
+    }
+  }
+  return { status, body: raw, runErrors };
+}
+
+/** The JSON payload of one `TOOL_CALL_RESULT` content string, when it is an object. */
+export function toolResultPayloadOf(event: AguiEvent): Record<string, unknown> | undefined {
+  if (event.type !== 'TOOL_CALL_RESULT') return undefined;
+  const content = event.payload.content;
+  if (typeof content !== 'string') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The transport keepalive comment's payload, without the leading `: `. */
 export const KEEPALIVE_COMMENT = 'anywear-keepalive';
 
