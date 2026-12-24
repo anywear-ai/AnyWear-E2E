@@ -54,6 +54,7 @@ import {
   APPROVAL_INTERRUPT_REASON,
   APPROVAL_RESPONSE_SCHEMA,
   AUTHORIZATION_INTERRUPT_REASON,
+  PENDING_ASSISTANT_REPLY_SLOT,
   START_VTO_APPROVAL_POLICY,
   START_VTO_CREDIT_COST,
   TRY_ON_SELECTION_MIN_CLIENT_VERSION,
@@ -113,6 +114,14 @@ import {
   completedEditTranscriptRevision,
   successfulRetryTranscriptRevision,
 } from './support/transcript-revision.js';
+import {
+  cancelRunIdFromResponseUrl,
+  classifyStopCancelResponse,
+  stopCancelControlViolations,
+  stopCancelJournalViolations,
+  stopCancelSettledViolations,
+  type StopCancelControlEvidence,
+} from './support/stop-cancel-outcome.js';
 import { assistantHistoryPresentsRetiredReply } from './support/retired-assistant-reply.js';
 import {
   AGENT_ECS_CLUSTER,
@@ -185,7 +194,8 @@ import {
  * committed reply offers Retry, and no arbitrary-reply Refresh/Reload, branch picker/count,
  * view-original/undo/rollback reveal or Export control is accepted. Option B renders every
  * text-only prompt once and interleaved in order after reload; the three #528 scenarios prove
- * the destructive Edit cut, newest-leaf Retry success and its Deny/Stop rollback, plus the
+ * the destructive Edit cut, newest-leaf Retry success, its Deny rollback and the Stop outcome
+ * branches, plus the
  * fresh-account cutover boundary. The final scene covers the server-backed conversation list,
  * inline Rename, the official Delete chat Dialog and asset survival across two signed-in
  * browser contexts.
@@ -2385,13 +2395,13 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::image-chat-bidirectional-history'],
   ['keeps one delegated root reply, task card and root images across live, reload and next turns',
     'agent-chat.spec.ts::delegated-reply-live-reload-next-turns'],
-  ['cancels an active delegated card leaving no reply or error banner and keeps ordinary follow-up turns across reload',
+  ['settles an active delegated card Stop as cancelled rollback or successful terminal reply and keeps ordinary follow-up turns across reload',
     'agent-chat.spec.ts::delegated-stop-and-ordinary-follow-ups'],
   ['replaces an earlier prompt only after Replace message and removes its retired suffix everywhere',
     'agent-chat.spec.ts::single-branch-edit-destructive'],
   ['replaces the newest reply in place without duplicating its parent prompt',
     'agent-chat.spec.ts::single-branch-retry-success'],
-  ['keeps the old reply canonical when a newest-leaf Retry is denied or stopped',
+  ['settles a newest-leaf Retry Deny or Stop as rollback or successful Retry replacement',
     'agent-chat.spec.ts::single-branch-retry-deny-stop-rollback'],
   ['shares a conversation across two signed-in contexts, renames it, deletes it and preserves images and wardrobe',
     'agent-chat.spec.ts::conversation-sessions-cross-context'],
@@ -4933,6 +4943,35 @@ function delegatedCancelResponse(agentOrigin: string) {
   };
 }
 
+/**
+ * What the official surface still renders after a Stop settled (#547): the official
+ * `Stop generating` control, the one-slot pending assistant reply overlay and the
+ * `"The reply failed."` danger banner. The classifiers decide from these counts alone.
+ */
+async function stopCancelControlEvidenceOf(page: Page): Promise<StopCancelControlEvidence> {
+  return {
+    stopControlCount: await page.getByRole('button', { name: 'Stop generating', exact: true }).count(),
+    pendingOverlayCount: await page.locator(PENDING_ASSISTANT_REPLY_SLOT).count(),
+    errorBannerCount: await page.getByText('The reply failed.', { exact: true }).count(),
+  };
+}
+
+/**
+ * Wait for the Stop branch's terminal reconciliation to clear the official Stop control,
+ * the pending overlay and any failure banner. No sleep: each poll reads the official DOM.
+ */
+async function waitForStopCancelControlsSettled(
+  page: Page,
+  description: string,
+  timeout = AGENT_CARD_WAIT_MS,
+): Promise<void> {
+  await expect.poll(async () => stopCancelControlViolations(await stopCancelControlEvidenceOf(page)), {
+    timeout,
+    intervals: [250, 500, 1_000],
+  }).toEqual([]);
+  expect(stopCancelControlViolations(await stopCancelControlEvidenceOf(page)), description).toEqual([]);
+}
+
 /** Whether two normalized rendered texts carry the same root reply content. */
 function normalizedRenderedText(value: string): string {
   return value
@@ -5482,12 +5521,12 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
   });
 });
 
-test.describe('Stop on an active delegated card settles the authoritative root run cancelled @regression @full-stack', () => {
+test.describe('Stop on an active delegated card settles the root run cancelled or its read-only terminal success @regression @full-stack', () => {
   // The attempt stops a real model run: no automatic retry of a cancelled run.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('cancels an active delegated card leaving no reply or error banner and keeps ordinary follow-up turns across reload', async ({ page }) => {
+  test('settles an active delegated card Stop as cancelled rollback or successful terminal reply and keeps ordinary follow-up turns across reload', async ({ page }) => {
     test.setTimeout(DELEGATED_CANCEL_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -5536,63 +5575,126 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       const cancelResponse = await cancelAccepted;
       expect(cancelResponse.status(), 'the durable Stop command is accepted').toBe(200);
       const cancelBody: Record<string, unknown> = await cancelResponse.json();
-      expect(cancelBody.status, 'the authoritative root status is cancelled').toBe('cancelled');
-      expect(cancelBody.terminal, 'the cancelled root run is terminal').toBe(true);
-      expect(cancelBody.outcome, 'the Stop won the race against a terminal success').toBe('cancelled');
-      expect(cancelBody.stop_reason, 'the Stop records the client cancel reason').toBe('client_cancel');
-      expect(cancelBody.error_code, 'cancellation is not an error').toBeNull();
-      const cancelledRunId = cancelBody.run_id;
-      if (typeof cancelledRunId !== 'string' || cancelledRunId.length === 0) {
-        throw new AgentWireFailure('The cancel response carries no run_id');
-      }
-
-      const cancelledPage = await waitForAgentRunPage(
-        page.request,
-        serviceUrl,
-        headers,
-        cancelledRunId,
-        (candidate) => candidate.terminal && candidate.status === 'cancelled'
-          && candidate.events.length > 0
-          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
-        {
-          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
-          description: 'The cancelled delegated run must commit its root cancelled terminator',
-        },
+      const stopDecision = classifyStopCancelResponse(
+        cancelBody,
+        cancelRunIdFromResponseUrl(cancelResponse.url()),
       );
-      const cancelledEvents = wireEventsOf(cancelledPage);
-      const cancelledRuns = protocolRunsOf(cancelledRunId, cancelledEvents);
-      expect(cancelledRuns, 'the stopped run is one closed invocation').toHaveLength(1);
-      expect(cancelledRuns[0].terminator.type).toBe('RUN_FINISHED');
-      expect(outcomeTypeOf(cancelledRuns[0].terminator), 'the only terminal outcome is cancelled').toBe('cancelled');
-      expect(statusOfTerminator(cancelledRuns[0].terminator), 'the terminator carries the cancelled status').toBe('cancelled');
-      expectCancelledDelegatedWire(cancelledEvents, 'The cancelled delegated run');
-      expect(
-        cancelledRuns[0].events.some((event) => event.type === 'TOOL_CALL_START' && event.payload.toolCallName === 'task'),
-        'the stop landed on an active delegated card whose task call the journal exposes',
-      ).toBe(true);
+      const stoppedRunId = stopDecision.runId;
+      let conversationThreadId: string;
+      const leadingReplies: string[] = [];
+      if (stopDecision.kind === 'cancelled') {
+        const cancelledPage = await waitForAgentRunPage(
+          page.request,
+          serviceUrl,
+          headers,
+          stoppedRunId,
+          (candidate) => candidate.terminal && candidate.status === 'cancelled'
+            && candidate.events.length > 0
+            && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+          {
+            timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+            description: 'The cancelled delegated run must commit its root cancelled terminator',
+          },
+        );
+        const cancelledEvents = wireEventsOf(cancelledPage);
+        expect(
+          stopCancelJournalViolations(stopDecision, {
+            runId: cancelledPage.runId,
+            status: cancelledPage.status,
+            terminal: cancelledPage.terminal,
+            lastSeq: cancelledPage.lastSeq,
+            events: cancelledEvents,
+          }, 'The cancelled delegated run'),
+          'the cancelled Stop branch is the declared cancelled journal with its real last_seq',
+        ).toEqual([]);
+        const cancelledRuns = protocolRunsOf(stoppedRunId, cancelledEvents);
+        expect(cancelledRuns, 'the stopped run is one closed invocation').toHaveLength(1);
+        expect(cancelledRuns[0].terminator.type).toBe('RUN_FINISHED');
+        expect(outcomeTypeOf(cancelledRuns[0].terminator), 'the only terminal outcome is cancelled').toBe('cancelled');
+        expect(statusOfTerminator(cancelledRuns[0].terminator), 'the terminator carries the cancelled status').toBe('cancelled');
+        expectCancelledDelegatedWire(cancelledEvents, 'The cancelled delegated run');
+        expect(
+          cancelledRuns[0].events.some((event) => event.type === 'TOOL_CALL_START' && event.payload.toolCallName === 'task'),
+          'the stop landed on an active delegated card whose task call the journal exposes',
+        ).toBe(true);
 
-      // Ordinary Stop is not failure: #508's confirmed cancellation cleanup discards the
-      // partial delegated card/reply, keeps the sent user occurrence once and shows no error
-      // banner. The visible "Cancelled" card text is asserted by the Client's runtime/component
-      // tests; the deployed E2E asserts the authoritative terminal and its actual cleanup.
-      await expect.poll(async () => await renderedTopLevelReplyCount(page), {
-        timeout: DELEGATED_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toBe(0);
-      await expect(delegatedTaskCards(page), 'the ordinary cancelled run discards its partial task card')
-        .toHaveCount(0);
-      const afterCancelMessages = await renderedChatMessages(page);
-      const afterCancelUsers = afterCancelMessages.filter((message) => message.role === 'user');
-      expect(afterCancelUsers, 'the ordinary cancelled turn retains the sent user message exactly once')
-        .toHaveLength(1);
-      expect(afterCancelUsers[0].text, 'the retained user message is the prompt that was sent')
-        .toContain(WARDROBE_QUESTION);
-      expect(afterCancelMessages.filter((message) => message.role === 'assistant'),
-        'the ordinary cancelled turn discards its partial assistant reply').toHaveLength(0);
-      await expectNoDangerBanner(page, 'The cancelled delegated run');
-      await expect(page.getByText('The reply failed.', { exact: true }), 'no error banner text is rendered')
-        .toHaveCount(0);
-      const cancelledThreadId = cancelledRuns[0].threadId;
+        // Ordinary Stop is not failure: #508's confirmed cancellation cleanup discards the
+        // partial delegated card/reply, keeps the sent user occurrence once and shows no error
+        // banner. The visible "Cancelled" card text is asserted by the Client's runtime/component
+        // tests; the deployed E2E asserts the authoritative terminal and its actual cleanup.
+        await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+          timeout: DELEGATED_UI_WAIT_MS,
+          intervals: [250, 500, 1_000],
+        }).toBe(0);
+        await expect(delegatedTaskCards(page), 'the ordinary cancelled run discards its partial task card')
+          .toHaveCount(0);
+        const afterCancelMessages = await renderedChatMessages(page);
+        const afterCancelUsers = afterCancelMessages.filter((message) => message.role === 'user');
+        expect(afterCancelUsers, 'the ordinary cancelled turn retains the sent user message exactly once')
+          .toHaveLength(1);
+        expect(afterCancelUsers[0].text, 'the retained user message is the prompt that was sent')
+          .toContain(WARDROBE_QUESTION);
+        expect(afterCancelMessages.filter((message) => message.role === 'assistant'),
+          'the ordinary cancelled turn discards its partial assistant reply').toHaveLength(0);
+        await expectNoDangerBanner(page, 'The cancelled delegated run');
+        await expect(page.getByText('The reply failed.', { exact: true }), 'no error banner text is rendered')
+          .toHaveCount(0);
+        conversationThreadId = cancelledRuns[0].threadId;
+      } else {
+        // ---- The Stop lost the read-only terminal race to a committed success (#547). -----
+        // The cancel response is already terminal, so the candidate's success and its journal
+        // terminator are durable before this read; no polling is needed for that fact.
+        const successPage = await readAgentRunPage(
+          page.request, serviceUrl, stoppedRunId, headers, 0,
+        );
+        const successEvents = wireEventsOf(successPage);
+        expect(
+          stopCancelJournalViolations(stopDecision, {
+            runId: successPage.runId,
+            status: successPage.status,
+            terminal: successPage.terminal,
+            lastSeq: successPage.lastSeq,
+            events: successEvents,
+          }, 'The successful delegated candidate'),
+          'the terminal-success Stop branch is the declared success journal with its real last_seq',
+        ).toEqual([]);
+        expect(
+          successEvents.some((event) => event.type === 'SUBAGENT_STARTED'),
+          'the successful candidate is the delegated turn that spawned its child',
+        ).toBe(true);
+        const successRuns = protocolRunsOf(stoppedRunId, successEvents);
+        expect(successRuns.length, 'the successful delegated candidate has a closed protocol run')
+          .toBeGreaterThan(0);
+        const successThreadId = successRuns[0].threadId;
+        const successHistory = await readThreadHistory(page.request, serviceUrl, headers, successThreadId);
+        expect(historyUserTexts(successHistory), 'the successful delegated turn keeps its user prompt once')
+          .toEqual([WARDROBE_QUESTION]);
+        expect(
+          [...new Set(successHistory.entries
+            .filter((entry) => entry.message.role === 'assistant')
+            .map((entry) => entry.runId))],
+          'the successful delegated candidate is the one canonical assistant reply',
+        ).toEqual([stoppedRunId]);
+        const delegatedReplyText = historyReplyText(successHistory, stoppedRunId);
+        expect(delegatedReplyText.length, 'the successful delegated candidate has a committed visible reply')
+          .toBeGreaterThan(0);
+        await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+          timeout: DELEGATED_UI_WAIT_MS,
+          intervals: [250, 500, 1_000],
+        }).toEqual([delegatedReplyText]);
+        await expectRenderedTranscript(page, [
+          { role: 'user', text: WARDROBE_QUESTION },
+          { role: 'assistant', text: delegatedReplyText },
+        ], 'The successful delegated turn whose Stop lost the race');
+        await expectSingleBranchReplyControls(page, 'The successful delegated turn whose Stop lost the race');
+        await expectNewestRetryOnly(page, 'The successful delegated turn whose Stop lost the race');
+        await expectNoDangerBanner(page, 'The successful delegated turn whose Stop lost the race');
+        conversationThreadId = successThreadId;
+        leadingReplies.push(delegatedReplyText);
+      }
+      // Both branches end with the same settled surface: Stop gone, pending overlay cleared
+      // and no "The reply failed." banner. The reply-specific proof above is branch-exclusive.
+      await waitForStopCancelControlsSettled(page, 'The settled Stop branch restores the surface controls');
 
       // ---- Ordinary new turns after Stop stay linear and survive a Workbench reload. ----------
       const oldTurn = await chatTurnFrom(
@@ -5610,7 +5712,7 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       expect(oldTurn.status, 'the ordinary reply turn must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(oldTurn.stream, 'The ordinary reply protocol run');
       const oldIdentity = protocolIdentityOf(oldTurn.stream, 'The ordinary reply protocol run');
-      expect(oldIdentity.threadId, 'the ordinary reply stays in the same conversation').toBe(cancelledThreadId);
+      expect(oldIdentity.threadId, 'the ordinary reply stays in the same conversation').toBe(conversationThreadId);
       const oldRunId = oldIdentity.durableRunId;
       const oldPage = await waitForAgentRunPage(
         page.request,
@@ -5627,22 +5729,26 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       expect(oldPage.status).toBe('succeeded');
       await expect.poll(async () => {
         const replies = await renderedRootReplies(page);
-        return replies.length === 1 && replies[0].text.length > 0
-          && replies[0].refreshButtons === 0 && replies[0].retryButtons === 1 && replies[0].moreButtons === 0;
+        const newest = replies[replies.length - 1];
+        return replies.length === leadingReplies.length + 1
+          && leadingReplies.every((text, index) => replies[index].text === text)
+          && newest.text.length > 0
+          && newest.refreshButtons === 0 && newest.retryButtons === 1 && newest.moreButtons === 0;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
-      const oldReply = (await renderedRootReplies(page))[0];
+      const oldReply = (await renderedRootReplies(page))[leadingReplies.length];
       expect(oldReply.text.length, 'the ordinary reply has a committed root text').toBeGreaterThan(0);
       expect(oldReply.refreshButtons, 'the single-branch layer exposes no arbitrary-reply Refresh control').toBe(0);
       expect(oldReply.retryButtons, 'the first committed ordinary reply exposes Retry').toBe(1);
       await expectSingleBranchReplyControls(page, 'The first ordinary reply after Stop');
       await expectNewestRetryOnly(page, 'The first ordinary reply after Stop');
       const oldReplyText = oldReply.text;
-      const oldHistory = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
+      const oldHistory = await readThreadHistory(page.request, serviceUrl, headers, conversationThreadId);
       expect(historyReplyText(oldHistory, oldRunId), 'the ordinary reply is canonical history').toBe(oldReplyText);
       expect(historyUserTexts(oldHistory), 'the cancelled user occurrence and the next ordinary prompt are both canonical')
         .toEqual([WARDROBE_QUESTION, DELEGATED_PLAIN_FOLLOW_UP]);
       await expectRenderedTranscript(page, [
         { role: 'user', text: WARDROBE_QUESTION },
+        ...leadingReplies.map((text) => ({ role: 'assistant' as const, text })),
         { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
         { role: 'assistant', text: oldReplyText },
       ], 'The first ordinary reply after Stop');
@@ -5663,7 +5769,7 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       expect(tailTurn.status, 'the second ordinary reply turn must be accepted as a stream').toBe(200);
       expectWellFormedAguiStream(tailTurn.stream, 'The second ordinary reply protocol run');
       const tailIdentity = protocolIdentityOf(tailTurn.stream, 'The second ordinary reply protocol run');
-      expect(tailIdentity.threadId, 'the second ordinary reply stays in the same conversation').toBe(cancelledThreadId);
+      expect(tailIdentity.threadId, 'the second ordinary reply stays in the same conversation').toBe(conversationThreadId);
       const tailRunId = tailIdentity.durableRunId;
       expect(tailRunId, 'the second ordinary reply is its own durable run').not.toBe(oldRunId);
       const tailPage = await waitForAgentRunPage(
@@ -5681,46 +5787,52 @@ test.describe('Stop on an active delegated card settles the authoritative root r
       expect(tailPage.status).toBe('succeeded');
       await expect.poll(async () => {
         const replies = await renderedRootReplies(page);
-        return replies.length === 2
-          && replies[0].text === oldReplyText
-          && replies[1].text.length > 0;
+        return replies.length === leadingReplies.length + 2
+          && leadingReplies.every((text, index) => replies[index].text === text)
+          && replies[leadingReplies.length].text === oldReplyText
+          && replies[replies.length - 1].text.length > 0;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       const afterTail = await renderedRootReplies(page);
-      const tailReplyText = afterTail[1].text;
+      const tailReplyText = afterTail[afterTail.length - 1].text;
       expect(tailReplyText.length, 'the second ordinary reply has its own root text').toBeGreaterThan(0);
-      const tailHistory = await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId);
+      const tailHistory = await readThreadHistory(page.request, serviceUrl, headers, conversationThreadId);
       expect(historyReplyText(tailHistory, oldRunId), 'the first ordinary reply is canonical history')
         .toBe(oldReplyText);
       expect(historyReplyText(tailHistory, tailRunId), 'the second ordinary reply is canonical history')
         .toBe(tailReplyText);
-      await expectNewestRetryOnly(page, 'The two ordinary replies after Stop');
+      await expectNewestRetryOnly(page, 'The newest committed reply after the two ordinary turns following Stop');
       await expectRenderedTranscript(page, [
         { role: 'user', text: WARDROBE_QUESTION },
+        ...leadingReplies.map((text) => ({ role: 'assistant' as const, text })),
         { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
         { role: 'assistant', text: oldReplyText },
         { role: 'user', text: DELEGATED_TAIL_PROMPT },
         { role: 'assistant', text: tailReplyText },
-      ], 'The two ordinary replies after Stop');
+      ], 'The conversation after the two ordinary turns following Stop');
 
       // ---- Reload: canonical history plus the terminal current run's journal fold keep both
       // ---- ordinary replies. ----------------------------------------------------------------------
       await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
       await expect.poll(async () => {
         const texts = (await renderedRootReplies(page)).map((reply) => reply.text);
-        return texts.length === 2 && texts[0] === oldReplyText && texts[1] === tailReplyText;
+        return texts.length === leadingReplies.length + 2
+          && leadingReplies.every((text, index) => texts[index] === text)
+          && texts[leadingReplies.length] === oldReplyText
+          && texts[texts.length - 1] === tailReplyText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       expect((await renderedRootReplies(page)).map((reply) => reply.text),
-        'after reload the two ordinary replies are still visible in order')
-        .toEqual([oldReplyText, tailReplyText]);
-      await expectSingleBranchReplyControls(page, 'The reloaded ordinary replies after Stop');
-      await expectNewestRetryOnly(page, 'The reloaded ordinary replies after Stop');
+        'after reload every committed reply is still visible in order')
+        .toEqual([...leadingReplies, oldReplyText, tailReplyText]);
+      await expectSingleBranchReplyControls(page, 'The reloaded replies after the Stop attempt');
+      await expectNewestRetryOnly(page, 'The reloaded replies after the Stop attempt');
       await expectRenderedTranscript(page, [
         { role: 'user', text: WARDROBE_QUESTION },
+        ...leadingReplies.map((text) => ({ role: 'assistant' as const, text })),
         { role: 'user', text: DELEGATED_PLAIN_FOLLOW_UP },
         { role: 'assistant', text: oldReplyText },
         { role: 'user', text: DELEGATED_TAIL_PROMPT },
         { role: 'assistant', text: tailReplyText },
-      ], 'The reloaded ordinary replies after Stop');
+      ], 'The reloaded conversation after the two ordinary turns following Stop');
 
       // The product assertion stands on its own; DirectTeardown runs separately in afterEach.
       productResult = 'passed';
@@ -6488,11 +6600,11 @@ test.describe('Retry replaces only the newest committed stylist reply on termina
   });
 });
 
-test.describe('Retry Deny and Stop roll back the newest stylist reply without changing canonical history @regression @full-stack', () => {
+test.describe('Retry Deny and Stop settle the newest stylist reply as rollback or successful Retry replacement @regression @full-stack', () => {
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('keeps the old reply canonical when a newest-leaf Retry is denied or stopped', async ({ page }) => {
+  test('settles a newest-leaf Retry Deny or Stop as rollback or successful Retry replacement', async ({ page }) => {
     test.setTimeout(SINGLE_BRANCH_SCENARIO_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -6862,65 +6974,163 @@ test.describe('Retry Deny and Stop roll back the newest stylist reply without ch
       const cancelResponse = await cancelAccepted;
       expect(cancelResponse.status(), 'the durable Stop of the Retry candidate is accepted').toBe(200);
       const cancelBody: Record<string, unknown> = await cancelResponse.json();
-      expect(cancelBody.status, 'the stopped Retry candidate is cancelled').toBe('cancelled');
-      expect(cancelBody.terminal, 'the stopped Retry candidate is terminal').toBe(true);
-      expect(cancelBody.outcome, 'the Stop won the race against activation').toBe('cancelled');
-      expect(cancelBody.stop_reason, 'the Stop records the client cancel reason').toBe('client_cancel');
-      expect(cancelBody.error_code, 'cancellation is not a failure').toBeNull();
-      const stoppedRetryRunId = cancelBody.run_id;
-      if (typeof stoppedRetryRunId !== 'string' || stoppedRetryRunId.length === 0) {
-        throw new AgentWireFailure('the Retry cancel response carries no run_id');
-      }
+      const stopDecision = classifyStopCancelResponse(
+        cancelBody,
+        cancelRunIdFromResponseUrl(cancelResponse.url()),
+      );
+      const stoppedRetryRunId = stopDecision.runId;
       expect(stoppedRetryRunId, 'the stopped candidate is not the canonical delegated reply run')
         .not.toBe(wardrobeRunId);
-      const stoppedPage = await waitForAgentRunPage(
-        page.request,
-        serviceUrl,
-        headers,
-        stoppedRetryRunId,
-        (candidate) => candidate.terminal && candidate.status === 'cancelled'
-          && candidate.events.length > 0
-          && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
-        {
-          timeout: AGENT_RUN_TERMINAL_WAIT_MS,
-          description: 'the stopped Retry candidate must commit its cancelled root terminator',
-        },
-      );
-      expect(stoppedPage.status, 'the stopped Retry candidate is terminal cancelled').toBe('cancelled');
-      expect(wireEventsOf(stoppedPage).filter((event) => event.type === 'RUN_ERROR'),
-        'the stopped Retry candidate is not a failed reply').toEqual([]);
+      let afterStopReplies: readonly string[];
+      let afterStopAssistantRunIds: readonly string[];
+      let candidateReplyText = '';
+      if (stopDecision.kind === 'cancelled') {
+        // ---- The official Stop won and durably cancelled the active Retry candidate. -----
+        const stoppedPage = await waitForAgentRunPage(
+          page.request,
+          serviceUrl,
+          headers,
+          stoppedRetryRunId,
+          (candidate) => candidate.terminal && candidate.status === 'cancelled'
+            && candidate.events.length > 0
+            && candidate.events[candidate.events.length - 1].kind === 'RUN_FINISHED',
+          {
+            timeout: AGENT_RUN_TERMINAL_WAIT_MS,
+            description: 'the stopped Retry candidate must commit its cancelled root terminator',
+          },
+        );
+        const stoppedEvents = wireEventsOf(stoppedPage);
+        expect(
+          stopCancelJournalViolations(stopDecision, {
+            runId: stoppedPage.runId,
+            status: stoppedPage.status,
+            terminal: stoppedPage.terminal,
+            lastSeq: stoppedPage.lastSeq,
+            events: stoppedEvents,
+          }, 'The cancelled Retry candidate'),
+          'the cancelled Stop branch is the declared cancelled journal with its real last_seq',
+        ).toEqual([]);
+        expect(stoppedPage.status, 'the stopped Retry candidate is terminal cancelled').toBe('cancelled');
+        expect(stoppedEvents.filter((event) => event.type === 'RUN_ERROR'),
+          'the stopped Retry candidate is not a failed reply').toEqual([]);
 
-      const historyAfterStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
-      expect(historyAfterStop.transcriptRevision, 'stopping the Retry candidate leaves the revision unchanged')
-        .toBe(historyBeforeStop.transcriptRevision);
-      expect(historyAfterStop.entries, 'stopping the Retry candidate leaves the old reply canonical, byte-identical')
-        .toEqual(historyBeforeStop.entries);
-      await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
-        timeout: SINGLE_BRANCH_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toEqual([prefixReplyText, deniedReplyText, wardrobeReplyText]);
-      await expectRenderedTranscript(page, [
-        { role: 'user', text: RETRY_PREFIX_PROMPT },
-        { role: 'assistant', text: prefixReplyText },
-        { role: 'user', text: tryOnSentence },
-        { role: 'assistant', text: deniedReplyText },
-        { role: 'user', text: RETRY_STOP_PROMPT },
-        { role: 'assistant', text: wardrobeReplyText },
-      ], 'The conversation after the Retry Stop rollback');
-      await expectNewestRetryOnly(page, 'The conversation after the Retry Stop rollback');
-      await expectSingleBranchReplyControls(page, 'The conversation after the Retry Stop rollback');
+        const historyAfterStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+        expect(historyAfterStop.transcriptRevision, 'stopping the Retry candidate leaves the revision unchanged')
+          .toBe(historyBeforeStop.transcriptRevision);
+        expect(historyAfterStop.entries, 'stopping the Retry candidate leaves the old reply canonical, byte-identical')
+          .toEqual(historyBeforeStop.entries);
+        await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+          timeout: SINGLE_BRANCH_UI_WAIT_MS,
+          intervals: [250, 500, 1_000],
+        }).toEqual([prefixReplyText, deniedReplyText, wardrobeReplyText]);
+        afterStopReplies = [prefixReplyText, deniedReplyText, wardrobeReplyText];
+        afterStopAssistantRunIds = [...new Set(historyAfterStop.entries
+          .filter((entry) => entry.message.role === 'assistant')
+          .map((entry) => entry.runId))];
+        await expectRenderedTranscript(page, [
+          { role: 'user', text: RETRY_PREFIX_PROMPT },
+          { role: 'assistant', text: prefixReplyText },
+          { role: 'user', text: tryOnSentence },
+          { role: 'assistant', text: deniedReplyText },
+          { role: 'user', text: RETRY_STOP_PROMPT },
+          { role: 'assistant', text: wardrobeReplyText },
+        ], 'The conversation after the Retry Stop rollback');
+      } else {
+        // ---- The Stop lost the read-only terminal race to a committed Retry success. -----
+        // The cancel response is already terminal, so the candidate's success and its journal
+        // terminator are durable before this read; no polling is needed for that fact.
+        const successPage = await readAgentRunPage(
+          page.request, serviceUrl, stoppedRetryRunId, headers, 0,
+        );
+        const successEvents = wireEventsOf(successPage);
+        expect(
+          stopCancelJournalViolations(stopDecision, {
+            runId: successPage.runId,
+            status: successPage.status,
+            terminal: successPage.terminal,
+            lastSeq: successPage.lastSeq,
+            events: successEvents,
+          }, 'The successful Retry candidate'),
+          'the terminal-success Stop branch is the declared success journal with its real last_seq',
+        ).toEqual([]);
+        const historyAfterStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+        expect(historyAfterStop.transcriptRevision,
+          'successful Retry activation after the lost Stop race advances the revision exactly once')
+          .toBe(String(successfulRetryTranscriptRevision(historyBeforeStop.transcriptRevision)));
+        expect(historyUserTexts(historyAfterStop),
+          'the successful Retry candidate keeps the three user prompts once and unchanged')
+          .toEqual([RETRY_PREFIX_PROMPT, tryOnSentence, RETRY_STOP_PROMPT]);
+        expect(historyAfterStop.entries.filter((entry) => entry.message.role === 'user'),
+          'the successful Retry candidate admits no duplicate parent user occurrence').toHaveLength(3);
+        afterStopAssistantRunIds = [...new Set(historyAfterStop.entries
+          .filter((entry) => entry.message.role === 'assistant')
+          .map((entry) => entry.runId))];
+        expect(afterStopAssistantRunIds,
+          'successful Retry activation installs the candidate run in place of the retired newest reply')
+          .toEqual([prefixRunId, tryOnRunId, stoppedRetryRunId]);
+        expect(historyReplyText(historyAfterStop, prefixRunId),
+          'the older prefix reply is byte-identical after the lost-race Retry activation')
+          .toBe(prefixReplyText);
+        expect(historyReplyText(historyAfterStop, tryOnRunId),
+          'the denied reply is byte-identical after the lost-race Retry activation')
+          .toBe(deniedReplyText);
+        candidateReplyText = historyReplyText(historyAfterStop, stoppedRetryRunId);
+        expect(candidateReplyText.length, 'the activated Retry candidate has a visible committed root reply')
+          .toBeGreaterThan(0);
+        expect(assistantHistoryPresentsRetiredReply(historyAfterStop, {
+          runId: wardrobeRunId,
+          replyText: wardrobeReplyText,
+          survivingReplyTexts: [prefixReplyText, deniedReplyText, candidateReplyText],
+        }), 'no assistant-owned canonical entry still presents the retired wardrobe reply run or content').toBe(false);
+        expect(historyAfterStop.operations, 'the swapped single branch still permits send, Edit and Retry')
+          .toEqual({ send: true, edit: true, retry: true });
+        await expectRetiredRun(page, serviceUrl, headers, wardrobeRunId, threadId,
+          historyAfterStop.transcriptRevision, 'application/json',
+          'the retired wardrobe reply after the lost-race Retry activation');
+        await expectRetiredRun(page, serviceUrl, headers, wardrobeRunId, threadId,
+          historyAfterStop.transcriptRevision, 'text/event-stream',
+          'the retired wardrobe reply after the lost-race Retry activation (SSE)');
+        await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
+          timeout: SINGLE_BRANCH_UI_WAIT_MS,
+          intervals: [250, 500, 1_000],
+        }).toEqual([prefixReplyText, deniedReplyText, candidateReplyText]);
+        afterStopReplies = [prefixReplyText, deniedReplyText, candidateReplyText];
+        await expectRenderedTranscript(page, [
+          { role: 'user', text: RETRY_PREFIX_PROMPT },
+          { role: 'assistant', text: prefixReplyText },
+          { role: 'user', text: tryOnSentence },
+          { role: 'assistant', text: deniedReplyText },
+          { role: 'user', text: RETRY_STOP_PROMPT },
+          { role: 'assistant', text: candidateReplyText },
+        ], 'The conversation after the lost-race successful Retry activation');
+      }
+      expect(stopCancelSettledViolations({
+        mode: stopDecision.kind === 'cancelled' ? 'cancelled' : 'retry-activated',
+        candidateRunId: stoppedRetryRunId,
+        repliesBefore: [prefixReplyText, deniedReplyText, wardrobeReplyText],
+        repliesAfter: afterStopReplies,
+        assistantRunIdsBefore: [prefixRunId, tryOnRunId, wardrobeRunId],
+        assistantRunIdsAfter: afterStopAssistantRunIds,
+        candidateReplyText,
+      }), 'the settled Retry Stop branch shows exactly its contract-legal canonical and rendered state').toEqual([]);
+      await expectNoDangerBanner(page, 'The conversation after the Retry Stop decision');
+      await waitForStopCancelControlsSettled(page, 'The settled Retry Stop branch restores the surface controls');
+      await expectNewestRetryOnly(page, 'The conversation after the Retry Stop decision');
+      await expectSingleBranchReplyControls(page, 'The conversation after the Retry Stop decision');
 
-      // Both retry rollbacks are Deny/Stop decisions, never a dispatch: the Service's own reads
-      // agree that no generation was written and no credit moved despite the seeded outfit.
+      // Neither the Retry Deny nor the Stop-attempt decision is a dispatch: the Service's own
+      // reads agree that no generation was written and no credit moved despite the seeded outfit.
+      // In the lost-race Retry branch the activated reply is the delegated ordinary reply above,
+      // never a VTO generation.
       const generationsAfter = await listGenerations(page, serviceUrl, headers);
       for (const generation of generationsAfter.generations) {
         captured.push({ kind: 'outfit_generation', id: generation.id });
       }
-      expect(generationsAfter.total, 'the Deny and Stop rollbacks dispatch no VTO generation').toBe(0);
-      expect(await dailyCredits(page, serviceUrl, headers), 'the Deny and Stop rollbacks spend no credit')
+      expect(generationsAfter.total, 'the Deny and Stop-attempt decisions dispatch no VTO generation').toBe(0);
+      expect(await dailyCredits(page, serviceUrl, headers), 'the Deny and Stop-attempt decisions spend no credit')
         .toBe(baselineCredits);
       expect((await readOutfit(page, serviceUrl, headers, outfit.id)).generationCount,
-        'the seeded outfit keeps no generation row across the denied retries').toBe(0);
+        'the seeded outfit keeps no generation row across the denied and stopped Retry attempts').toBe(0);
 
       productResult = 'passed';
     } finally {
