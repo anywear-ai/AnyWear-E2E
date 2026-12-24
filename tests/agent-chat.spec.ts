@@ -110,6 +110,10 @@ import {
 } from './support/agent-chat.js';
 import { newestRootVisibleReplyWireId } from './support/retry-anchor.js';
 import {
+  completedEditTranscriptRevision,
+  successfulRetryTranscriptRevision,
+} from './support/transcript-revision.js';
+import {
   AGENT_ECS_CLUSTER,
   AGENT_ECS_SERVICE,
   AGENT_TASK_REPLACEMENT_WAIT_MS,
@@ -6144,8 +6148,8 @@ test.describe('Edit earlier stylist prompt is destructive after confirmation and
       expect(editPage.status, 'the confirmed Edit reply succeeds terminally').toBe('succeeded');
       const historyAfterEdit = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(Number(historyAfterEdit.transcriptRevision),
-        'the accepted Edit advances the canonical transcript revision exactly once')
-        .toBe(Number(historyBeforeEdit.transcriptRevision) + 1);
+        'the completed Edit advances the canonical transcript revision twice: admission then terminal canonicalisation')
+        .toBe(completedEditTranscriptRevision(historyBeforeEdit.transcriptRevision));
       const usersAfter = historyAfterEdit.entries.filter((entry) => entry.message.role === 'user');
       expect(usersAfter, 'the retired prompts are gone; only the edited occurrence remains')
         .toHaveLength(1);
@@ -6420,7 +6424,7 @@ test.describe('Retry replaces only the newest committed stylist reply on termina
       const historyAfter = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(Number(historyAfter.transcriptRevision),
         'successful Retry activation advances the transcript revision exactly once')
-        .toBe(Number(historyBefore.transcriptRevision) + 1);
+        .toBe(successfulRetryTranscriptRevision(historyBefore.transcriptRevision));
       expect(historyUserTexts(historyAfter), 'Retry leaves the two canonical user prompts once and unchanged')
         .toEqual([RETRY_FIRST_PROMPT, RETRY_SECOND_PROMPT]);
       expect(historyAfter.entries.filter((entry) => entry.message.role === 'user'),
