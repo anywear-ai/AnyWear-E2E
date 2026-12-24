@@ -18,6 +18,7 @@ import {
   serviceOriginOf,
   serviceResponseMatcher,
 } from './support/service-json-response.mjs';
+import { openFittingRoomDetail } from './support/fitting-room.js';
 import {
   expectDurableUserImagePart,
   historyActivityOf,
@@ -574,23 +575,19 @@ async function uploadTaggedGarment(
 }
 
 /**
- * Open the Fitting Room and return the room the page opened.
+ * Open the delivered two-layer Fitting Room and return the room it was opened for.
  *
- * `GET /fitting-rooms` is the creating read, so entering the tab creates no room of the
- * attempt's own; the default room is first in the Service's order and renders the two named
- * areas this scene uses.
+ * The shared helper drives the Fitting Rooms landing, its room switcher and `Start try-on`
+ * into the room-name-first detail, where it asserts the room context label, all five steps
+ * and the `Wardrobe` / `To try on` regions. `GET /fitting-rooms` is the creating read, so
+ * entering the landing creates no room of the attempt's own.
+ *
+ * This wrapper keeps the default-room assertion of this file: the default room is first in
+ * the Service's order.
  */
 async function openFittingRoom(page: Page, serviceJson: ServiceJson): Promise<FittingRoom> {
-  const roomsResponse = page.waitForResponse(serviceJson({ method: 'GET', path: '/fitting-rooms' }));
-  await page.goto('/fitting-room');
-  await expect(page.getByRole('heading', { name: 'Fitting Room', level: 1 })).toBeVisible();
-  const response = await roomsResponse;
-  expect(response.status()).toBe(200);
-  const { fittingRooms } = await readServiceJson<{ fittingRooms: FittingRoom[] }>(response);
-  expect(fittingRooms.length).toBeGreaterThanOrEqual(1);
-  const [opened] = fittingRooms;
+  const opened = await openFittingRoomDetail(page, serviceJson);
   expect(opened.isDefault).toBe(true);
-  await expect(page.getByRole('region', { name: 'To try on' }).getByRole('heading', { name: 'To try on', level: 2 })).toBeVisible();
   return opened;
 }
 

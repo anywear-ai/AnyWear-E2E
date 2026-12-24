@@ -16,6 +16,7 @@ import {
   serviceOriginOf,
   serviceResponseMatcher,
 } from './support/service-json-response.mjs';
+import { openFittingRoomDetail } from './support/fitting-room.js';
 
 const uploadFixture = fileURLToPath(new URL('./fixtures/dummy.png', import.meta.url));
 
@@ -152,33 +153,24 @@ async function uploadTaggedGarment(
 }
 
 /**
- * Open the Fitting Room and return the room the page opened.
+ * Open the delivered two-layer Fitting Room and return the room it was opened for.
  *
- * `GET /fitting-rooms` is the creating read: a caller with no room is given one in this
- * same response, so entering the tab needs no creation step and this file sends no
- * `POST /fitting-rooms`. The default room is first in the Service's order, and the two
- * areas it renders are named regions whose headings are exactly `Wardrobe` and
- * `To try on`; the scenarios scope every locator to one of them.
+ * The shared helper drives the Fitting Rooms landing, its room switcher and `Start try-on`
+ * into the room-name-first detail, where it asserts the room context label, all five steps
+ * and the `Wardrobe` / `To try on` regions. `GET /fitting-rooms` is the creating read, so
+ * entering the landing needs no creation step and this file sends no `POST /fitting-rooms`.
  *
- * The opened room's name is asserted to be exactly `Default Fitting Room`, the name the
- * Service gives the room its creating read makes for a caller that has none. This proves the
- * create path on a freshly leased account; it does not exercise the one-time rename of
- * pre-existing default rooms, which needs a room stored under the old label and so cannot
- * exist in this scenario's account.
+ * This wrapper keeps the default-room assertions of this file: the default room is first in
+ * the Service's order and its name is exactly `Default Fitting Room`, the name the Service
+ * gives the room its creating read makes for a caller that has none. This proves the create
+ * path on a freshly leased account; it does not exercise the one-time rename of pre-existing
+ * default rooms, which needs a room stored under the old label and so cannot exist in this
+ * scenario's account.
  */
 async function openFittingRoom(page: Page, serviceJson: ServiceJson): Promise<FittingRoom> {
-  const roomsResponse = page.waitForResponse(serviceJson({ method: 'GET', path: '/fitting-rooms' }));
-  await page.goto('/fitting-room');
-  await expect(page.getByRole('heading', { name: 'Fitting Room', level: 1 })).toBeVisible();
-  const response = await roomsResponse;
-  expect(response.status()).toBe(200);
-  const { fittingRooms } = await readServiceJson<{ fittingRooms: FittingRoom[] }>(response);
-  expect(fittingRooms.length).toBeGreaterThanOrEqual(1);
-  const [opened] = fittingRooms;
+  const opened = await openFittingRoomDetail(page, serviceJson);
   expect(opened.isDefault).toBe(true);
   expect(opened.name).toBe('Default Fitting Room');
-  await expect(page.getByRole('region', { name: 'Wardrobe' }).getByRole('heading', { name: 'Wardrobe', level: 2 })).toBeVisible();
-  await expect(page.getByRole('region', { name: 'To try on' }).getByRole('heading', { name: 'To try on', level: 2 })).toBeVisible();
   return opened;
 }
 
@@ -400,8 +392,8 @@ test.describe('Virtual try-on @regression @full-stack', () => {
     const garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
     captured.push({ kind: 'wardrobe_item', id: garment.id });
 
-    // Enter the Fitting Room. The tab's own list read opens the default room, so the
-    // scenario creates no room and the composition below runs on that room's two areas.
+    // Enter the Fitting Room through the delivered landing: its list read creates the default
+    // room, so the scenario creates no room, and `Start try-on` opens that room's detail.
     await openFittingRoom(page, serviceJson);
 
     // Upload the base photo through the Fitting Room's own selector. The Client reserves
