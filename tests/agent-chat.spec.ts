@@ -113,6 +113,7 @@ import {
   completedEditTranscriptRevision,
   successfulRetryTranscriptRevision,
 } from './support/transcript-revision.js';
+import { assistantHistoryPresentsRetiredReply } from './support/retired-assistant-reply.js';
 import {
   AGENT_ECS_CLUSTER,
   AGENT_ECS_SERVICE,
@@ -6438,8 +6439,14 @@ test.describe('Retry replaces only the newest committed stylist reply on termina
       expect(firstReplyAfter, 'the older canonical reply is byte-identical after the newest reply retry')
         .toBe(firstReplyText);
       expect(retryReplyText.length, 'the activated Retry run has a visible committed root reply').toBeGreaterThan(0);
-      expect(JSON.stringify(historyAfter.entries), 'canonical history no longer contains the retired reply run')
-        .not.toContain(secondRunId);
+      // Retry reuses the same parent prompt, so its replacement reply can repeat the retired
+      // reply's exact token; the assistant-only run-id check remains the discriminator then.
+      expect(assistantHistoryPresentsRetiredReply(historyAfter, {
+        runId: secondRunId,
+        replyText: secondReplyText,
+        survivingReplyTexts: [firstReplyAfter, retryReplyText],
+      }), 'no assistant-owned canonical history entry still presents the retired reply run or content')
+        .toBe(false);
       expect(historyAfter.operations, 'the swapped single branch still permits send, Edit and Retry')
         .toEqual({ send: true, edit: true, retry: true });
       await expectRetiredRun(page, serviceUrl, headers, secondRunId, threadId,
