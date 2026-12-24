@@ -4,6 +4,9 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import { isJsonContentType } from './service-json-response.mjs';
+import { normalizeTranscriptWhitespace } from './assistant-root-prose.ts';
+
+export { normalizeTranscriptWhitespace };
 
 /**
  * The deployed chat agent's own AG-UI surface (#460).
@@ -903,16 +906,6 @@ export interface ExpectedAssistantTranscript {
   readonly current: readonly AssistantTranscriptMessage[];
   /** The complete ordered transcript: prior runs followed by the active run. */
   readonly ordered: readonly AssistantTranscriptMessage[];
-}
-
-export function normalizeTranscriptWhitespace(value: string): string {
-  return value
-    .replace(/\u00a0/g, ' ')
-    .replace(/\r\n?/g, '\n')
-    .replace(/[ \t\f\v]+/g, ' ')
-    .replace(/ *\n */g, '\n')
-    .replace(/\n+/g, ' ')
-    .trim();
 }
 
 interface MarkdownNode {

@@ -12,6 +12,10 @@ import {
   normalizeTranscriptWhitespace,
 } from './agent-chat.js';
 import { imageActivitiesOf, type ImageDescriptor } from './agent-chat-images.js';
+import {
+  ASSISTANT_CHROME_SELECTOR,
+  assistantRootProse,
+} from './assistant-root-prose.js';
 
 /**
  * The delegated turn's public evidence (#509) in the summoned Stylist layer.
@@ -550,7 +554,7 @@ export interface RootReplySnapshot {
  * by that composition and is excluded from every count, text, task and image field here.
  */
 export async function renderedRootReplies(page: Page): Promise<readonly RootReplySnapshot[]> {
-  return await page.evaluate(() => {
+  const snapshots = await page.evaluate((chromeSelector) => {
     const normalize = (value: string): string => value
       .replace(/\u00a0/g, ' ')
       .replace(/\r\n?/g, '\n')
@@ -558,10 +562,10 @@ export async function renderedRootReplies(page: Page): Promise<readonly RootRepl
       .replace(/ *\n */g, '\n')
       .replace(/\n+/g, ' ')
       .trim();
-    const isRootText = (node: Element): boolean => node.closest(
-      '[data-slot="stylist-task"], [data-slot="reasoning-root"], [data-slot="tool-fallback-root"], '
-      + '[data-slot="tool-group-root"], [data-slot="anywear-image-activity"]',
-    ) === null;
+    const chromeSlotOf = (node: Element): string | null => (
+      node.closest(chromeSelector)?.getAttribute('data-slot') ?? null
+    );
+    const isRootText = (node: Element): boolean => chromeSlotOf(node) === null;
     const buttonName = (button: Element): string => (
       button.getAttribute('aria-label') ?? button.textContent ?? ''
     ).replace(/\s+/g, ' ').trim();
@@ -572,10 +576,10 @@ export async function renderedRootReplies(page: Page): Promise<readonly RootRepl
       const content = root.querySelector('[data-slot="aui_assistant-message-content"]');
       const markdown = content === null
         ? []
-        : Array.from(content.querySelectorAll('.aui-md')).filter(isRootText);
-      const text = normalize(markdown.map((node) => (
-        node instanceof HTMLElement ? node.innerText : node.textContent ?? ''
-      )).join('\n'));
+        : Array.from(content.querySelectorAll('.aui-md')).map((node) => ({
+          text: node instanceof HTMLElement ? node.innerText : (node.textContent ?? ''),
+          chromeSlot: chromeSlotOf(node),
+        }));
       const tasks = Array.from(root.querySelectorAll('[data-slot="stylist-task"]')).map((task) => {
         const card = task.querySelector('[data-slot="task-card"]');
         const button = card === null ? null : card.querySelector(':scope > button');
@@ -643,7 +647,7 @@ export async function renderedRootReplies(page: Page): Promise<readonly RootRepl
         ? []
         : Array.from(actionBar.querySelectorAll('button')).map(buttonName);
       return {
-        text,
+        rootProseNodes: markdown,
         tasks,
         copyButtons: buttons.filter((name) => name === 'Copy').length,
         refreshButtons: buttons.filter((name) => name === 'Refresh').length,
@@ -655,7 +659,11 @@ export async function renderedRootReplies(page: Page): Promise<readonly RootRepl
         rootReasoningTexts,
       };
     });
-  });
+  }, ASSISTANT_CHROME_SELECTOR);
+  return snapshots.map(({ rootProseNodes, ...snapshot }) => ({
+    ...snapshot,
+    text: assistantRootProse(rootProseNodes),
+  }));
 }
 
 /** The committed top-level assistant reply count (`aui_assistant-message-root` only). */
