@@ -4966,10 +4966,12 @@ function historyUserTexts(history: {
  * Assert the settled Thread renders the expected user/assistant sequence exactly once.
  *
  * `renderedChatMessages` reads the official message roots in DOM order. User bubbles must carry
- * the exact prompt text; assistant roots carry the same root text plus action-bar chrome, so the
- * committed root text must be contained in that root. This is the Option B reload proof for the
- * deployed Client: a text-only prompt cannot disappear just because its server occurrence is not
- * a `CUSTOM` journal row.
+ * the exact prompt text. Assistant roots must carry their committed root reply in root-owned
+ * `.aui-md` prose: raw whole-root `textContent` also interleaves task, reasoning, tool and image
+ * chrome, so it cannot be compared with the contiguous reply. `rootProse` uses the same shared
+ * chrome boundary as `renderedRootReplies`. This is the Option B reload proof for the deployed
+ * Client: a text-only prompt cannot disappear just because its server occurrence is not a
+ * `CUSTOM` journal row.
  */
 async function expectRenderedTranscript(
   page: Page,
@@ -4983,7 +4985,9 @@ async function expectRenderedTranscript(
   const rendered = await renderedChatMessages(page);
   expect(rendered, `${description}: renders every expected message exactly once`).toHaveLength(expected.length);
   for (const [index, message] of expected.entries()) {
-    const actual = normalizedRenderedText(rendered[index].text);
+    const actual = message.role === 'user'
+      ? normalizedRenderedText(rendered[index].text)
+      : rendered[index].rootProse;
     const wanted = normalizedRenderedText(message.text);
     if (message.role === 'user') {
       expect(actual, `${description}: user message ${index} is the exact prompt`).toBe(wanted);

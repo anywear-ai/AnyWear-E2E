@@ -4,6 +4,10 @@ import {
   agentURLOf,
   type AguiEvent,
 } from './agent-chat.js';
+import {
+  ASSISTANT_CHROME_SELECTOR,
+  assistantRootProse,
+} from './assistant-root-prose.js';
 
 /**
  * The image-chat vocabulary shared by the deployed Stylist layer scenes (#500).
@@ -610,6 +614,15 @@ export interface RenderedUserImage {
 /** One rendered message root, with the images its bubble currently carries. */
 export interface RenderedChatMessage {
   readonly role: string;
+  /**
+   * Normalized root-owned `.aui-md` prose (empty for user messages). Task, reasoning,
+   * tool and image-activity chrome are excluded by the shared assistant chrome boundary.
+   */
+  readonly rootProse: string;
+  /**
+   * Whole-root text without action bars or branch pickers. It still includes rich-part
+   * chrome (such as the unavailable-image placeholder), so it is not comparable root prose.
+   */
   readonly text: string;
   readonly userImages: readonly RenderedUserImage[];
   readonly figures: readonly RenderedImageFigure[];
@@ -626,9 +639,9 @@ export interface RenderedChatMessage {
  * `<img src>` is attributed through the browser's own `/images/urls` answers.
  */
 export async function renderedChatMessages(page: Page): Promise<readonly RenderedChatMessage[]> {
-  return await page.locator(
+  const raw = await page.locator(
     '[data-slot="aui_user-message-root"], [data-slot="aui_assistant-message-root"]',
-  ).evaluateAll((roots) => roots.map((root) => {
+  ).evaluateAll((roots, chromeSelector) => roots.map((root) => {
     const role = root.getAttribute('data-role') ?? '';
     const message = root as HTMLElement;
     const userImages = role !== 'user' ? [] : Array.from(message.querySelectorAll('img')).map((img) => ({
@@ -655,9 +668,21 @@ export async function renderedChatMessages(page: Page): Promise<readonly Rendere
         retryVisible,
       };
     });
+    const content = role === 'assistant'
+      ? message.querySelector('[data-slot="aui_assistant-message-content"]')
+      : null;
+    const rootProseNodes = content === null
+      ? []
+      : Array.from(content.querySelectorAll('.aui-md')).map((node) => ({
+        text: node instanceof HTMLElement ? node.innerText : (node.textContent ?? ''),
+        chromeSlot: node.closest(chromeSelector)?.getAttribute('data-slot') ?? null,
+      }));
     // Action bars put tooltip labels (Edit, Copy, Retry, …) in visually hidden spans. Those
-    // labels are chrome, not message text, so the transcript reader excludes them just as it
-    // excludes image figures and task details from the user/assistant prose it reports.
+    // labels are chrome, not message text, so raw `text` excludes them. Raw `text` still keeps
+    // rich-part chrome for its existing consumers, but it cannot be compared with contiguous
+    // root prose: task/reasoning/tool/image chrome can split root `.aui-md` runs. The records
+    // above tag the shared boundary during this DOM read; `assistantRootProse` performs the
+    // filtering and joining on the Node side so deterministic tests exercise that decision.
     const prose = message.cloneNode(true) as HTMLElement;
     for (const chrome of Array.from(prose.querySelectorAll(
       '.aui-user-action-bar-wrapper, .aui-assistant-action-bar-root, .aui-branch-picker-root, '
@@ -666,8 +691,13 @@ export async function renderedChatMessages(page: Page): Promise<readonly Rendere
     return {
       role,
       text: (prose.textContent ?? '').trim(),
+      rootProseNodes,
       userImages,
       figures,
     };
+  }), ASSISTANT_CHROME_SELECTOR);
+  return raw.map(({ rootProseNodes, ...message }) => ({
+    ...message,
+    rootProse: assistantRootProse(rootProseNodes),
   }));
 }
