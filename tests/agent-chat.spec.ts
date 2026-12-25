@@ -1,4 +1,5 @@
 import { expect, login, test } from './support/fixtures.js';
+import { unexpectedChatResponses } from './support/chat-traffic.js';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { ListTasksCommand, type ECSClient } from '@aws-sdk/client-ecs';
@@ -932,6 +933,8 @@ interface AgentRequest {
   readonly method: string;
   readonly path: string;
   readonly url: string;
+  /** For `POST /chat`: the `RunAgentInput.threadId` the request body named. */
+  readonly threadId?: string;
 }
 
 /** One response the deployed page received from the agent origin. */
@@ -954,10 +957,10 @@ interface AgentTraffic {
  * It is how the scene proves three things the wire contract states and no single read shows:
  * that nothing posts to the retired `POST /chat/approvals/{id}`, that the page's own cold
  * rebuild read the journal from `after_seq=0` and reconciled `GET /chat/approvals`, and that
- * every chat answer of a refusal scene was 2xx. Only the agent's `/chat` and `/chat/*` paths are
- * recorded: the Client is served from the same distribution, so a document or asset load is not
- * chat traffic. The recorder is detached in a `finally`, so a failing scene leaves no listener
- * behind.
+ * every chat answer of a refusal scene was 2xx except the sanctioned client-minted draft's
+ * pre-admission tree 404. Only the agent's `/chat` and `/chat/*` paths are recorded: the Client
+ * is served from the same distribution, so a document or asset load is not chat traffic. The
+ * recorder is detached in a `finally`, so a failing scene leaves no listener behind.
  */
 function recordAgentTraffic(page: Page, agentOrigin: string): AgentTraffic {
   const requests: AgentRequest[] = [];
@@ -968,10 +971,27 @@ function recordAgentTraffic(page: Page, agentOrigin: string): AgentTraffic {
     if (parsed.pathname !== '/chat' && !parsed.pathname.startsWith('/chat/')) return undefined;
     return parsed;
   };
-  const onRequest = (request: { method(): string; url(): string }): void => {
+  const onRequest = (request: { method(): string; url(): string; postDataJSON(): unknown }): void => {
     const url = ofAgentsChat(request.url());
     if (url === undefined) return;
-    requests.push({ method: request.method(), path: url.pathname, url: request.url() });
+    const method = request.method();
+    let threadId: string | undefined;
+    if (method === 'POST' && url.pathname === '/chat') {
+      try {
+        const body = request.postDataJSON();
+        if (recordOf(body) && typeof body.threadId === 'string' && body.threadId.length > 0) {
+          threadId = body.threadId;
+        }
+      } catch {
+        // A non-JSON or absent body cannot name a draft; the response allowlist then opens nothing.
+      }
+    }
+    requests.push({
+      method,
+      path: url.pathname,
+      url: request.url(),
+      ...(threadId === undefined ? {} : { threadId }),
+    });
   };
   const onResponse = (response: Response): void => {
     const url = ofAgentsChat(response.url());
@@ -988,6 +1008,23 @@ function recordAgentTraffic(page: Page, agentOrigin: string): AgentTraffic {
       page.off('response', onResponse);
     },
   };
+}
+
+/**
+ * Assert the scene-wide strict chat response contract.
+ *
+ * Every recorded response must be 2xx except the one sanctioned client-minted New-chat draft
+ * tree 404. `unexpectedChatResponses` (unit-tested) admits only that exact GET/path/status for
+ * the draft id named by the first POST /chat body, and only before any 200 read of the same
+ * tree. Every 5xx is always a failure, and a second draft 404 or any other non-2xx stays in
+ * the unexpected list.
+ */
+function expectStrictChatResponses(traffic: AgentTraffic, description: string): void {
+  expect(unexpectedChatResponses(traffic),
+    `${description}: every chat response must be 2xx except the sanctioned client-minted draft tree 404`)
+    .toEqual([]);
+  expect(traffic.responses.filter((entry) => entry.status >= 500),
+    `${description}: no chat response may be 5xx`).toEqual([]);
 }
 
 /** One `POST /chat` the Client sent, and the stream it answered. */
@@ -3351,11 +3388,11 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       const outfitAfter = await readOutfit(page, serviceUrl, headers, outfit.id);
       expect(outfitAfter.generationCount, 'the refusal writes no generation row for the outfit').toBe(0);
 
-      // Every chat write and read of the attempt answered 2xx, and the two agent calls the scene
+      // Every chat write and read of the attempt answered 2xx except the sanctioned one
+      // pre-admission tree 404 for the Client-minted draft, and the two agent calls the scene
       // depends on happened exactly the way the design states them: one turn, and one continuation
       // carrying `resume[]`.
-      const nonSuccess = traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300);
-      expect(nonSuccess, 'every chat response of the attempt must be 2xx').toEqual([]);
+      expectStrictChatResponses(traffic, 'The refused attempt');
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
         'one turn and one continuation, both accepted as a stream').toHaveLength(2);
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
@@ -3594,8 +3631,7 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
       ).toEqual([]);
       await expectNoDangerBanner(page, 'The denied try-on turn');
 
-      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
-        'every chat response of the denied attempt must be 2xx').toEqual([]);
+      expectStrictChatResponses(traffic, 'The denied attempt');
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
         'one turn and one Deny continuation, both accepted as a stream').toHaveLength(2);
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
@@ -3753,8 +3789,7 @@ test.describe('Stylist chat try-on with no matching clothes explains no match an
       expect(await readServiceJson<unknown[]>(wardrobeAfter), 'the no-match reply creates no wardrobe item')
         .toEqual([]);
 
-      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
-        'every chat response of the no-match attempt must be 2xx').toEqual([]);
+      expectStrictChatResponses(traffic, 'The no-match attempt');
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
         'one no-match turn was accepted as a stream').toHaveLength(1);
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
@@ -8580,8 +8615,7 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
         'the reuse Allow settles with no open approval controls').toHaveCount(0);
       await expectNoDangerBanner(page, 'The direct-garment reuse turn');
 
-      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
-        'every chat response of the selection scene must be 2xx').toEqual([]);
+      expectStrictChatResponses(traffic, 'The selection scene');
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
         'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
@@ -8891,8 +8925,7 @@ test.describe('Stylist chat try-on Change selection revises the gate to the fina
         .filter((approval) => approval.runId === rendered.runId),
       'the revised approval is no longer listed as pending').toEqual([]);
 
-      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
-        'every chat response of the revision scene must be 2xx').toEqual([]);
+      expectStrictChatResponses(traffic, 'The revision scene');
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
         'nothing may post to the deleted POST /chat/approvals/{id}').toEqual([]);
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
@@ -9036,8 +9069,7 @@ test.describe('Stylist chat try-on clarifies bare and ambiguous references and r
       expect(await readPendingApprovals(page.request, serviceUrl, headers),
         'no clarification or whole-selection refusal leaves a pending approval').toEqual([]);
 
-      expect(traffic.responses.filter((entry) => entry.status < 200 || entry.status >= 300),
-        'every chat response of the clarification scene must be 2xx').toEqual([]);
+      expectStrictChatResponses(traffic, 'The clarification scene');
       expect(traffic.responses.filter((entry) => entry.method === 'POST' && entry.path === '/chat'),
         'four no-gate turns were accepted as streams').toHaveLength(4);
       expect(traffic.requests.filter((entry) => entry.method === 'POST' && entry.path.startsWith('/chat/approvals/')),
