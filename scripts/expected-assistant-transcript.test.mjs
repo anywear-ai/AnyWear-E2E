@@ -210,6 +210,47 @@ test('a child-scoped TOOL_CALL_START is excluded from the current parked root to
   assert.deepEqual(transcript.current[0].toolCalls, ['start_vto']);
 });
 
+test('a root task call stays in the replayed expected order while its child-scoped calls are excluded', () => {
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [
+      {
+        seq: 1,
+        type: 'TOOL_CALL_START',
+        payload: { toolCallId: 'root-task', toolCallName: 'task' },
+      },
+      {
+        seq: 2,
+        type: 'TOOL_CALL_START',
+        payload: {
+          toolCallId: 'child-call',
+          toolCallName: 'query_wardrobe',
+          subagentRunId: 'child-run',
+        },
+      },
+      {
+        seq: 3,
+        type: 'TOOL_CALL_START',
+        payload: { toolCallId: 'root-list', toolCallName: 'list_tryon_candidates' },
+      },
+      {
+        seq: 4,
+        type: 'TOOL_CALL_START',
+        payload: { toolCallId: 'root-start', toolCallName: 'start_vto' },
+      },
+      ...parkedSnapshot([assistant('snap-tool', '', {
+        toolCalls: [{
+          id: 'root-start',
+          type: 'function',
+          function: { name: 'start_vto', arguments: '{}' },
+        }],
+      })]),
+    ],
+  });
+  assert.deepEqual(transcript.current[0].toolCalls, ['task', 'list_tryon_candidates', 'start_vto']);
+});
+
 test('the exact ordered transcript still distinguishes omissions, duplicates, reorders and substitutions', () => {
   const transcript = expectedAssistantTranscript({
     historyEntries: [

@@ -1346,8 +1346,11 @@ async function expandCollapsedTranscriptToolGroups(page: Page): Promise<void> {
  * Prose comes only from the official Markdown renderer's `.aui-md` wrappers via the browser's
  * rendered `innerText`, so paragraph/emphasis markup follows the display output. Tool identity
  * comes from the official `ToolFallback` trigger's `<b>` name after opening every collapsed
- * top-level native ToolGroup (a collapsed group does not mount that label); labels inside a
- * task card's nested child transcript are excluded. No product test hook supplies a message id.
+ * top-level native ToolGroup (a collapsed group does not mount that label). A top-level
+ * `stylist-task` card is counted as its root tool name `task` (SessionThread routes a task
+ * call with child messages through the TaskGroup instead of ToolFallback); labels and task
+ * cards inside a task card's nested child transcript are excluded. Entries are compared in
+ * DOM order. No product test hook supplies a message id.
  */
 export async function renderedAssistantTranscript(page: Page): Promise<readonly AssistantTranscriptMessage[]> {
   await expandCollapsedTranscriptToolGroups(page);
@@ -1361,12 +1364,28 @@ export async function renderedAssistantTranscript(page: Page): Promise<readonly 
     const text = Array.from(content.querySelectorAll('.aui-md')).map((node) => (
       node instanceof HTMLElement ? node.innerText : (node.textContent ?? '')
     )).join('\n');
-    const toolCalls = Array.from(
+    const toolEntries: { node: Element; name: string }[] = [];
+    for (const label of Array.from(
       content.querySelectorAll('[data-slot="tool-fallback-trigger-label"] b'),
-    )
-      .filter((node) => node.closest('[data-slot="stylist-task"]') === null)
-      .map((node) => (node.textContent ?? '').trim())
-      .filter((name) => name.length > 0);
+    )) {
+      if (label.closest('[data-slot="stylist-task"]') !== null) continue;
+      const name = (label.textContent ?? '').trim();
+      if (name.length > 0) toolEntries.push({ node: label, name });
+    }
+    for (const task of Array.from(content.querySelectorAll('[data-slot="stylist-task"]'))) {
+      // A top-level task card is the native Thread's rendering of the message's own root
+      // `task` tool call (SessionThread's group-task branch). Cards nested inside another
+      // task card are child transcript chrome and must not count as root tool entries.
+      if (task.parentElement?.closest('[data-slot="stylist-task"]') !== null) continue;
+      toolEntries.push({ node: task, name: 'task' });
+    }
+    toolEntries.sort((left, right) => {
+      const position = left.node.compareDocumentPosition(right.node);
+      if ((position & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) return -1;
+      if ((position & Node.DOCUMENT_POSITION_PRECEDING) !== 0) return 1;
+      return 0;
+    });
+    const toolCalls = toolEntries.map((entry) => entry.name);
     return { text, toolCalls };
   }));
   return raw.map((message) => ({
