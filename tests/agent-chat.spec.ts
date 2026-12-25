@@ -702,9 +702,10 @@ function sendMessage(page: Page): Locator {
  * Assert the Option A native reply controls are the ones the deployed layer exposes.
  *
  * The pinned assistant-ui runtime owns Edit (on every user message), Reload (regenerate, on
- * every assistant reply) and the BranchPicker; the retired #528 message-level Retry and the
- * destructive Edit confirmation must not exist. The BranchPicker hides itself for a single
- * branch and is asserted by the branching scenarios.
+ * every assistant reply) and the native BranchPicker; the retired #528 message-level Retry and
+ * the destructive Edit confirmation must not exist. Option A allows the native BranchPicker
+ * wherever the runtime sees sibling messages, so its absence is never asserted here; the
+ * branching scenarios assert its visible Previous/Next controls and sibling count.
  */
 async function expectNativeReplyControls(page: Page, description: string): Promise<void> {
   const layer = stylistLayer(page);
@@ -721,15 +722,6 @@ async function expectNativeReplyControls(page: Page, description: string): Promi
   await expect(
     layer.getByRole('dialog'),
     `${description}: no destructive confirmation Dialog exists in the native layer`,
-  ).toHaveCount(0);
-}
-
-/** Assert the native single-branch surface exposes no BranchPicker alongside the native controls. */
-async function expectSingleBranchReplyControls(page: Page, description: string): Promise<void> {
-  await expectNativeReplyControls(page, description);
-  await expect(
-    page.locator('.aui-branch-picker-root'),
-    `${description}: a single-branch conversation renders no BranchPicker anywhere`,
   ).toHaveCount(0);
 }
 
@@ -774,7 +766,7 @@ async function waitForTerminalRunSettle(page: Page, description: string): Promis
     return await assistantReplyRoot(page, replies.length - 1)
       .getByRole('button', { name: 'Reload', exact: true }).isVisible();
   }, { timeout: AGENT_CARD_WAIT_MS, intervals: [100, 250, 500, 1_000] }).toBe(true);
-  await expectSingleBranchReplyControls(page, description);
+  await expectNativeReplyControls(page, description);
 }
 
 /**
@@ -783,8 +775,9 @@ async function waitForTerminalRunSettle(page: Page, description: string): Promis
  * At rest only the latest assistant reply's action bar is present (Copy, Reload, More). An
  * earlier reply reveals its own Copy and Reload actions while the pointer is over that reply
  * or keyboard focus is inside its focusable message root, and hides them again when the
- * pointer/focus leaves. A single-branch conversation renders no BranchPicker, and no retired
- * #528 Retry control appears in any revealed state.
+ * pointer/focus leaves. The native BranchPicker is allowed wherever the runtime sees sibling
+ * messages (Option A), so it is not asserted absent here; no retired #528 Retry control
+ * appears in any revealed state.
  */
 async function expectDesktopReplyCopyReveal(page: Page, description: string): Promise<void> {
   const readCopyButtons = async (): Promise<readonly number[]> => (
@@ -801,10 +794,6 @@ async function expectDesktopReplyCopyReveal(page: Page, description: string): Pr
     intervals: [100, 250, 500, 1_000],
   }).toEqual(atRest);
   await expectNativeReplyControls(page, `${description} at rest`);
-  await expect(
-    page.locator('.aui-branch-picker-root'),
-    `${description}: a single-branch conversation renders no BranchPicker`,
-  ).toHaveCount(0);
   await expect(
     assistantReplyRoot(page, replyCount - 1).getByRole('button', { name: 'Copy', exact: true }),
     `${description}: the latest reply's Copy action is visible at rest`,
@@ -2585,7 +2574,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       ).toContainText(expectedSummary.message);
       wording.pendingAssistantProse.source = 'official assistant reply that owns the approval gate (rendered DOM), excluding the official gate/task/reasoning';
       wording.pendingAssistantProse.live = await parkedAssistantProse(page, 'The live parked try-on reply');
-      await expectSingleBranchReplyControls(page, 'The live parked try-on reply');
+      await expectNativeReplyControls(page, 'The live parked try-on reply');
       // The approvals row the wire interrupt id named is the run the stream parked: one
       // identity, carried by the wire and the pending-only read, not by a product DOM hook.
       expect(rendered.runId, 'the approvals row names the run the stream started')
@@ -2688,10 +2677,10 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // answer. The rebuilt gate carries no data attribute: its identity is still the wire
       // interrupt id, which the outbound resume below must name.
       //
-      // The #517/#528 summoned layer renders the rebuilt parked reply
-      // as the assistant message that owns the official approval gate. It exposes no #508
-      // pending-reply slot marker, BranchPicker or whole-reply Refresh; the canonical history
-      // read still carries only the prior committed runs.
+      // The summoned layer renders the rebuilt parked reply as the assistant message that
+      // owns the official approval gate. It exposes no #508 pending-reply slot marker or
+      // whole-reply Refresh; the native BranchPicker is allowed (Option A), and the stored
+      // parented-tree read still carries only the prior committed nodes.
       const rebuilt = await renderedStartVtoGate(page, 'The cold rebuild', expectedSummary.message);
       const rebuiltGate = rebuilt.gate;
       await expect(
@@ -2699,7 +2688,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         'the rebuilt parked gate states the exact server-derived selection summary before any decision',
       ).toContainText(expectedSummary.message);
       wording.pendingAssistantProse.rebuilt = await parkedAssistantProse(page, 'The rebuilt parked try-on reply');
-      await expectSingleBranchReplyControls(page, 'The rebuilt parked try-on reply');
+      await expectNativeReplyControls(page, 'The rebuilt parked try-on reply');
       // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
       // every prior run restored from the history read (the active durable run is excluded)
       // followed by this parked run's journal snapshot — not the snapshot alone. The history
@@ -3558,7 +3547,7 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
 
       // The official surface settles to the one committed reply: no open approval control, and
       // the completed start_vto ToolFallback carries the denial result.
-      await expectSingleBranchReplyControls(page, 'The terminal denied reply');
+      await expectNativeReplyControls(page, 'The terminal denied reply');
       await expect.poll(async () => await renderedTopLevelReplyCount(page), {
         timeout: AGENT_CARD_WAIT_MS,
         intervals: [100, 250, 500, 1_000],
@@ -3739,7 +3728,7 @@ test.describe('Stylist chat try-on with no matching clothes explains no match an
         'the no-match turn offers no Allow control').toHaveCount(0);
       await expect(page.getByRole('button', { name: DENY_LABEL, exact: true }),
         'the no-match turn offers no Deny control').toHaveCount(0);
-      await expectSingleBranchReplyControls(page, 'The terminal no-match reply');
+      await expectNativeReplyControls(page, 'The terminal no-match reply');
       await expectNoDangerBanner(page, 'The no-match try-on turn');
 
       // No effect: the Service's own reads and the browser's requests agree no generation, no
@@ -5730,7 +5719,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(live.copyButtons, 'the root reply has exactly one Copy control').toBe(1);
       expect(live.reloadButtons, 'the root reply owns exactly one native Reload control').toBe(1);
       expect(live.moreButtons, 'the native reply action bar exposes its More menu').toBe(1);
-      await expectSingleBranchReplyControls(page, 'The live delegated reply');
+      await expectNativeReplyControls(page, 'The live delegated reply');
       await expectNativeReloadControls(page, 'The live delegated reply');
       expect(live.tasks, 'the one root reply owns the single delegated task card').toHaveLength(1);
       expect(live.imageIds, 'the root wardrobe image belongs to the one root reply').toEqual([primary.imageId]);
@@ -5864,7 +5853,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(reloaded.copyButtons, 'reload keeps one root Copy action bar').toBe(1);
       expect(reloaded.reloadButtons, 'the rebuilt reply owns its native Reload action').toBe(1);
       expect(reloaded.moreButtons, 'the rebuilt reply keeps the native More menu').toBe(1);
-      await expectSingleBranchReplyControls(page, 'The reloaded delegated reply');
+      await expectNativeReplyControls(page, 'The reloaded delegated reply');
       await expectNativeReloadControls(page, 'The reloaded delegated reply');
       expect(reloaded.imageIds, 'reload keeps the root show image on the one reply').toEqual([primary.imageId]);
       const reloadedFigure = await expectRootFigureLoaded(
@@ -6037,7 +6026,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         expect(thirdReplyText, 'the third turn never adopts the earlier child answer').not.toContain(needle);
       }
       await expectDesktopReplyCopyReveal(page, 'The three ordinary turns in the summoned layer');
-      await expectSingleBranchReplyControls(page, 'The three ordinary turns in the summoned layer');
+      await expectNativeReplyControls(page, 'The three ordinary turns in the summoned layer');
       const thirdHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(
         [...new Set(thirdHistory.entries
@@ -6095,7 +6084,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
           && replies[2].text === thirdReplyText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       await expectDesktopReplyCopyReveal(page, 'The reloaded three-reply conversation');
-      await expectSingleBranchReplyControls(page, 'The reloaded three-reply conversation');
+      await expectNativeReplyControls(page, 'The reloaded three-reply conversation');
       const afterFinalReload = await renderedRootReplies(page);
       expect(afterFinalReload, 'reload rebuilds exactly the three ordinary replies in order').toHaveLength(3);
       expect(afterFinalReload[0].imageIds, 'the first delegated reply keeps its root image after the final reload')
@@ -6335,7 +6324,7 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
           { role: 'user', text: WARDROBE_QUESTION },
           { role: 'assistant', text: delegatedReplyText },
         ], 'The successful delegated candidate after the Stop attempt');
-        await expectSingleBranchReplyControls(page, 'The successful delegated candidate after the Stop attempt');
+        await expectNativeReplyControls(page, 'The successful delegated candidate after the Stop attempt');
         await expectNativeReloadControls(page, 'The successful delegated candidate after the Stop attempt');
         await expectNoDangerBanner(page, 'The successful delegated candidate after the Stop attempt');
         conversationThreadId = successThreadId;
@@ -6388,7 +6377,7 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
       expect(oldReply.text.length, 'the ordinary reply has a committed root text').toBeGreaterThan(0);
       expect(oldReply.reloadButtons, 'the first committed ordinary reply exposes its native Reload action').toBe(1);
       expect(oldReply.moreButtons, 'the ordinary reply exposes the native More menu').toBe(1);
-      await expectSingleBranchReplyControls(page, 'The first ordinary reply after Stop');
+      await expectNativeReplyControls(page, 'The first ordinary reply after Stop');
       await expectNativeReloadControls(page, 'The first ordinary reply after Stop');
       const oldReplyText = oldReply.text;
       const oldHistory = await readThreadHistory(page.request, serviceUrl, headers, conversationThreadId);
@@ -6503,7 +6492,7 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
       expect((await renderedRootReplies(page)).map((reply) => reply.text),
         'after reload every committed reply is still visible in order')
         .toEqual([...leadingReplies, oldReplyText, tailReplyText]);
-      await expectSingleBranchReplyControls(page, 'The reloaded replies after the Stop attempt');
+      await expectNativeReplyControls(page, 'The reloaded replies after the Stop attempt');
       await expectNativeReloadControls(page, 'The reloaded replies after the Stop attempt');
       await expectRenderedTranscript(page, [
         { role: 'user', text: WARDROBE_QUESTION },
@@ -6591,24 +6580,58 @@ async function renderedBranchPickers(page: Page): Promise<string[]> {
   )));
 }
 
-/** Assert a BranchPicker exposing `count` sibling branches is rendered. */
+/**
+ * Assert a native BranchPicker exposing at least `count` sibling branches is rendered.
+ *
+ * Option A allows the live runtime to keep its own message segmentation while a run is
+ * active or just settled, so a picker's branch count can be greater than the stored sibling
+ * count the scenario itself created. The scenario only needs proof that the native picker
+ * exposes multiple siblings (the branch-specific navigation below proves reachability);
+ * it does not assume a single-branch thread renders no picker.
+ */
 async function expectBranchPickerCount(page: Page, count: number, description: string): Promise<void> {
   await expect.poll(async () => (await renderedBranchPickers(page))
-    .filter((text) => text.includes(`${count} / ${count}`)).length, {
+    .filter((text) => {
+      const match = /(\d+)\s*\/\s*(\d+)/.exec(text);
+      if (match === null) return false;
+      const current = Number(match[1]);
+      const total = Number(match[2]);
+      return current >= 1 && current <= total && total >= count;
+    }).length, {
     timeout: NATIVE_TREE_UI_WAIT_MS,
     intervals: [250, 500, 1_000],
-    message: `${description}: a BranchPicker must show ${count} sibling branches`,
+    message: `${description}: a native BranchPicker must expose at least ${count} sibling branches`,
   }).toBeGreaterThanOrEqual(1);
 }
 
-/** Click the official BranchPicker Previous/Next on the first rendered picker. */
+/**
+ * Click the first enabled official BranchPicker Previous/Next control.
+ *
+ * Option A may render more than one native picker (including pickers whose boundary
+ * direction is disabled or whose message has only one branch), so the scenario targets the
+ * enabled control rather than assuming the first root in DOM order is the branch point.
+ */
 async function clickBranch(page: Page, name: 'Previous' | 'Next'): Promise<void> {
-  const picker = page.locator('.aui-branch-picker-root').first();
-  const button = picker.getByRole('button', { name, exact: true });
-  await expect(button, `the BranchPicker exposes an enabled ${name} control`).toBeEnabled({
+  const buttons = page.locator('.aui-branch-picker-root').getByRole('button', { name, exact: true });
+  await expect.poll(async () => {
+    const count = await buttons.count();
+    for (let index = 0; index < count; index += 1) {
+      if (await buttons.nth(index).isEnabled()) return true;
+    }
+    return false;
+  }, {
     timeout: NATIVE_TREE_UI_WAIT_MS,
-  });
-  await button.click();
+    intervals: [250, 500, 1_000],
+    message: `the BranchPicker exposes an enabled ${name} control`,
+  }).toBe(true);
+  const count = await buttons.count();
+  for (let index = 0; index < count; index += 1) {
+    if (await buttons.nth(index).isEnabled()) {
+      await buttons.nth(index).click();
+      return;
+    }
+  }
+  throw new Error(`the BranchPicker has no enabled ${name} control after the wait`);
 }
 
 /** The wire events of one terminal run's public journal page. */
@@ -6787,8 +6810,6 @@ test.describe('Native Edit creates a user sibling branch and retains the old tra
         { role: 'assistant', text: secondReplyText },
       ], 'The two-turn native transcript before Edit');
       await expectNativeReplyControls(page, 'The two-turn native transcript before Edit');
-      await expect(page.locator('.aui-branch-picker-root'),
-        'a linear two-turn transcript renders no BranchPicker').toHaveCount(0);
 
       // ---- Edit the first user prompt: the native composer appends a root sibling. -------------
       const userRoots = page.locator('[data-slot="aui_user-message-root"][data-role="user"]');
@@ -7023,8 +7044,6 @@ test.describe('Native Reload creates assistant sibling branches and restores the
         { role: 'assistant', text: secondReplyText },
       ], 'The two-reply native transcript before native Reload');
       await expectNativeReloadControls(page, 'Both replies offer their own native Reload action');
-      await expect(page.locator('.aui-branch-picker-root'),
-        'the linear two-reply transcript renders no BranchPicker').toHaveCount(0);
 
       // ---- Native Reload on the newest reply: a sibling assistant under the same parent user. ---
       const newestRoot = assistantReplyRoot(page, 1);

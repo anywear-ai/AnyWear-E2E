@@ -23,10 +23,12 @@ import {
  * The Client and the Agent stay black boxes. Every fact below is read from one of three
  * published surfaces: the AG-UI events the Agent wrote to the run's journal (also the live
  * stream), the official assistant-ui DOM the summoned layer's Thread renders (through its
- * public `data-slot` hooks and accessible names), and the conversation-wide canonical history
- * read. The #517/#528 summoned layer renders the single-branch transcript with earlier-user
- * Edit and newest-only Retry, and no BranchPicker, arbitrary Refresh/Reload or Export; the DOM
- * readers here count only the assistant message roots the session transcript actually renders.
+ * public `data-slot` hooks and accessible names), and the stored parented tree read. The #517
+ * summoned layer now renders the #549 Option A native thread-tree transcript: official Edit
+ * and native Reload controls, with the native BranchPicker allowed wherever the runtime sees
+ * sibling messages. The retired #528 newest-only Retry and destructive Edit are not expected.
+ * The DOM readers here count only the assistant message roots the session transcript actually
+ * renders.
  *
  * The focus is the ownership boundary that #509 introduced: one root-owned task call, one
  * attributed child run, one transport-only task result, and a task card whose nested transcript
