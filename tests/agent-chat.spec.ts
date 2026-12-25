@@ -2691,15 +2691,19 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       await expectNativeReplyControls(page, 'The rebuilt parked try-on reply');
       // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
       // every prior run restored from the history read (the active durable run is excluded)
-      // followed by this parked run's journal snapshot — not the snapshot alone. The history
+      // followed by this parked run's journal replay — not the snapshot alone. The history
       // read returns one assistant entry per committed root step, but #509's approved same-run
       // coalescing renders a prior run's steps as ONE committed root; expectedAssistantTranscript
       // therefore combines same-run prior entries (rendered text in order + ordered tool names)
-      // into one prior signature per run, while the parked snapshot keeps its own message
-      // signatures. Compare the ordered rendered assistant transcript by render-normalized text
-      // and ordered tool-call names: the earlier wardrobe reply and the current start_vto
-      // message have distinct signatures; a duplicate, either omission, reordering or content/
-      // tool substitution fails this exact ordered-list comparison.
+      // into one prior signature per run. The parked snapshot supplies the current text
+      // signature while its complete ordered root tool names come from the replayed journal's
+      // TOOL_CALL_START frames: the last MESSAGES_SNAPSHOT describes only the final gate step and
+      // omits a completed non-gate call in the same native reply (for example list_tryon_candidates
+      // before start_vto). The rendered comparator first opens every collapsed top-level native
+      // ToolGroup, because a collapsed group does not mount its ToolFallback trigger label.
+      // Compare the ordered rendered assistant transcript by render-normalized text and ordered
+      // tool-call names: a duplicate, either omission, reordering or content/tool substitution
+      // fails this exact ordered-list comparison.
       const conversationHistory = await readThreadHistory(
         page.request,
         serviceUrl,

@@ -1110,7 +1110,10 @@ export interface AssistantTranscriptMessage {
 export interface ExpectedAssistantTranscript {
   /** One coalesced committed root per prior run, restored by the conversation-wide history read. */
   readonly prior: readonly AssistantTranscriptMessage[];
-  /** Assistant messages of the active parked run from its journal's last snapshot. */
+  /**
+   * Assistant messages of the active parked run: text from its journal's last snapshot and
+   * (for the single current reply) complete ordered root tool names from the replayed journal.
+   */
   readonly current: readonly AssistantTranscriptMessage[];
   /** The complete ordered transcript: prior runs followed by the active run. */
   readonly ordered: readonly AssistantTranscriptMessage[];
@@ -1203,6 +1206,33 @@ function assistantTranscriptOfMessage(message: unknown, where: string): Assistan
 }
 
 /**
+ * The root-scope tool names a parked run's replayed journal carries, in seq order.
+ *
+ * A parked run's last `MESSAGES_SNAPSHOT` describes the pending assistant message's final
+ * step only (for example the gate's `start_vto`); a root tool call that completed earlier in
+ * the same native reply (for example `list_tryon_candidates`) is present only in the
+ * replayed `TOOL_CALL_START` frames. The journal is therefore the authority for the current
+ * reply's complete ordered tool names. Child-scoped frames are excluded by their
+ * `subagentRunId`, exactly like the adopted-wire identity reader.
+ */
+export function replayedToolCallNamesOf(events: readonly AguiEvent[]): string[] {
+  const names: string[] = [];
+  for (const event of events) {
+    if (event.type !== 'TOOL_CALL_START') continue;
+    const subagentRunId = event.payload.subagentRunId;
+    if (typeof subagentRunId === 'string' && subagentRunId.length > 0) continue;
+    const name = textOf(event.payload.toolCallName);
+    if (name === undefined) {
+      throw new AgentWireFailure(
+        `The replayed run journal has a root TOOL_CALL_START at seq ${event.seq} without a toolCallName`,
+      );
+    }
+    names.push(name);
+  }
+  return names;
+}
+
+/**
  * Build the complete expected assistant transcript for a cold rebuild during a park.
  *
  * The conversation-history read returns one assistant message per committed root step of
@@ -1218,8 +1248,10 @@ function assistantTranscriptOfMessage(message: unknown, where: string): Assistan
  * assistant record carrying the standard optional `subagentRunId` is not a root reply
  * message and is skipped as well — no product-specific scope field is invented here.
  *
- * The active parked run's snapshot messages are kept as separate signatures in snapshot
- * order (the parked snapshot is the one pending reply, not canonical history per-step rows).
+ * The active parked run's snapshot messages are kept as separate text signatures in snapshot
+ * order. The last snapshot is the pending reply's final step; its root tool calls are taken
+ * from the replayed journal instead, because a completed non-gate tool call earlier in the
+ * same native reply is absent from that snapshot (but is rendered in the reply's tool group).
  * Each signature carries normalized text plus ordered tool names, so the earlier completed
  * reply and the current tool-only gated reply have distinct identities. Comparing the
  * ordered array rejects a duplicate of any root, either omission, reordering and text or
@@ -1264,7 +1296,38 @@ export function expectedAssistantTranscript(input: {
     const id = typeof message.id === 'string' ? message.id : '(no id)';
     current.push(assistantTranscriptOfMessage(message, `Parked snapshot assistant message ${id} (index ${index})`));
   }
+  const replayedToolCalls = replayedToolCallNamesOf(input.parkedEvents);
+  if (replayedToolCalls.length > 0 && current.length === 1) {
+    // The single parked assistant signature owns the one native current reply (the runtime
+    // joins adjacent assistant messages). Replace its snapshot-only tool list rather than
+    // unioning, so the replayed order and completeness remain exact assertions.
+    current[0] = { ...current[0], toolCalls: replayedToolCalls };
+  }
   return { prior, current, ordered: [...prior, ...current] };
+}
+
+/**
+ * Expand every collapsed top-level native tool group before reading the rendered transcript.
+ *
+ * The native ToolGroup is a Collapsible: until its official trigger opens, the ToolFallback
+ * children (and their trigger labels naming the tool) are not mounted. The transcript reader
+ * opens those top-level groups to compare against the authoritative visible expanded state.
+ * A task card owns a nested child transcript, so its own tool groups are never expanded here.
+ */
+async function expandCollapsedTranscriptToolGroups(page: Page): Promise<void> {
+  await expect.poll(async () => await page.evaluate(() => {
+    const triggers = Array.from(document.querySelectorAll(
+      '[data-slot="aui_assistant-message-content"] [data-slot="tool-group-trigger"][aria-expanded="false"]',
+    )).filter((trigger) => trigger.closest('[data-slot="stylist-task"]') === null);
+    for (const trigger of triggers) {
+      if (trigger instanceof HTMLElement) trigger.click();
+    }
+    return triggers.length;
+  }), {
+    timeout: AGENT_CARD_WAIT_MS,
+    intervals: [100, 250, 500, 1_000],
+    message: 'a collapsed top-level native tool group must open so its ToolFallback trigger label is readable',
+  }).toBe(0);
 }
 
 /**
@@ -1282,11 +1345,12 @@ export function expectedAssistantTranscript(input: {
  *
  * Prose comes only from the official Markdown renderer's `.aui-md` wrappers via the browser's
  * rendered `innerText`, so paragraph/emphasis markup follows the display output. Tool identity
- * comes from the official `ToolFallback` trigger's `<b>` name, which is the tool name the
- * snapshot carries (`Waiting on tool: start_vto` before approval and `Used tool: start_vto`
- * after it). No product test hook supplies a message id.
+ * comes from the official `ToolFallback` trigger's `<b>` name after opening every collapsed
+ * top-level native ToolGroup (a collapsed group does not mount that label); labels inside a
+ * task card's nested child transcript are excluded. No product test hook supplies a message id.
  */
 export async function renderedAssistantTranscript(page: Page): Promise<readonly AssistantTranscriptMessage[]> {
+  await expandCollapsedTranscriptToolGroups(page);
   const raw = await page.locator(
     `[data-slot="aui_assistant-message-root"][data-role="assistant"], ${PENDING_ASSISTANT_REPLY_SLOT}`,
   ).evaluateAll((roots) => roots.map((root) => {
@@ -1299,7 +1363,10 @@ export async function renderedAssistantTranscript(page: Page): Promise<readonly 
     )).join('\n');
     const toolCalls = Array.from(
       content.querySelectorAll('[data-slot="tool-fallback-trigger-label"] b'),
-    ).map((node) => (node.textContent ?? '').trim()).filter((name) => name.length > 0);
+    )
+      .filter((node) => node.closest('[data-slot="stylist-task"]') === null)
+      .map((node) => (node.textContent ?? '').trim())
+      .filter((name) => name.length > 0);
     return { text, toolCalls };
   }));
   return raw.map((message) => ({

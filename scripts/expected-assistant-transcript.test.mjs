@@ -142,6 +142,74 @@ test('current parked snapshot messages keep their per-message signatures after t
   assert.deepEqual(transcript.ordered, [...transcript.prior, ...transcript.current]);
 });
 
+test('the current parked tool order comes from replayed root TOOL_CALL_START events, not only the last snapshot', () => {
+  const snapshot = [
+    assistant('snap-tool', '', {
+      toolCalls: [{
+        id: 'call-start',
+        type: 'function',
+        function: { name: 'start_vto', arguments: '{}' },
+      }],
+    }),
+  ];
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [entry(RUN_A, assistant('history:run-a:1', 'Prior reply.'))],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [
+      {
+        seq: 118016,
+        type: 'TOOL_CALL_START',
+        payload: { toolCallId: 'call-list', toolCallName: 'list_tryon_candidates' },
+      },
+      {
+        seq: 118022,
+        type: 'TOOL_CALL_START',
+        payload: { toolCallId: 'call-start', toolCallName: 'start_vto' },
+      },
+      ...parkedSnapshot(snapshot),
+    ],
+  });
+  assert.deepEqual(transcript.current, [{
+    text: '',
+    toolCalls: ['list_tryon_candidates', 'start_vto'],
+  }]);
+  assert.deepEqual(transcript.ordered, [
+    { text: 'Prior reply.', toolCalls: [] },
+    { text: '', toolCalls: ['list_tryon_candidates', 'start_vto'] },
+  ]);
+});
+
+test('a child-scoped TOOL_CALL_START is excluded from the current parked root tool order', () => {
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: [
+      {
+        seq: 1,
+        type: 'TOOL_CALL_START',
+        payload: {
+          toolCallId: 'child-call',
+          toolCallName: 'query_wardrobe',
+          subagentRunId: 'child-run',
+        },
+      },
+      {
+        seq: 2,
+        type: 'TOOL_CALL_START',
+        payload: { toolCallId: 'root-call', toolCallName: 'start_vto' },
+      },
+      ...parkedSnapshot([assistant('snap-tool', '', {
+        toolCalls: [{
+          id: 'root-call',
+          type: 'function',
+          function: { name: 'start_vto', arguments: '{}' },
+        }],
+      })]),
+    ],
+  });
+  assert.deepEqual(transcript.current[0].toolCalls, ['start_vto']);
+});
+
 test('the exact ordered transcript still distinguishes omissions, duplicates, reorders and substitutions', () => {
   const transcript = expectedAssistantTranscript({
     historyEntries: [
