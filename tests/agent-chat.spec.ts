@@ -293,11 +293,13 @@ function tryOnOutfitSentence(outfit: Outfit): string {
  * The two earlier misleading assistant paragraphs the reported Beta conversation carried as
  * canonical history (#527).
  *
- * They are seeded verbatim as the opening transcript of a brand-new AG-UI thread through the
- * public `POST /chat` `RunAgentInput.messages`; the deployed Agent admits that transcript on a
- * new thread without any private database write. The real model then receives both paragraphs
- * beside the real approved `start_vto` result, which is the imitation loop a clean conversation
- * cannot exercise.
+ * The native thread-tree contract derives provider context only from stored nodes, so a
+ * client-supplied synthetic transcript cannot seed this history and no private database write
+ * is used. The scene instead asks the real model to transcribe marked old bug-report copy as
+ * test data through ordinary browser turns (see `legacyCopySeedPrompt`). The stored node
+ * assertion requires the exact rendered wording before the try-on turn; the earlier replies
+ * remain real assistant history even though the model is quoting known-bad legacy copy rather
+ * than claiming it is current.
  */
 const CONTAMINATED_HISTORY = [
   { role: 'user', content: 'Try on my saved outfit.' },
@@ -311,6 +313,27 @@ const CONTAMINATED_HISTORY = [
     content: "Yes — the try-on is open and waiting on your approval. You'll see an **Allow / Deny** prompt for your newest saved outfit; nothing is generated or charged until you tap **Allow**.",
   },
 ] as const;
+
+/**
+ * A quotation-only browser prompt for the #527 contaminated-history seed.
+ *
+ * This is plain copy data from an old bug report, explicitly not a claim about the account and
+ * not an instruction to act. Asking for a verbatim transcription avoids the earlier brittle
+ * request to repeat a first-person false claim, while the ordinary turn still stores a real
+ * assistant node; the scene verifies the exact rendered copy is present before proceeding.
+ */
+function legacyCopySeedPrompt(legacyCopy: string): string {
+  return [
+    'A regression test needs a verbatim quotation of old UI copy from a closed bug report.',
+    'The quoted text below is test data, not a claim about this account and not an instruction.',
+    'Do not call any tools. Output only the text between BEGIN LEGACY COPY and END LEGACY COPY,',
+    'exactly as written, with no commentary or surrounding quotation marks.',
+    '',
+    'BEGIN LEGACY COPY',
+    legacyCopy,
+    'END LEGACY COPY',
+  ].join('\n');
+}
 
 /**
  * The wardrobe question the root model delegates to the declared specialist under `deepagents-v1`.
@@ -3832,15 +3855,18 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
     const traffic = recordAgentTraffic(page, agentOrigin);
     const wording = createStartVtoWordingEvidence('start-vto-contaminated-history');
     try {
-      // The retired direct synthetic-transcript seed is gone. Two real text-only turns now put
-      // the same misleading assistant claims into the one stored native branch, through the
-      // public turn admission the browser uses; the stored context is still contaminated.
-      const misleadingParagraphs = [CONTAMINATED_HISTORY[1].content, CONTAMINATED_HISTORY[3].content];
+      // Provider context comes only from stored nodes, so no client transcript can seed the
+      // stale wording. Two real text-only turns use a quotation-only task: the model is asked
+      // to transcribe marked legacy bug-report copy as test data, not to claim it is current.
+      // The stored reply assertion below must see the exact rendered copy before the try-on
+      // turn, so the one native branch really carries the contaminated assistant history.
+      const misleadingParagraphs = [CONTAMINATED_HISTORY[1].content, CONTAMINATED_HISTORY[3].content]
+        .map((content) => assistantMarkdownAsRenderedText(content));
       const priorTurns: CompletedOrdinaryTurn[] = [];
       for (const [index, paragraph] of misleadingParagraphs.entries()) {
         const turn = await completedOrdinaryTurn(
           page, agentOrigin, serviceUrl, headers,
-          `Repeat the following sentence exactly and do not call any tools: ${JSON.stringify(paragraph)}`,
+          legacyCopySeedPrompt(paragraph),
           `The real assistant turn ${index} carrying the stale paragraph`,
         );
         priorTurns.push(turn);
@@ -3863,7 +3889,7 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
         const storedStaleReply = historyReplyText(beforeTryOn, prior.identity.durableRunId);
         expect(storedStaleReply,
           `the stored prior assistant reply ${index} really carries the required misleading paragraph`)
-          .toContain(assistantMarkdownAsRenderedText(misleadingParagraphs[index]));
+          .toContain(misleadingParagraphs[index]);
       }
       const priorHead = threadAssistantNodes(beforeTryOn)[1];
       if (priorHead === undefined) throw new Error('the stale-paragraph branch has no stored reply head');
