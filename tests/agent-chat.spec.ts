@@ -66,6 +66,7 @@ import {
   agentOriginOf,
   agentResponseMatcher,
   agentURLOf,
+  assistantMarkdownAsRenderedText,
   assertAgentHealthy,
   attemptOfRunId,
   chatStreamOf,
@@ -723,6 +724,15 @@ async function expectNativeReplyControls(page: Page, description: string): Promi
   ).toHaveCount(0);
 }
 
+/** Assert the native single-branch surface exposes no BranchPicker alongside the native controls. */
+async function expectSingleBranchReplyControls(page: Page, description: string): Promise<void> {
+  await expectNativeReplyControls(page, description);
+  await expect(
+    page.locator('.aui-branch-picker-root'),
+    `${description}: a single-branch conversation renders no BranchPicker anywhere`,
+  ).toHaveCount(0);
+}
+
 /**
  * Assert every committed assistant reply owns its native Reload action.
  *
@@ -764,7 +774,7 @@ async function waitForTerminalRunSettle(page: Page, description: string): Promis
     return await assistantReplyRoot(page, replies.length - 1)
       .getByRole('button', { name: 'Reload', exact: true }).isVisible();
   }, { timeout: AGENT_CARD_WAIT_MS, intervals: [100, 250, 500, 1_000] }).toBe(true);
-  await expectNativeReplyControls(page, description);
+  await expectSingleBranchReplyControls(page, description);
 }
 
 /**
@@ -2575,7 +2585,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       ).toContainText(expectedSummary.message);
       wording.pendingAssistantProse.source = 'official assistant reply that owns the approval gate (rendered DOM), excluding the official gate/task/reasoning';
       wording.pendingAssistantProse.live = await parkedAssistantProse(page, 'The live parked try-on reply');
-      await expectNativeReplyControls(page, 'The live parked try-on reply');
+      await expectSingleBranchReplyControls(page, 'The live parked try-on reply');
       // The approvals row the wire interrupt id named is the run the stream parked: one
       // identity, carried by the wire and the pending-only read, not by a product DOM hook.
       expect(rendered.runId, 'the approvals row names the run the stream started')
@@ -2689,7 +2699,7 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
         'the rebuilt parked gate states the exact server-derived selection summary before any decision',
       ).toContainText(expectedSummary.message);
       wording.pendingAssistantProse.rebuilt = await parkedAssistantProse(page, 'The rebuilt parked try-on reply');
-      await expectNativeReplyControls(page, 'The rebuilt parked try-on reply');
+      await expectSingleBranchReplyControls(page, 'The rebuilt parked try-on reply');
       // #505/#509: after #500's conversation-wide history decision the rebuilt transcript is
       // every prior run restored from the history read (the active durable run is excluded)
       // followed by this parked run's journal snapshot — not the snapshot alone. The history
@@ -2853,6 +2863,25 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // balanced `wardrobe_scout` pair from a permitted lookup before `start_vto`; they must
       // balance their subagent facts and leave none open at their terminators.
       expectClosedSubagentsBalanced(terminalRuns, 'The try-on run');
+      // The stored parented tree is the durable authority for the approved turn.
+      const afterApprovalTree = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+      expect(afterApprovalTree.nodes.slice(0, parkedTree.nodes.length),
+        'the parked nodes stay byte-identical after the approved continuation').toEqual(parkedTree.nodes);
+      expect(afterApprovalTree.nodes, 'the approved turn appends exactly one adopted-wire assistant node')
+        .toHaveLength(parkedTree.nodes.length + 1);
+      const approvalUserNode = threadNodeOfRun(afterApprovalTree, rendered.runId, 'user');
+      if (approvalUserNode === undefined) throw new Error('the approved turn has no stored user node');
+      const approvalAssistantNode = expectAdoptedAssistantNode(
+        afterApprovalTree, rendered.runId, terminalEvents, approvalUserNode.nodeId,
+        'The approved try-on assistant node',
+      );
+      expect(afterApprovalTree.headId, 'the stored adopted-wire assistant node is the server-default head')
+        .toBe(approvalAssistantNode.nodeId);
+      expect(afterApprovalTree.snapshotOrdinal, 'snapshot_ordinal is the highest stored ordinal')
+        .toBe(approvalAssistantNode.ordinal);
+      expect(afterApprovalTree.resume, 'no active run remains after the terminal approval reply').toBeNull();
       // Proof 2c: nothing ever posted to the deleted decision route, and it answers 404.
       expect(
         traffic.requests.filter((request) => request.method === 'POST' && request.path.startsWith('/chat/approvals/')),
@@ -3247,6 +3276,22 @@ test.describe('Stylist chat records a refused tool call with no effect @regressi
       // terminators. The real specialist invocation is proved on the approval scene's wardrobe
       // turn, not here.
       expectClosedSubagentsBalanced(terminalRuns, 'The refused try-on run');
+      const refusedTree = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+      expect(threadUserNodes(refusedTree), 'the refused try-on turn stores its one admitted user node')
+        .toHaveLength(1);
+      const refusedUserNode = threadNodeOfRun(refusedTree, rendered.runId, 'user');
+      if (refusedUserNode === undefined) throw new Error('the refused try-on turn has no stored user node');
+      const refusedAssistantNode = expectAdoptedAssistantNode(
+        refusedTree, rendered.runId, terminalEvents, refusedUserNode.nodeId,
+        'The refused tool-call assistant node',
+      );
+      expect(refusedTree.headId, 'the adopted-wire refused reply is the server-default head')
+        .toBe(refusedAssistantNode.nodeId);
+      expect(refusedTree.snapshotOrdinal, 'snapshot_ordinal is the highest stored ordinal')
+        .toBe(refusedAssistantNode.ordinal);
+      expect(refusedTree.resume, 'no active run remains after the refused tool-call reply').toBeNull();
 
       // The tool error must be the deployed Service's own answer, not the Agent's own pre-gate
       // validation or a legacy newest-Outfit resolver: the selection was validated and frozen
@@ -3470,6 +3515,22 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
       expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'), 'the denial is not a failed stream')
         .toHaveLength(0);
       expectClosedSubagentsBalanced(terminalRuns, 'The denied try-on run');
+      const deniedTree = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+      expect(threadUserNodes(deniedTree), 'the denied try-on turn stores its one admitted user node')
+        .toHaveLength(1);
+      const deniedUserNode = threadNodeOfRun(deniedTree, rendered.runId, 'user');
+      if (deniedUserNode === undefined) throw new Error('the denied try-on turn has no stored user node');
+      const deniedAssistantNode = expectAdoptedAssistantNode(
+        deniedTree, rendered.runId, terminalEvents, deniedUserNode.nodeId,
+        'The denied try-on assistant node',
+      );
+      expect(deniedTree.headId, 'the adopted-wire denied reply is the server-default head')
+        .toBe(deniedAssistantNode.nodeId);
+      expect(deniedTree.snapshotOrdinal, 'snapshot_ordinal is the highest stored ordinal')
+        .toBe(deniedAssistantNode.ordinal);
+      expect(deniedTree.resume, 'no active run remains after the denied tool-error reply').toBeNull();
       const deniedResults = terminalEvents.filter((event) => (
         event.type === 'TOOL_CALL_RESULT' && event.payload.toolCallId === interrupt.toolCallId
       ));
@@ -3497,7 +3558,7 @@ test.describe('Stylist chat Deny starts no try-on and captures the reply for Acc
 
       // The official surface settles to the one committed reply: no open approval control, and
       // the completed start_vto ToolFallback carries the denial result.
-      await expectNativeReplyControls(page, 'The terminal denied reply');
+      await expectSingleBranchReplyControls(page, 'The terminal denied reply');
       await expect.poll(async () => await renderedTopLevelReplyCount(page), {
         timeout: AGENT_CARD_WAIT_MS,
         intervals: [100, 250, 500, 1_000],
@@ -3631,6 +3692,29 @@ test.describe('Stylist chat try-on with no matching clothes explains no match an
       const terminalRuns = protocolRunsOf(identity.durableRunId, terminalEvents);
       expect(terminalRuns, 'the no-match turn is one protocol run').toHaveLength(1);
       expectClosedSubagentsBalanced(terminalRuns, 'The no-match try-on run');
+      const noMatchTree = await readThreadHistory(
+        page.request, serviceUrl, headers, identity.threadId,
+      );
+      expect(threadUserNodes(noMatchTree), 'the no-match turn stores its one admitted user node')
+        .toHaveLength(1);
+      const noMatchUserNode = threadNodeOfRun(noMatchTree, identity.durableRunId, 'user');
+      if (noMatchUserNode === undefined) throw new Error('the no-match turn has no stored user node');
+      if (adoptedAssistantWireIdOf(terminalEvents) === undefined) {
+        expect(threadAssistantNodes(noMatchTree),
+          'a terminal no-wire reply creates no assistant node').toHaveLength(0);
+        expect(noMatchTree.headId, 'the admitted user node remains the highest stored node')
+          .toBe(noMatchUserNode.nodeId);
+      } else {
+        const noMatchAssistantNode = expectAdoptedAssistantNode(
+          noMatchTree, identity.durableRunId, terminalEvents, noMatchUserNode.nodeId,
+          'The no-match reply assistant node',
+        );
+        expect(noMatchTree.headId, 'the adopted-wire no-match reply is the server-default head')
+          .toBe(noMatchAssistantNode.nodeId);
+        expect(noMatchTree.snapshotOrdinal, 'snapshot_ordinal is the highest stored ordinal')
+          .toBe(noMatchAssistantNode.ordinal);
+      }
+      expect(noMatchTree.resume, 'no active run remains after the no-match reply').toBeNull();
       expect(terminalEvents.filter((event) => event.type === 'RUN_ERROR'),
         'the no-match reply commits no RUN_ERROR').toEqual([]);
       expect(await readPendingApprovals(page.request, serviceUrl, headers),
@@ -3655,7 +3739,7 @@ test.describe('Stylist chat try-on with no matching clothes explains no match an
         'the no-match turn offers no Allow control').toHaveCount(0);
       await expect(page.getByRole('button', { name: DENY_LABEL, exact: true }),
         'the no-match turn offers no Deny control').toHaveCount(0);
-      await expectNativeReplyControls(page, 'The terminal no-match reply');
+      await expectSingleBranchReplyControls(page, 'The terminal no-match reply');
       await expectNoDangerBanner(page, 'The no-match try-on turn');
 
       // No effect: the Service's own reads and the browser's requests agree no generation, no
@@ -3738,7 +3822,7 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
       const beforeTryOn = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(threadUserNodes(beforeTryOn), 'the tree stores both user turns').toHaveLength(2);
       expect(threadAssistantNodes(beforeTryOn), 'the tree stores both real assistant replies').toHaveLength(2);
-      for (const prior of priorTurns) {
+      for (const [index, prior] of priorTurns.entries()) {
         const priorPage = await readAgentRunPage(
           page.request, serviceUrl, prior.identity.durableRunId, headers, 0,
         );
@@ -3748,6 +3832,10 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
           beforeTryOn, prior.identity.durableRunId, wireEventsOf(priorPage), userNode.nodeId,
           'A prior stale-paragraph reply',
         );
+        const storedStaleReply = historyReplyText(beforeTryOn, prior.identity.durableRunId);
+        expect(storedStaleReply,
+          `the stored prior assistant reply ${index} really carries the required misleading paragraph`)
+          .toContain(assistantMarkdownAsRenderedText(misleadingParagraphs[index]));
       }
       const priorHead = threadAssistantNodes(beforeTryOn)[1];
       if (priorHead === undefined) throw new Error('the stale-paragraph branch has no stored reply head');
@@ -5438,6 +5526,7 @@ function expectAdoptedAssistantNode(
   events: readonly AguiEvent[],
   parentId: string,
   description: string,
+  expectedStatus: Readonly<Record<string, unknown>> = { type: 'complete', reason: 'unknown' },
 ): ThreadTreeNode {
   const node = threadNodeOfRun(history, runId, 'assistant');
   if (node === undefined) {
@@ -5451,6 +5540,8 @@ function expectAdoptedAssistantNode(
     .not.toMatch(/^(history:|reply:)/);
   expect(node.parentId, `${description}: the assistant node is parented to the turn's stored user node`)
     .toBe(parentId);
+  expect(node.payload.status, `${description}: the stored assistant node carries the run's terminal status`)
+    .toEqual(expectedStatus);
   return node;
 }
 
@@ -5639,7 +5730,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(live.copyButtons, 'the root reply has exactly one Copy control').toBe(1);
       expect(live.reloadButtons, 'the root reply owns exactly one native Reload control').toBe(1);
       expect(live.moreButtons, 'the native reply action bar exposes its More menu').toBe(1);
-      await expectNativeReplyControls(page, 'The live delegated reply');
+      await expectSingleBranchReplyControls(page, 'The live delegated reply');
       await expectNativeReloadControls(page, 'The live delegated reply');
       expect(live.tasks, 'the one root reply owns the single delegated task card').toHaveLength(1);
       expect(live.imageIds, 'the root wardrobe image belongs to the one root reply').toEqual([primary.imageId]);
@@ -5773,7 +5864,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(reloaded.copyButtons, 'reload keeps one root Copy action bar').toBe(1);
       expect(reloaded.reloadButtons, 'the rebuilt reply owns its native Reload action').toBe(1);
       expect(reloaded.moreButtons, 'the rebuilt reply keeps the native More menu').toBe(1);
-      await expectNativeReplyControls(page, 'The reloaded delegated reply');
+      await expectSingleBranchReplyControls(page, 'The reloaded delegated reply');
       await expectNativeReloadControls(page, 'The reloaded delegated reply');
       expect(reloaded.imageIds, 'reload keeps the root show image on the one reply').toEqual([primary.imageId]);
       const reloadedFigure = await expectRootFigureLoaded(
@@ -5946,7 +6037,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         expect(thirdReplyText, 'the third turn never adopts the earlier child answer').not.toContain(needle);
       }
       await expectDesktopReplyCopyReveal(page, 'The three ordinary turns in the summoned layer');
-      await expectNativeReplyControls(page, 'The three ordinary turns in the summoned layer');
+      await expectSingleBranchReplyControls(page, 'The three ordinary turns in the summoned layer');
       const thirdHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(
         [...new Set(thirdHistory.entries
@@ -5962,6 +6053,37 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
         .toBe(thirdReplyText);
       expect(historyUserTexts(thirdHistory), 'Option B carries all three prompts once in canonical order')
         .toEqual([DELEGATED_SHOW_PROMPT, DELEGATED_PLAIN_FOLLOW_UP, DELEGATED_TAIL_PROMPT]);
+      expect(thirdHistory.nodes, 'the three delegated turns store one linear six-node tree')
+        .toHaveLength(6);
+      expect(thirdHistory.nodes.map((node) => node.kind),
+        'the three delegated turns alternate user and assistant nodes')
+        .toEqual(['user', 'assistant', 'user', 'assistant', 'user', 'assistant']);
+      const treeFirstUser = threadNodeOfRun(thirdHistory, firstRunId, 'user');
+      const treeFollowUser = threadNodeOfRun(thirdHistory, followRunId, 'user');
+      const treeThirdUser = threadNodeOfRun(thirdHistory, thirdRunId, 'user');
+      if (treeFirstUser === undefined || treeFollowUser === undefined || treeThirdUser === undefined) {
+        throw new Error('a delegated turn has no stored user node');
+      }
+      const treeFirstReply = expectAdoptedAssistantNode(
+        thirdHistory, firstRunId, firstEvents, treeFirstUser.nodeId,
+        'The delegated root assistant node',
+      );
+      const treeFollowReply = expectAdoptedAssistantNode(
+        thirdHistory, followRunId, followEvents, treeFollowUser.nodeId,
+        'The first delegated follow-up assistant node',
+      );
+      const treeThirdReply = expectAdoptedAssistantNode(
+        thirdHistory, thirdRunId, wireEventsOf(thirdPage), treeThirdUser.nodeId,
+        'The second delegated follow-up assistant node',
+      );
+      expect(treeFollowUser.parentId, 'the first follow-up user node is parented to the delegated reply')
+        .toBe(treeFirstReply.nodeId);
+      expect(treeThirdUser.parentId, 'the second follow-up user node is parented to the prior follow-up reply')
+        .toBe(treeFollowReply.nodeId);
+      expect(thirdHistory.headId, 'the third delegated reply assistant node is the default head')
+        .toBe(treeThirdReply.nodeId);
+      expect(thirdHistory.snapshotOrdinal, 'the three-turn tree snapshot ordinal is the sixth ordinal').toBe('6');
+      expect(thirdHistory.resume, 'no active run remains after the third delegated turn').toBeNull();
 
       // ---- A final reload rebuilds all three ordinary replies from the conversation history. ----
       await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
@@ -5973,7 +6095,7 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
           && replies[2].text === thirdReplyText;
       }, { timeout: DELEGATED_UI_WAIT_MS, intervals: [250, 500, 1_000] }).toBe(true);
       await expectDesktopReplyCopyReveal(page, 'The reloaded three-reply conversation');
-      await expectNativeReplyControls(page, 'The reloaded three-reply conversation');
+      await expectSingleBranchReplyControls(page, 'The reloaded three-reply conversation');
       const afterFinalReload = await renderedRootReplies(page);
       expect(afterFinalReload, 'reload rebuilds exactly the three ordinary replies in order').toHaveLength(3);
       expect(afterFinalReload[0].imageIds, 'the first delegated reply keeps its root image after the final reload')
@@ -6046,6 +6168,7 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
       const stoppedRunId = stopDecision.runId;
       let conversationThreadId: string;
       const leadingReplies: string[] = [];
+      let afterStopTree: ThreadHistory | undefined;
       if (stopDecision.kind === 'cancelled') {
         const cancelledPage = await waitForAgentRunPage(
           page.request,
@@ -6096,32 +6219,58 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
         if (adoptedId === undefined) {
           expect(cancelledTree.headId, 'a terminal no-wire cancellation leaves the admitted user node as the stored head')
             .toBe(cancelledTree.nodes[0].nodeId);
+          // The pinned runtime may keep its local optimistic assistant attempt visible until a
+          // reload; that live attempt is never durable. Assert the no-node tree above, allow the
+          // local placeholder before reload, then require it to disappear after reload.
+          await waitForStopCancelControlsSettled(page, 'The ephemeral cancelled attempt settles its live controls');
+          await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+            timeout: DELEGATED_UI_WAIT_MS,
+            intervals: [250, 500, 1_000],
+          }).toBeLessThanOrEqual(1);
+          const beforeEphemeralReload = await renderedChatMessages(page);
+          const beforeEphemeralUsers = beforeEphemeralReload.filter((message) => message.role === 'user');
+          expect(beforeEphemeralUsers, 'the cancelled turn retains the sent user message exactly once')
+            .toHaveLength(1);
+          expect(beforeEphemeralUsers[0].text, 'the retained user message is the prompt that was sent')
+            .toContain(WARDROBE_QUESTION);
+          expect(beforeEphemeralReload.filter((message) => message.role === 'assistant').length,
+            'only the local ephemeral optimistic assistant attempt may be visible before reload')
+            .toBeLessThanOrEqual(1);
+          await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
+          await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+            timeout: DELEGATED_UI_WAIT_MS,
+            intervals: [250, 500, 1_000],
+          }).toBe(0);
+          await expectRenderedTranscript(page, [
+            { role: 'user', text: WARDROBE_QUESTION },
+          ], 'The ephemeral cancelled attempt disappears on reload, leaving only its user node');
+          expect(await readThreadHistory(page.request, serviceUrl, headers, cancelledThreadId),
+            'a reload of the ephemeral cancellation changes no stored tree').toEqual(cancelledTree);
         } else {
           const cancelledNode = expectAdoptedAssistantNode(
             cancelledTree, stoppedRunId, cancelledEvents, cancelledTree.nodes[0].nodeId,
-            'The cancelled delegated attempt',
+            'The cancelled delegated attempt', { type: 'incomplete', reason: 'cancelled' },
           );
           expect(cancelledNode.payload.status, 'the stored cancelled reply carries incomplete/cancelled status')
             .toEqual({ type: 'incomplete', reason: 'cancelled' });
           expect(cancelledTree.headId, 'the stored cancelled assistant node is the highest-ordinal head')
             .toBe(cancelledNode.nodeId);
           leadingReplies.push(historyReplyText(cancelledTree, stoppedRunId));
+          await expect.poll(async () => await renderedTopLevelReplyCount(page), {
+            timeout: DELEGATED_UI_WAIT_MS,
+            intervals: [250, 500, 1_000],
+          }).toBe(1);
+          const afterCancelMessages = await renderedChatMessages(page);
+          const afterCancelUsers = afterCancelMessages.filter((message) => message.role === 'user');
+          expect(afterCancelUsers, 'the cancelled turn retains the sent user message exactly once')
+            .toHaveLength(1);
+          expect(afterCancelUsers[0].text, 'the retained user message is the prompt that was sent')
+            .toContain(WARDROBE_QUESTION);
+          expect(afterCancelMessages.filter((message) => message.role === 'assistant'),
+            'the adopted cancelled reply renders as one assistant message')
+            .toHaveLength(1);
         }
-        await expect.poll(async () => await renderedTopLevelReplyCount(page), {
-          timeout: DELEGATED_UI_WAIT_MS,
-          intervals: [250, 500, 1_000],
-        }).toBe(adoptedId === undefined ? 0 : 1);
-        const afterCancelMessages = await renderedChatMessages(page);
-        const afterCancelUsers = afterCancelMessages.filter((message) => message.role === 'user');
-        expect(afterCancelUsers, 'the ordinary cancelled turn retains the sent user message exactly once')
-          .toHaveLength(1);
-        expect(afterCancelUsers[0].text, 'the retained user message is the prompt that was sent')
-          .toContain(WARDROBE_QUESTION);
-        expect(afterCancelMessages.filter((message) => message.role === 'assistant'),
-          adoptedId === undefined
-            ? 'the ephemeral cancelled attempt renders no ghost assistant reply'
-            : 'the adopted cancelled reply renders as one assistant message')
-          .toHaveLength(adoptedId === undefined ? 0 : 1);
+        afterStopTree = cancelledTree;
         await expectNoDangerBanner(page, 'The cancelled delegated run');
         await expect(page.getByText('The reply failed.', { exact: true }), 'no error banner text is rendered')
           .toHaveCount(0);
@@ -6161,6 +6310,20 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
             .map((entry) => entry.runId))],
           'the successful delegated candidate is the one canonical assistant reply',
         ).toEqual([stoppedRunId]);
+        expect(successHistory.nodes, 'the successful delegated candidate stores one user and one assistant node')
+          .toHaveLength(2);
+        const successUserNode = threadNodeOfRun(successHistory, stoppedRunId, 'user');
+        if (successUserNode === undefined) throw new Error('the successful delegated candidate has no stored user node');
+        const successAssistantNode = expectAdoptedAssistantNode(
+          successHistory, stoppedRunId, successEvents, successUserNode.nodeId,
+          'The successful delegated Stop candidate node',
+        );
+        expect(successHistory.headId, 'the successful Stop candidate assistant node is the default head')
+          .toBe(successAssistantNode.nodeId);
+        expect(successHistory.snapshotOrdinal, 'snapshot_ordinal is the highest stored ordinal')
+          .toBe(successAssistantNode.ordinal);
+        expect(successHistory.resume, 'no active run remains after the successful Stop completion').toBeNull();
+        afterStopTree = successHistory;
         const delegatedReplyText = historyReplyText(successHistory, stoppedRunId);
         expect(delegatedReplyText.length, 'the successful delegated candidate has a committed visible reply')
           .toBeGreaterThan(0);
@@ -6172,7 +6335,7 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
           { role: 'user', text: WARDROBE_QUESTION },
           { role: 'assistant', text: delegatedReplyText },
         ], 'The successful delegated candidate after the Stop attempt');
-        await expectNativeReplyControls(page, 'The successful delegated candidate after the Stop attempt');
+        await expectSingleBranchReplyControls(page, 'The successful delegated candidate after the Stop attempt');
         await expectNativeReloadControls(page, 'The successful delegated candidate after the Stop attempt');
         await expectNoDangerBanner(page, 'The successful delegated candidate after the Stop attempt');
         conversationThreadId = successThreadId;
@@ -6225,13 +6388,29 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
       expect(oldReply.text.length, 'the ordinary reply has a committed root text').toBeGreaterThan(0);
       expect(oldReply.reloadButtons, 'the first committed ordinary reply exposes its native Reload action').toBe(1);
       expect(oldReply.moreButtons, 'the ordinary reply exposes the native More menu').toBe(1);
-      await expectNativeReplyControls(page, 'The first ordinary reply after Stop');
+      await expectSingleBranchReplyControls(page, 'The first ordinary reply after Stop');
       await expectNativeReloadControls(page, 'The first ordinary reply after Stop');
       const oldReplyText = oldReply.text;
       const oldHistory = await readThreadHistory(page.request, serviceUrl, headers, conversationThreadId);
       expect(historyReplyText(oldHistory, oldRunId), 'the ordinary reply is canonical history').toBe(oldReplyText);
       expect(historyUserTexts(oldHistory), 'the cancelled user occurrence and the next ordinary prompt are both canonical')
         .toEqual([WARDROBE_QUESTION, DELEGATED_PLAIN_FOLLOW_UP]);
+      if (afterStopTree === undefined) throw new Error('the Stop branch recorded no stored tree');
+      expect(oldHistory.nodes.slice(0, afterStopTree.nodes.length),
+        'the settled Stop tree stays byte-identical after the first ordinary follow-up')
+        .toEqual(afterStopTree.nodes);
+      const oldUserNode = threadNodeOfRun(oldHistory, oldRunId, 'user');
+      if (oldUserNode === undefined) throw new Error('the first follow-up turn has no stored user node');
+      expect(oldUserNode.parentId, 'the first follow-up user node attaches to the stored head after Stop')
+        .toBe(afterStopTree.headId);
+      const oldAssistantNode = expectAdoptedAssistantNode(
+        oldHistory, oldRunId, wireEventsOf(oldPage), oldUserNode.nodeId,
+        'The first ordinary follow-up assistant node',
+      );
+      expect(oldHistory.headId, 'the first follow-up assistant node is the default head')
+        .toBe(oldAssistantNode.nodeId);
+      expect(oldHistory.snapshotOrdinal, 'snapshot_ordinal is the highest stored ordinal')
+        .toBe(oldAssistantNode.ordinal);
       await expectRenderedTranscript(page, [
         { role: 'user', text: WARDROBE_QUESTION },
         ...leadingReplies.map((text) => ({ role: 'assistant' as const, text })),
@@ -6286,6 +6465,21 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
         .toBe(oldReplyText);
       expect(historyReplyText(tailHistory, tailRunId), 'the second ordinary reply is canonical history')
         .toBe(tailReplyText);
+      expect(tailHistory.nodes.slice(0, oldHistory.nodes.length),
+        'the tree after the first follow-up stays byte-identical after the second')
+        .toEqual(oldHistory.nodes);
+      const tailUserNode = threadNodeOfRun(tailHistory, tailRunId, 'user');
+      if (tailUserNode === undefined) throw new Error('the second follow-up turn has no stored user node');
+      expect(tailUserNode.parentId, 'the second follow-up user node attaches to the first follow-up assistant')
+        .toBe(oldHistory.headId);
+      const tailAssistantNode = expectAdoptedAssistantNode(
+        tailHistory, tailRunId, wireEventsOf(tailPage), tailUserNode.nodeId,
+        'The second ordinary follow-up assistant node',
+      );
+      expect(tailHistory.headId, 'the second follow-up assistant node is the default head')
+        .toBe(tailAssistantNode.nodeId);
+      expect(tailHistory.snapshotOrdinal, 'snapshot_ordinal is the highest stored ordinal')
+        .toBe(tailAssistantNode.ordinal);
       await expectNativeReloadControls(page, 'The newest committed reply after the two ordinary turns following Stop');
       await expectRenderedTranscript(page, [
         { role: 'user', text: WARDROBE_QUESTION },
@@ -6309,7 +6503,7 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
       expect((await renderedRootReplies(page)).map((reply) => reply.text),
         'after reload every committed reply is still visible in order')
         .toEqual([...leadingReplies, oldReplyText, tailReplyText]);
-      await expectNativeReplyControls(page, 'The reloaded replies after the Stop attempt');
+      await expectSingleBranchReplyControls(page, 'The reloaded replies after the Stop attempt');
       await expectNativeReloadControls(page, 'The reloaded replies after the Stop attempt');
       await expectRenderedTranscript(page, [
         { role: 'user', text: WARDROBE_QUESTION },
@@ -6976,6 +7170,8 @@ test.describe('Native Reload creates assistant sibling branches and restores the
 
       const afterOlderReload = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(afterOlderReload.nodes).toHaveLength(6);
+      expect(afterOlderReload.snapshotOrdinal, 'the older-reply Reload snapshot ordinal is the sixth ordinal')
+        .toBe('6');
       expect(afterOlderReload.nodes.slice(0, 5), 'the previous five nodes stay byte-identical')
         .toEqual(afterNewestReload.nodes);
       const olderReloadNode = expectAdoptedAssistantNode(
@@ -7488,10 +7684,20 @@ test.describe('Chat sessions share one account conversation across signed-in con
       ).toHaveLength(1);
 
       // ---- Rename on the first context: row ellipsis → inline Rename → Save (title CAS). -----
-      const replyBeforeRename = historyReplyText(
-        await readThreadHistory(page.request, serviceUrl, headers, threadId),
-        runId,
+      const beforeRenameTree = await readThreadHistory(page.request, serviceUrl, headers, threadId);
+      expect(threadUserNodes(beforeRenameTree), 'the session conversation stores its one admitted user node')
+        .toHaveLength(1);
+      const sessionUserNode = threadNodeOfRun(beforeRenameTree, runId, 'user');
+      if (sessionUserNode === undefined) throw new Error('the session conversation has no stored user node');
+      const sessionAssistantNode = expectAdoptedAssistantNode(
+        beforeRenameTree, runId, wireEventsOf(firstPage), sessionUserNode.nodeId,
+        'The session conversation assistant node',
       );
+      expect(beforeRenameTree.headId, 'the session assistant node is the default head')
+        .toBe(sessionAssistantNode.nodeId);
+      expect(beforeRenameTree.nodes, 'the session conversation stores exactly its user and assistant nodes')
+        .toHaveLength(2);
+      const replyBeforeRename = historyReplyText(beforeRenameTree, runId);
       expect(replyBeforeRename.length, 'the canonical history holds the first reply before rename').toBeGreaterThan(0);
       await page.getByRole('button', { name: `Chat actions for ${initialTitle}`, exact: true }).click();
       await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
@@ -8135,6 +8341,13 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
 
       // Restart: reload the Workbench and re-summon the layer. The current gate is rebuilt from
       // the journal and remains the same public approval id with the same selection summary.
+      const treeBeforeReload = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+      expect(treeBeforeReload.resume?.runId, 'the parked older-Outfit gate names its active run in the tree resume')
+        .toBe(parked.identity.durableRunId);
+      expect(treeBeforeReload.resume?.status, 'the parked older-Outfit resume reports waiting_approval')
+        .toBe('waiting_approval');
       await reloadAndOpenStylist(page);
       const rebuilt = await renderedStartVtoGate(
         page, 'The cold rebuilt older-Outfit gate', expectedSummary.message,
@@ -8146,6 +8359,15 @@ test.describe('Stylist chat try-on selects the named older saved Outfit over the
       expect((await readPendingApprovals(page.request, serviceUrl, headers))
         .filter((approval) => approval.runId === rendered.runId).map((approval) => approval.id),
       'the cold rebuild still exposes only the same current pending approval').toEqual([interrupt.id]);
+      const treeAfterReload = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+      expect(treeAfterReload.nodes, 'the parked older-Outfit reload changes no stored node')
+        .toEqual(treeBeforeReload.nodes);
+      expect(treeAfterReload.headId, 'the parked older-Outfit head stays the admitted user node')
+        .toBe(treeBeforeReload.headId);
+      expect(treeAfterReload.resume?.runId, 'the restored older-Outfit tree resume names the same parked run')
+        .toBe(parked.identity.durableRunId);
 
       const allowed = await pressAllow(
         page, agentOrigin, serviceUrl, headers, rebuilt.gate,
@@ -8569,6 +8791,15 @@ test.describe('Stylist chat try-on Change selection revises the gate to the fina
       await expectCurrentSelectionGate(page, reorderedSummary.message, 'The cold rebuilt revised garment gate');
       await expect(page.getByText(firstSummary.message, { exact: true }),
         'the cold rebuild no longer renders the superseded initial summary').toHaveCount(0);
+      const treeAfterSelectionReload = await readThreadHistory(
+        page.request, serviceUrl, headers, parked.identity.threadId,
+      );
+      expect(treeAfterSelectionReload.nodes, 'the revised-selection reload changes no stored tree node')
+        .toEqual(historyAfterRevision.nodes);
+      expect(treeAfterSelectionReload.headId, 'the revised-selection reload keeps the tree default head')
+        .toBe(historyAfterRevision.headId);
+      expect(treeAfterSelectionReload.resume?.runId, 'the revised-selection tree resume names the same parked run')
+        .toBe(parked.identity.durableRunId);
 
       const allowed = await pressAllow(
         page, agentOrigin, serviceUrl, headers, rebuilt.gate,

@@ -514,6 +514,30 @@ export async function readThreadHistory(
       + `for ${nodes.length} stored node(s); the head must be null only for an empty tree and otherwise name a stored node`,
     );
   }
+  if (snapshotOrdinal !== lastOrdinal) {
+    throw new Error(
+      `GET the parented thread tree for ${threadId} answered snapshot_ordinal ${snapshotOrdinal} `
+      + `but its snapshot's greatest stored ordinal is ${lastOrdinal}`,
+    );
+  }
+  const lastNode = nodes[nodes.length - 1];
+  if (resume === null) {
+    const expectedHead = lastNode?.nodeId ?? null;
+    if (headId !== expectedHead) {
+      throw new Error(
+        `GET the parented thread tree for ${threadId} answered head_id ${String(headId)} with no active resume; `
+        + `the contract's default head is the highest-ordinal stored node ${String(expectedHead)}`,
+      );
+    }
+  } else if (lastNode !== undefined && headId !== lastNode.nodeId) {
+    const headNode = headId === null ? undefined : seen.get(headId);
+    if (headNode?.kind !== 'user') {
+      throw new Error(
+        `GET the parented thread tree for ${threadId} answered head_id ${String(headId)} with an active resume; `
+        + `only an active reload's parent user may replace the highest-ordinal node ${lastNode.nodeId} as head`,
+      );
+    }
+  }
   return { threadId, snapshotOrdinal, headId, nodes, resume, entries, pages };
 }
 
