@@ -17,6 +17,8 @@ import {
   assistantRootProse,
 } from './assistant-root-prose.js';
 
+export { historyDescriptorsOf, historyReplyText } from './agent-history.ts';
+
 /**
  * The delegated turn's public evidence (#509) in the summoned Stylist layer.
  *
@@ -763,35 +765,4 @@ export async function observedTaskCardStates(
     };
     return holder.__anywearE2ETaskStates ?? [];
   });
-}
-
-/** The rendered assistant text of one history run, joined per entry the same way the UI joins them. */
-export function historyReplyText(
-  history: { readonly entries: readonly { readonly runId: string; readonly message: Record<string, unknown> }[] },
-  runId: string,
-): string {
-  const rendered: string[] = [];
-  for (const entry of history.entries) {
-    if (entry.runId !== runId) continue;
-    if (entry.message.role !== 'assistant') continue;
-    if (typeof entry.message.content !== 'string') continue;
-    const text = assistantMarkdownAsRenderedText(entry.message.content);
-    if (text.length > 0) rendered.push(text);
-  }
-  return normalizeTranscriptWhitespace(rendered.join(' '));
-}
-
-/** The history image-activity descriptors of one run (all activity entries, in history order). */
-export function historyDescriptorsOf(
-  history: { readonly entries: readonly { readonly runId: string; readonly message: Record<string, unknown> }[] },
-  runId: string,
-  activityOf: (entry: { readonly runId: string; readonly message: Record<string, unknown> }) => { readonly descriptors: readonly ImageDescriptor[] } | undefined,
-): readonly ImageDescriptor[] {
-  const descriptors: ImageDescriptor[] = [];
-  for (const entry of history.entries) {
-    if (entry.runId !== runId) continue;
-    const activity = activityOf(entry);
-    if (activity !== undefined) descriptors.push(...activity.descriptors);
-  }
-  return descriptors;
 }

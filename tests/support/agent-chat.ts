@@ -1244,9 +1244,10 @@ export function replayedToolCallNamesOf(events: readonly AguiEvent[]): string[] 
  * DOM transcript comparator) and their ordered tool names. Distinct runs remain distinct
  * roots in order.
  *
- * The canonical history read omits child-scope steps server-side. A child-attributed
- * assistant record carrying the standard optional `subagentRunId` is not a root reply
- * message and is skipped as well — no product-specific scope field is invented here.
+ * Canonical history may persist a delegated child transcript inside the same assistant node,
+ * with the standard optional `subagentRunId` on each child record. Those records are not root
+ * reply text and are skipped here and in the parked-snapshot current signature below; no
+ * product-specific scope field is invented.
  *
  * The active parked run's snapshot messages are kept as separate text signatures in snapshot
  * order. The last snapshot is the pending reply's final step; its root tool calls are taken
@@ -1293,6 +1294,7 @@ export function expectedAssistantTranscript(input: {
   const current: AssistantTranscriptMessage[] = [];
   for (const [index, message] of snapshotMessagesOf(input.parkedEvents).entries()) {
     if (!isRecord(message) || message.role !== 'assistant') continue;
+    if (textOf(message.subagentRunId) !== undefined) continue;
     const id = typeof message.id === 'string' ? message.id : '(no id)';
     current.push(assistantTranscriptOfMessage(message, `Parked snapshot assistant message ${id} (index ${index})`));
   }
