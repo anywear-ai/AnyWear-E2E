@@ -29,7 +29,9 @@ export interface ChatTrafficLike {
  * Only that one response is sanctioned: `GET`, `404`, and exactly the `/chat/threads/{id}/tree`
  * path of the client-minted draft id carried as `RunAgentInput.threadId` by the **first**
  * `POST /chat`. Every 5xx, every other status, every other route, a different thread id, a 404
- * after that path was already seen to answer 200, and a second draft tree 404 still fail.
+ * after an **earlier** 200 read of that path, and a second draft tree 404 still fail. Responses
+ * are scanned in recorded order so that the legitimate pre-admission 404 followed by a later
+ * 200 read of the same now-persisted thread remains valid.
  */
 export function unexpectedChatResponses(traffic: ChatTrafficLike): ChatTrafficResponse[] {
   const firstChatPost = traffic.requests.find((entry) => entry.method === 'POST' && entry.path === '/chat');
@@ -37,12 +39,14 @@ export function unexpectedChatResponses(traffic: ChatTrafficLike): ChatTrafficRe
   const draftTreePath = draftThreadId === undefined
     ? undefined
     : `/chat/threads/${draftThreadId}/tree`;
-  const draftTreeWasRead = traffic.responses.some((entry) => (
-    entry.method === 'GET' && entry.path === draftTreePath && entry.status === 200
-  ));
+  const unexpected: ChatTrafficResponse[] = [];
+  let draftTreeWasRead = false;
   let sanctionedDraft404Seen = false;
-  return traffic.responses.filter((entry) => {
-    if (entry.status >= 200 && entry.status < 300) return false;
+  for (const entry of traffic.responses) {
+    if (entry.status >= 200 && entry.status < 300) {
+      if (entry.method === 'GET' && entry.path === draftTreePath) draftTreeWasRead = true;
+      continue;
+    }
     const sanctionedDraft404 = !draftTreeWasRead
       && !sanctionedDraft404Seen
       && entry.method === 'GET'
@@ -50,8 +54,9 @@ export function unexpectedChatResponses(traffic: ChatTrafficLike): ChatTrafficRe
       && entry.path === draftTreePath;
     if (sanctionedDraft404) {
       sanctionedDraft404Seen = true;
-      return false;
+      continue;
     }
-    return true;
-  });
+    unexpected.push(entry);
+  }
+  return unexpected;
 }

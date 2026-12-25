@@ -70,13 +70,33 @@ test('does not allow the draft exception without the first POST /chat thread id 
   );
 });
 
-test('does not allow the draft 404 after a 200 tree read proves that draft is persisted in this traffic', () => {
+test('allows the sanctioned draft 404 before a later 200 read of the same now-persisted tree', () => {
+  const draft404 = tree();
+  const persisted200 = { method: 'GET', path: DRAFT_TREE, status: 200 };
+  const traffic = {
+    requests: [chatPost()],
+    responses: [draft404, { method: 'GET', path: `/chat/threads/${DRAFT}`, status: 200 }, persisted200],
+  };
+  assert.deepEqual(unexpectedChatResponses(traffic), []);
+});
+
+test('does not allow the draft 404 after an earlier 200 tree read proves that draft is persisted in this traffic', () => {
   const afterPersistence = tree();
   const traffic = {
     requests: [chatPost()],
     responses: [{ method: 'GET', path: DRAFT_TREE, status: 200 }, afterPersistence],
   };
   assert.deepEqual(unexpectedChatResponses(traffic), [afterPersistence]);
+});
+
+test('still rejects a second draft 404 even after a 200 tree read between the two 404s', () => {
+  const first = tree();
+  const second = tree();
+  const traffic = {
+    requests: [chatPost()],
+    responses: [first, { method: 'GET', path: DRAFT_TREE, status: 200 }, second],
+  };
+  assert.deepEqual(unexpectedChatResponses(traffic), [second]);
 });
 
 test('derives the draft id from the first POST /chat body, never from a later turn', () => {
