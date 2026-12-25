@@ -1668,7 +1668,17 @@ export interface NativeTreeWireMessage {
  */
 export interface NativeTreeAdmission {
   readonly turnId: string | undefined;
+  /** The raw AG-UI path, including stored reasoning records sent by the pinned runtime. */
   readonly wireMessages: readonly NativeTreeWireMessage[];
+  /**
+   * The node-bearing messages (`user` and `assistant`) in path order.
+   *
+   * The Agent ignores non-user records such as stored reasoning and matches only the known
+   * node ids against the stored ancestor chain. Role/id-order assertions use this filtered
+   * view so legitimate reasoning records do not alter the node path.
+   */
+  readonly nodeMessages: readonly NativeTreeWireMessage[];
+  /** Consecutive user messages at the raw path end (a new turn user or a Reload parent user). */
   readonly trailingUserTexts: readonly string[];
   readonly messageTexts: readonly string[];
   readonly retiredFieldPresent: boolean;
@@ -1709,6 +1719,9 @@ export function nativeTreeAdmissionOf(body: unknown): NativeTreeAdmission {
       text: messageTextOf(message),
     });
   }
+  const nodeMessages = wireMessages.filter((message) => (
+    message.role === 'user' || message.role === 'assistant'
+  ));
   const trailing: string[] = [];
   for (let index = rawMessages.length - 1; index >= 0; index -= 1) {
     const message = rawMessages[index];
@@ -1717,12 +1730,9 @@ export function nativeTreeAdmissionOf(body: unknown): NativeTreeAdmission {
     if (text === undefined) continue;
     trailing.unshift(text);
   }
-  const messageTexts: string[] = [];
-  for (const message of rawMessages) {
-    if (!isRecord(message) || (message.role !== 'user' && message.role !== 'assistant')) continue;
-    const text = messageTextOf(message);
-    if (text !== undefined) messageTexts.push(text);
-  }
+  const messageTexts = nodeMessages.flatMap((message) => (
+    message.text === undefined ? [] : [message.text]
+  ));
   const retired = new Set(['expectedRevision', 'editTarget', 'retryTarget', 'reloadTarget']);
   const hasRetiredField = (value: unknown): boolean => {
     if (Array.isArray(value)) return value.some(hasRetiredField);
@@ -1732,6 +1742,7 @@ export function nativeTreeAdmissionOf(body: unknown): NativeTreeAdmission {
   return {
     turnId: forwardedProps === undefined ? undefined : textOf(forwardedProps.turnId),
     wireMessages,
+    nodeMessages,
     trailingUserTexts: trailing,
     messageTexts,
     retiredFieldPresent: hasRetiredField(forwardedProps),
