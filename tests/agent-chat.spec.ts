@@ -2677,10 +2677,10 @@ test.describe('Stylist chat approval executes one effect over one AG-UI run @reg
       // answer. The rebuilt gate carries no data attribute: its identity is still the wire
       // interrupt id, which the outbound resume below must name.
       //
-      // The #517/#528 summoned layer renders the rebuilt parked reply
-      // as the assistant message that owns the official approval gate. It exposes no #508
-      // pending-reply slot marker, BranchPicker or whole-reply Refresh; the canonical history
-      // read still carries only the prior committed runs.
+      // The summoned layer renders the rebuilt parked reply as the assistant message that
+      // owns the official approval gate. It exposes no #508 pending-reply slot marker or
+      // whole-reply Refresh; the native BranchPicker is allowed (Option A), and the stored
+      // parented-tree read still carries only the prior committed nodes.
       const rebuilt = await renderedStartVtoGate(page, 'The cold rebuild', expectedSummary.message);
       const rebuiltGate = rebuilt.gate;
       await expect(
@@ -6593,7 +6593,10 @@ async function expectBranchPickerCount(page: Page, count: number, description: s
   await expect.poll(async () => (await renderedBranchPickers(page))
     .filter((text) => {
       const match = /(\d+)\s*\/\s*(\d+)/.exec(text);
-      return match !== null && Number(match[1]) >= 1 && Number(match[2]) >= count;
+      if (match === null) return false;
+      const current = Number(match[1]);
+      const total = Number(match[2]);
+      return current >= 1 && current <= total && total >= count;
     }).length, {
     timeout: NATIVE_TREE_UI_WAIT_MS,
     intervals: [250, 500, 1_000],
