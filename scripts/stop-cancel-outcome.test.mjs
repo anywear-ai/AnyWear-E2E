@@ -12,7 +12,6 @@ import {
   stopCancelRequestPath,
   stopCancelControlViolations,
   stopCancelJournalViolations,
-  stopCancelSettledViolations,
   stopControlDisposition,
   stopRaceDecision,
 } from '../tests/support/stop-cancel-outcome.ts';
@@ -274,104 +273,6 @@ test('a lawful approval park before the successful final terminator is preserved
 
 const cancelledDecision = classifyStopCancelResponse(cancelledBody(), RUN);
 const successDecision = classifyStopCancelResponse(successBody(), RUN);
-
-function settled(overrides = {}) {
-  return {
-    mode: 'cancelled',
-    candidateRunId: 'candidate',
-    repliesBefore: ['prefix', 'denied', 'wardrobe'],
-    repliesAfter: ['prefix', 'denied', 'wardrobe'],
-    assistantRunIdsBefore: ['r-prefix', 'r-denied', 'r-wardrobe'],
-    assistantRunIdsAfter: ['r-prefix', 'r-denied', 'r-wardrobe'],
-    candidateReplyText: '',
-    ...overrides,
-  };
-}
-
-test('a cancelled Stop leaves the replies and canonical assistant runs unchanged', () => {
-  assert.deepEqual(stopCancelSettledViolations(settled()), []);
-});
-
-test('a cancelled branch fails when the old reply changes, disappears or a candidate reply appears', () => {
-  assert.ok(stopCancelSettledViolations(settled({ repliesAfter: ['prefix', 'denied'] })).length > 0);
-  assert.ok(stopCancelSettledViolations(settled({ repliesAfter: ['prefix', 'denied', 'new'] })).length > 0);
-  assert.ok(stopCancelSettledViolations(settled({
-    assistantRunIdsAfter: ['r-prefix', 'r-denied', 'r-wardrobe', 'candidate'],
-  })).length > 0);
-  assert.ok(stopCancelSettledViolations(settled({ candidateReplyText: 'new' })).length > 0);
-});
-
-test('a successful Retry replaces exactly the newest reply and its canonical run', () => {
-  const evidence = settled({
-    mode: 'retry-activated',
-    repliesAfter: ['prefix', 'denied', 'candidate reply'],
-    assistantRunIdsAfter: ['r-prefix', 'r-denied', 'candidate'],
-    candidateReplyText: 'candidate reply',
-  });
-  assert.deepEqual(stopCancelSettledViolations(evidence), []);
-});
-
-test('a successful Retry fails when the reply is missing, appended, duplicated or leaves both runs', () => {
-  const base = settled({
-    mode: 'retry-activated',
-    repliesAfter: ['prefix', 'denied', 'candidate reply'],
-    assistantRunIdsAfter: ['r-prefix', 'r-denied', 'candidate'],
-    candidateReplyText: 'candidate reply',
-  });
-  assert.ok(stopCancelSettledViolations({ ...base, candidateReplyText: '' }).length > 0);
-  assert.ok(stopCancelSettledViolations({ ...base, repliesAfter: ['prefix', 'denied', 'wardrobe'] }).length > 0);
-  assert.ok(stopCancelSettledViolations({
-    ...base,
-    repliesAfter: ['prefix', 'denied', 'wardrobe', 'candidate reply'],
-  }).length > 0);
-  assert.ok(stopCancelSettledViolations({ ...base, repliesAfter: ['prefix', 'candidate reply', 'denied'] }).length > 0);
-  assert.ok(stopCancelSettledViolations({
-    ...base,
-    assistantRunIdsAfter: ['r-prefix', 'r-denied', 'r-wardrobe', 'candidate'],
-  }).length > 0);
-  assert.ok(stopCancelSettledViolations({
-    ...base,
-    assistantRunIdsBefore: ['r-prefix', 'r-denied', 'candidate'],
-  }).length > 0);
-  assert.ok(stopCancelSettledViolations({ ...base, repliesBefore: [], assistantRunIdsBefore: [] }).length > 0);
-});
-
-test('a successful ordinary turn appends exactly the candidate reply and run', () => {
-  const evidence = settled({
-    mode: 'turn-activated',
-    repliesBefore: [],
-    repliesAfter: ['candidate reply'],
-    assistantRunIdsBefore: [],
-    assistantRunIdsAfter: ['candidate'],
-    candidateReplyText: 'candidate reply',
-  });
-  assert.deepEqual(stopCancelSettledViolations(evidence), []);
-  const afterOne = settled({
-    mode: 'turn-activated',
-    repliesBefore: ['older'],
-    repliesAfter: ['older', 'candidate reply'],
-    assistantRunIdsBefore: ['r-older'],
-    assistantRunIdsAfter: ['r-older', 'candidate'],
-    candidateReplyText: 'candidate reply',
-  });
-  assert.deepEqual(stopCancelSettledViolations(afterOne), []);
-});
-
-test('a successful ordinary turn fails when the reply is missing, replaces or duplicates', () => {
-  const base = settled({
-    mode: 'turn-activated',
-    repliesBefore: [],
-    repliesAfter: ['candidate reply'],
-    assistantRunIdsBefore: [],
-    assistantRunIdsAfter: ['candidate'],
-    candidateReplyText: 'candidate reply',
-  });
-  assert.ok(stopCancelSettledViolations({ ...base, candidateReplyText: '' }).length > 0);
-  assert.ok(stopCancelSettledViolations({ ...base, repliesAfter: [] }).length > 0);
-  assert.ok(stopCancelSettledViolations({ ...base, repliesAfter: ['candidate reply', 'candidate reply'] }).length > 0);
-  assert.ok(stopCancelSettledViolations({ ...base, assistantRunIdsAfter: [] }).length > 0);
-  assert.ok(stopCancelSettledViolations({ ...base, assistantRunIdsAfter: ['candidate', 'candidate'] }).length > 0);
-});
 
 test('the settled surface requires Stop gone, the pending overlay cleared and no error banner', () => {
   assert.deepEqual(stopCancelControlViolations({

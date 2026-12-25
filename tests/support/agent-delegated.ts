@@ -554,9 +554,8 @@ export interface RootReplySnapshot {
   readonly text: string;
   readonly tasks: readonly TaskCardSnapshot[];
   readonly copyButtons: number;
-  readonly refreshButtons: number;
-  /** Message-level Retry controls in the official assistant action bar. */
-  readonly retryButtons: number;
+  /** Official native Reload (regenerate) controls in the assistant action bar. */
+  readonly reloadButtons: number;
   readonly moreButtons: number;
   readonly imageIds: readonly string[];
   readonly figures: readonly RootReplyFigure[];
@@ -673,8 +672,7 @@ export async function renderedRootReplies(page: Page): Promise<readonly RootRepl
         rootProseNodes: markdown,
         tasks,
         copyButtons: buttons.filter((name) => name === 'Copy').length,
-        refreshButtons: buttons.filter((name) => name === 'Refresh').length,
-        retryButtons: actionButtonNames.filter((name) => name === 'Retry').length,
+        reloadButtons: actionButtonNames.filter((name) => name === 'Reload').length,
         moreButtons: buttons.filter((name) => name === 'More').length,
         imageIds: figures.map((figure) => figure.imageId),
         figures,

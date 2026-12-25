@@ -5,6 +5,7 @@ import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import { isJsonContentType } from './service-json-response.mjs';
 import { normalizeTranscriptWhitespace } from './assistant-root-prose.ts';
+import { CLIENT_VERSION_HEADER } from './client-version.ts';
 
 export { normalizeTranscriptWhitespace };
 
@@ -230,27 +231,15 @@ export async function readAgentTryOnSelectionCapability(
   headers: Record<string, string>,
 ): Promise<AgentTryOnSelectionCapability> {
   const url = agentURLOf(serviceUrl, '/capabilities');
-  const response = await request.get(url, {
-    headers: { ...headers, Accept: 'application/json' },
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  if (response.status() !== 200) {
-    throw new Error(`The deployed agent capabilities precondition failed: GET ${url} answered HTTP ${response.status()}`);
-  }
-  const body: unknown = await response.json();
-  if (!isRecord(body) || !isRecord(body.try_on_selection)) {
-    throw new Error(`The deployed agent capabilities precondition failed: GET ${url} answered no try_on_selection object`);
-  }
-  const capability = body.try_on_selection;
-  const minClientVersion = capability.min_client_version;
-  if (capability.version !== TRY_ON_SELECTION_VERSION
-    || typeof minClientVersion !== 'number' || !Number.isSafeInteger(minClientVersion) || minClientVersion < 1) {
+  const capabilities = await readAgentCapabilities(request, serviceUrl, headers);
+  const capability = capabilities.tryOnSelection;
+  if (capability === undefined || capability.version !== TRY_ON_SELECTION_VERSION || capability.minClientVersion < 1) {
     throw new Error(
       `The deployed agent capabilities precondition failed: GET ${url} answered a malformed try_on_selection `
-      + `(version ${JSON.stringify(capability.version)}, min_client_version ${JSON.stringify(capability.min_client_version)})`,
+      + `(try_on_selection ${JSON.stringify(capability)})`,
     );
   }
-  return { version: TRY_ON_SELECTION_VERSION, minClientVersion };
+  return { version: TRY_ON_SELECTION_VERSION, minClientVersion: capability.minClientVersion };
 }
 
 /** One typed selector the non-decision revision route accepts. */
@@ -285,7 +274,7 @@ export async function postSelectionRevision(
   selection: StartVtoSelectionRequest,
 ): Promise<SelectionRevisionAnswer> {
   const response = await request.post(agentURLOf(serviceUrl, selectionRevisionPath(runId, approvalId)), {
-    headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
+    headers: { ...withAgentClientVersion(headers), Accept: 'application/json', 'Content-Type': 'application/json' },
     data: JSON.stringify(selection),
     timeout: AGENT_READ_TIMEOUT_MS,
   });
@@ -324,7 +313,7 @@ export async function postRunAgentInputRefusal(
   description: string,
 ): Promise<RunRefusalAnswer> {
   const response = await request.post(agentURLOf(serviceUrl, ''), {
-    headers: { ...headers, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+    headers: { ...withAgentClientVersion(headers), Accept: 'text/event-stream', 'Content-Type': 'application/json' },
     data: JSON.stringify(body),
     timeout: AGENT_STREAM_BODY_TIMEOUT_MS,
   });
@@ -573,6 +562,224 @@ export async function assertAgentHealthy(
   };
 }
 
+/** The `native_thread_tree` capability the Phase 2 contract advertises. */
+export interface AgentNativeThreadTreeCapability {
+  readonly version: 1;
+  readonly minClientVersion: number;
+}
+
+/** The capability facts the suite reads from `GET /chat/capabilities`. */
+export interface AgentCapabilities {
+  readonly nativeThreadTree: AgentNativeThreadTreeCapability;
+  readonly tryOnSelection: {
+    readonly version: number;
+    readonly minClientVersion: number;
+  } | undefined;
+}
+
+/**
+ * Validate the deployed Agent's capability declaration (#549 Option A).
+ *
+ * The native thread tree is the Phase 2 live contract: its member must exist with version 1
+ * and a positive integer floor. The retired #528 flags (`edit`, `retry`, `revision_cursor`)
+ * must be absent, never merely false. A missing, malformed or stale capability is a named
+ * failure: the suite never guesses a protocol or falls back to the removed single-branch one.
+ */
+export function parseAgentCapabilities(body: unknown, where: string): AgentCapabilities {
+  if (!isRecord(body)) {
+    throw new Error(`${where}: the capabilities body is not a JSON object`);
+  }
+  for (const retired of ['edit', 'retry', 'revision_cursor']) {
+    if (Object.prototype.hasOwnProperty.call(body, retired)) {
+      throw new Error(
+        `${where}: the retired #528 capability ${retired} is still advertised; `
+        + 'the native thread-tree contract removes it',
+      );
+    }
+  }
+  const rawTree = body.native_thread_tree;
+  if (!isRecord(rawTree) || rawTree.version !== 1) {
+    throw new Error(
+      `${where}: no native_thread_tree capability version 1 is advertised `
+      + `(native_thread_tree ${JSON.stringify(rawTree)})`,
+    );
+  }
+  const minClientVersion = rawTree.min_client_version;
+  if (typeof minClientVersion !== 'number' || !Number.isSafeInteger(minClientVersion) || minClientVersion < 1) {
+    throw new Error(
+      `${where}: native_thread_tree.min_client_version is ${JSON.stringify(minClientVersion)} `
+      + 'instead of a positive integer',
+    );
+  }
+  let tryOnSelection: AgentCapabilities['tryOnSelection'];
+  if (body.try_on_selection !== undefined) {
+    const rawSelection = body.try_on_selection;
+    const selectionMin = isRecord(rawSelection) ? rawSelection.min_client_version : undefined;
+    if (!isRecord(rawSelection) || typeof rawSelection.version !== 'number'
+      || typeof selectionMin !== 'number' || !Number.isSafeInteger(selectionMin) || selectionMin < 0) {
+      throw new Error(`${where}: try_on_selection is malformed (${JSON.stringify(rawSelection)})`);
+    }
+    tryOnSelection = { version: rawSelection.version, minClientVersion: selectionMin };
+  }
+  return {
+    nativeThreadTree: { version: 1, minClientVersion },
+    tryOnSelection,
+  };
+}
+
+/** The floor every direct Agent request in this suite presents once the capabilities resolve it. */
+let agentClientVersionFloor: number | undefined;
+
+/** The resolved native thread-tree floor, or a named failure before it was resolved. */
+export function resolveAgentClientVersionFloor(): number {
+  if (agentClientVersionFloor === undefined) {
+    throw new Error(
+      'No native_thread_tree.min_client_version has been resolved from the deployed Agent; '
+      + 'refusing to guess a direct Agent request version floor',
+    );
+  }
+  return agentClientVersionFloor;
+}
+
+/**
+ * Replace the Service floor with the resolved native thread-tree floor for an Agent request.
+ *
+ * Direct Service requests keep `minimum-supported-client.json` through `CLIENT_VERSION_HEADERS`.
+ * Agent stateful `/chat/**` reads and writes present the floor the Agent itself advertises in
+ * `native_thread_tree.min_client_version`, which can be higher than the Service floor. A
+ * request made before that capability is resolved is a named failure, never a 21/25 guess.
+ */
+export function withAgentClientVersion(headers: Record<string, string>): Record<string, string> {
+  return { ...headers, [CLIENT_VERSION_HEADER]: String(resolveAgentClientVersionFloor()) };
+}
+
+/**
+ * Adopt an explicit floor for an offline wire-reader unit test.
+ *
+ * Deployed scenarios must use {@link resolveAndAdoptAgentClientVersionFloor}, which requires
+ * the live `native_thread_tree` capability. This explicit setter exists only so a Node unit
+ * test with a fake request context can exercise the headers a reader sends; it never reads a
+ * capability or guesses a deployed value.
+ */
+export function adoptAgentClientVersionFloorForOfflineTest(floor: number): void {
+  if (!Number.isSafeInteger(floor) || floor < 1) {
+    throw new RangeError(`An offline Agent client-version floor must be a positive integer, got ${String(floor)}`);
+  }
+  agentClientVersionFloor = floor;
+}
+
+/**
+ * Read the live Client's compiled version from its public build metadata.
+ *
+ * The Client is the deployed consumer this tuple qualifies; its own version is the probe the
+ * browser presents. It is read from the same `build-metadata.json` the gate preflight reads.
+ */
+export async function readLiveClientVersion(
+  request: APIRequestContext,
+  clientUrl: string,
+): Promise<number> {
+  const metadataUrl = new URL('/build-metadata.json', `${clientUrl.replace(/\/+$/, '')}/`).toString();
+  let response: APIResponse;
+  try {
+    response = await request.get(metadataUrl, {
+      headers: { Accept: 'application/json' },
+      timeout: AGENT_READ_TIMEOUT_MS,
+    });
+  } catch (error) {
+    throw new Error(
+      `The deployed Client version read failed: GET ${metadataUrl} could not be read (${messageOf(error)})`,
+      { cause: error },
+    );
+  }
+  if (response.status() !== 200) {
+    throw new Error(`The deployed Client version read failed: GET ${metadataUrl} answered HTTP ${response.status()}`);
+  }
+  const body = await agentJsonBody(response);
+  const version = isRecord(body) ? body.client_version : undefined;
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
+    throw new Error(
+      `The deployed Client version read failed: ${metadataUrl} states client_version ${JSON.stringify(version)} `
+      + 'instead of a positive integer',
+    );
+  }
+  return version;
+}
+
+/**
+ * Read `GET /chat/capabilities` at the resolved native thread-tree floor.
+ *
+ * Every direct Agent capability read is made at the floor the tree contract requires; the
+ * returned object has already been validated against the Option A shape.
+ */
+export async function readAgentCapabilities(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+): Promise<AgentCapabilities> {
+  const url = agentURLOf(serviceUrl, '/capabilities');
+  const response = await request.get(url, {
+    headers: { ...withAgentClientVersion(headers), Accept: 'application/json' },
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  if (response.status() !== 200) {
+    throw new Error(`The deployed agent capabilities precondition failed: GET ${url} answered HTTP ${response.status()}`);
+  }
+  return parseAgentCapabilities(await agentJsonBody(response), `GET ${url}`);
+}
+
+/**
+ * Resolve the direct-Agent version floor from the deployed capability.
+ *
+ * The probe uses the live Client's own compiled version, because an Agent request must already
+ * carry some version before the capability (which advertises the floor) can be read. A refusal
+ * or a missing/malformed `native_thread_tree` member fails by name; a Client lower than the
+ * advertised floor also fails by name. The selected floor is exactly
+ * `native_thread_tree.min_client_version`, never the Service's general floor.
+ */
+export async function resolveAndAdoptAgentClientVersionFloor(
+  request: APIRequestContext,
+  serviceUrl: string,
+  authorization: string,
+  clientUrl: string,
+): Promise<number> {
+  const clientVersion = await readLiveClientVersion(request, clientUrl);
+  const url = agentURLOf(serviceUrl, '/capabilities');
+  const response = await request.get(url, {
+    headers: {
+      Authorization: authorization,
+      [CLIENT_VERSION_HEADER]: String(clientVersion),
+      Accept: 'application/json',
+    },
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  const status = response.status();
+  const body = await agentJsonBody(response);
+  if (status !== 200) {
+    const detail = isRecord(body)
+      ? JSON.stringify({
+        error: body.error,
+        minimum_client_version: body.minimum_client_version,
+        received_client_version: body.received_client_version,
+      })
+      : '(the refusal carried no JSON object)';
+    throw new Error(
+      `The deployed Agent capabilities probe at the live Client version ${clientVersion} failed: `
+      + `GET ${url} answered HTTP ${status} ${detail}. The native thread-tree floor cannot be selected `
+      + 'without a readable native_thread_tree capability',
+    );
+  }
+  const capabilities = parseAgentCapabilities(body, `GET ${url}`);
+  const floor = capabilities.nativeThreadTree.minClientVersion;
+  if (clientVersion < floor) {
+    throw new Error(
+      `The deployed Client version ${clientVersion} is below the Agent's native_thread_tree.min_client_version ${floor}; `
+      + 'the tuple cannot present the floor the tree contract requires',
+    );
+  }
+  agentClientVersionFloor = floor;
+  return floor;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The AG-UI wire model.
 //
@@ -728,7 +935,7 @@ export async function readAgentRunPage(
     }
     const url = agentURLOf(serviceUrl, `/runs/${encodeURIComponent(runId)}/events?after_seq=${requestAfterSeq}`);
     const response = await request.get(url, {
-      headers: { ...headers, Accept: accept },
+      headers: { ...withAgentClientVersion(headers), Accept: accept },
       timeout: AGENT_READ_TIMEOUT_MS,
     });
     const status = response.status();
@@ -875,9 +1082,10 @@ export function durableRunIdOfRunId(runId: string): string | undefined {
  *
  * A parked run publishes one before its interrupting `RUN_FINISHED`. After #500's
  * conversation-wide history decision this is the **current run's** transcript only: a cold
- * rebuild restores prior runs from `GET /chat/threads/{threadId}/messages` (excluding the active
- * durable run), prepends them, and appends this run from its journal/snapshot. Snapshot length
- * is therefore not an upper bound on the assistant messages a rebuilt thread may render; use
+ * rebuild restores prior runs from the stored parented tree's committed nodes (the active
+ * durable run has no terminal assistant node yet), and native resume replays this run's
+ * journal/snapshot. Snapshot length is therefore not an upper bound on the assistant messages a
+ * rebuilt thread may render; use
  * the ordered complete-transcript helper below for that claim.
  */
 export function snapshotMessagesOf(events: readonly AguiEvent[]): readonly unknown[] {
@@ -1357,20 +1565,27 @@ export function threadIdOfRunInput(body: unknown): string | undefined {
   return textOf(body.threadId);
 }
 
-/** The new-root admission controls #528 carries on `RunAgentInput`. */
-export interface SingleBranchAdmission {
-  /** The idempotency key rides `forwardedProps.turnId`. */
+/** One AG-UI wire message on a browser `POST /chat` branch path. */
+export interface NativeTreeWireMessage {
+  readonly id: string | undefined;
+  readonly role: string | undefined;
+  readonly text: string | undefined;
+}
+
+/**
+ * The native thread-tree admission fields Option A carries on `RunAgentInput`.
+ *
+ * The whole branch command is the standard AG-UI `messages` path: a trailing new user wire
+ * message is a turn or Edit (a root Edit is one new root user), and a path ending at an
+ * existing user message with no new user is a Reload. Only the idempotency key
+ * `forwardedProps.turnId` remains. The retired #528 fields are read only to prove absence.
+ */
+export interface NativeTreeAdmission {
   readonly turnId: string | undefined;
-  /** The opaque `transcript_revision` token, under `forwardedProps.runConfig.anywear`. */
-  readonly expectedRevision: unknown;
-  readonly editTarget: unknown;
-  readonly retryTarget: unknown;
-  /** Whether the retired #508 whole-reply anchor is present, whatever its value. */
-  readonly reloadTargetPresent: boolean;
-  /** The trailing consecutive user turns the Agent will admit as the new occurrence(s). */
+  readonly wireMessages: readonly NativeTreeWireMessage[];
   readonly trailingUserTexts: readonly string[];
-  /** Every textual user/assistant turn the browser placed on this request. */
   readonly messageTexts: readonly string[];
+  readonly retiredFieldPresent: boolean;
 }
 
 function messageTextOf(value: unknown): string | undefined {
@@ -1386,20 +1601,28 @@ function messageTextOf(value: unknown): string | undefined {
 }
 
 /**
- * Read the #528 admission fields and message texts from one browser `POST /chat` body.
+ * Read the native thread-tree admission fields from one browser `POST /chat` body.
  *
- * This is a structural read of the published AG-UI wire, not a Client-state guess: the
- * admission fields live at `forwardedProps.runConfig.anywear` and the stable turn key at
- * `forwardedProps.turnId` (ADR-0054 §2). A missing field is returned as `undefined` or `null`
- * so a scenario can name the refusal without throwing a parsing error first.
+ * This is a structural read of the published AG-UI wire: `messages` is the branch path and
+ * `forwardedProps.turnId` is the only admission control. The removed #528 revision and
+ * edit/retry/reload target names are checked for presence so a scenario can fail by name if
+ * a retired shape returns.
  */
-export function singleBranchAdmissionOf(body: unknown): SingleBranchAdmission {
+export function nativeTreeAdmissionOf(body: unknown): NativeTreeAdmission {
   const forwardedProps = isRecord(body) && isRecord(body.forwardedProps) ? body.forwardedProps : undefined;
-  const runConfig = forwardedProps !== undefined && isRecord(forwardedProps.runConfig)
-    ? forwardedProps.runConfig
-    : undefined;
-  const anywear = runConfig !== undefined && isRecord(runConfig.anywear) ? runConfig.anywear : undefined;
   const rawMessages = isRecord(body) && Array.isArray(body.messages) ? body.messages : [];
+  const wireMessages: NativeTreeWireMessage[] = [];
+  for (const message of rawMessages) {
+    if (!isRecord(message)) {
+      wireMessages.push({ id: undefined, role: undefined, text: undefined });
+      continue;
+    }
+    wireMessages.push({
+      id: textOf(message.id),
+      role: textOf(message.role),
+      text: messageTextOf(message),
+    });
+  }
   const trailing: string[] = [];
   for (let index = rawMessages.length - 1; index >= 0; index -= 1) {
     const message = rawMessages[index];
@@ -1414,15 +1637,46 @@ export function singleBranchAdmissionOf(body: unknown): SingleBranchAdmission {
     const text = messageTextOf(message);
     if (text !== undefined) messageTexts.push(text);
   }
+  const retired = new Set(['expectedRevision', 'editTarget', 'retryTarget', 'reloadTarget']);
+  const hasRetiredField = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.some(hasRetiredField);
+    if (!isRecord(value)) return false;
+    return Object.entries(value).some(([key, child]) => retired.has(key) || hasRetiredField(child));
+  };
   return {
     turnId: forwardedProps === undefined ? undefined : textOf(forwardedProps.turnId),
-    expectedRevision: anywear?.expectedRevision,
-    editTarget: anywear?.editTarget,
-    retryTarget: anywear?.retryTarget,
-    reloadTargetPresent: anywear !== undefined && Object.prototype.hasOwnProperty.call(anywear, 'reloadTarget'),
+    wireMessages,
     trailingUserTexts: trailing,
     messageTexts,
+    retiredFieldPresent: hasRetiredField(forwardedProps),
   };
+}
+
+/**
+ * The assistant wire message identity the native runtime adopts for one root reply.
+ *
+ * Mirrors the Agent's TREE-ID-01 rule over the public journal: the first root-scope
+ * `TEXT_MESSAGE_START`/`TEXT_MESSAGE_CONTENT`/`TEXT_MESSAGE_END` messageId, or the first root
+ * `TOOL_CALL_START.parentMessageId`, in seq order. Reasoning, child and activity frames report
+ * no adopted identity, so a terminal attempt without one is ephemeral and creates no node.
+ */
+export function adoptedAssistantWireIdOf(events: readonly AguiEvent[]): string | undefined {
+  for (const event of events) {
+    const payload = event.payload;
+    const subagentRunId = payload.subagentRunId;
+    if (typeof subagentRunId === 'string' && subagentRunId.length > 0) continue;
+    if (event.type === 'TEXT_MESSAGE_START' || event.type === 'TEXT_MESSAGE_CONTENT'
+      || event.type === 'TEXT_MESSAGE_END') {
+      const messageId = textOf(payload.messageId);
+      if (messageId !== undefined) return messageId;
+      continue;
+    }
+    if (event.type === 'TOOL_CALL_START') {
+      const parentMessageId = textOf(payload.parentMessageId);
+      if (parentMessageId !== undefined) return parentMessageId;
+    }
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1607,7 +1861,7 @@ export async function observeJournalKeepalives(options: {
   let response: globalThis.Response;
   try {
     response = await fetch(options.url, {
-      headers: { ...options.headers, Accept: 'text/event-stream' },
+      headers: { ...withAgentClientVersion(options.headers), Accept: 'text/event-stream' },
       signal: controller.signal,
     });
   } catch (error) {
@@ -1714,7 +1968,7 @@ export async function readPendingApprovals(
 ): Promise<AgentApproval[]> {
   const url = agentURLOf(serviceUrl, '/approvals');
   const response = await request.get(url, {
-    headers: { ...headers, Accept: 'application/json' },
+    headers: { ...withAgentClientVersion(headers), Accept: 'application/json' },
     timeout: AGENT_READ_TIMEOUT_MS,
   });
   const status = response.status();
@@ -1770,7 +2024,7 @@ export async function postDeletedApprovalDecision(
 ): Promise<DeletedRouteAnswer> {
   const url = agentURLOf(serviceUrl, `/approvals/${encodeURIComponent(approvalId)}`);
   const response = await request.post(url, {
-    headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
+    headers: { ...withAgentClientVersion(headers), Accept: 'application/json', 'Content-Type': 'application/json' },
     data: JSON.stringify({ approved: true }),
     timeout: AGENT_READ_TIMEOUT_MS,
   });
@@ -1802,7 +2056,7 @@ export async function postRunAgentInput(
   timeoutMs: number,
 ): Promise<number> {
   const response = await request.post(agentURLOf(serviceUrl, ''), {
-    headers: { ...headers, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+    headers: { ...withAgentClientVersion(headers), Accept: 'text/event-stream', 'Content-Type': 'application/json' },
     data: JSON.stringify(body),
     timeout: timeoutMs,
   });
@@ -1863,7 +2117,7 @@ export async function postRunAgentInputTurn(
 ): Promise<DirectChatTurn> {
   const url = agentURLOf(serviceUrl, '');
   const response = await request.post(url, {
-    headers: { ...headers, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+    headers: { ...withAgentClientVersion(headers), Accept: 'text/event-stream', 'Content-Type': 'application/json' },
     data: JSON.stringify(body),
     timeout: timeoutMs,
   });
