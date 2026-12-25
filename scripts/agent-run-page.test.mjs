@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   AGENT_RUN_PAGE_MAX_PAGES,
   AgentRunPageFailure,
+  adoptAgentClientVersionFloorForOfflineTest,
   protocolRunsOf,
   readAgentRunPage,
   wireEventsOf,
@@ -17,6 +18,9 @@ const HEADERS = {
   Authorization: 'Bearer deterministic-test-token',
   'X-AnyWear-Client-Version': '1',
 };
+// This unit test's fake request context is not the deployed Agent: adopt the exact floor the
+// test headers already present instead of resolving a live native_thread_tree capability.
+adoptAgentClientVersionFloorForOfflineTest(1);
 const CREATED_AT = '2026-12-23T14:38:02.400Z';
 
 function pageEvent(seq, type, fields = {}, anywear = {}) {

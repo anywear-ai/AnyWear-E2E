@@ -2,6 +2,7 @@ import type { APIRequestContext, Page, Response } from '@playwright/test';
 import {
   AGENT_READ_TIMEOUT_MS,
   agentURLOf,
+  withAgentClientVersion,
   type AguiEvent,
 } from './agent-chat.js';
 import {
@@ -261,38 +262,87 @@ export function toolCallArgumentsOf(
   }
 }
 
-/** One entry of `GET /chat/threads/{threadId}/messages`. */
+const THREAD_TREE_ORDINAL = /^(0|[1-9][0-9]*)$/;
+const THREAD_TREE_RESUME_STATUSES = new Set([
+  'running', 'waiting_children', 'waiting_approval', 'awaiting_grant',
+]);
+
+/** One node of the Agent's durable parented thread tree. */
+export interface ThreadTreeNode {
+  readonly nodeId: string;
+  readonly parentId: string | null;
+  readonly ordinal: string;
+  readonly kind: 'user' | 'assistant';
+  readonly runId: string;
+  readonly payload: {
+    readonly version: 1;
+    readonly messages: readonly Record<string, unknown>[];
+    readonly status?: Readonly<Record<string, unknown>>;
+  };
+  readonly createdAt: string;
+}
+
+/** One AG-UI wire message flattened from a tree node payload, in node then payload order. */
 export interface ThreadHistoryMessage {
   readonly runId: string;
   readonly message: Record<string, unknown>;
-  /** The canonical user occurrence the history exposes as the only Edit target. */
-  readonly occurrenceId?: string;
+  readonly nodeId: string;
+  readonly nodeKind: 'user' | 'assistant';
+  readonly ordinal: string;
 }
 
-/** The actions the canonical conversation read currently permits (#528). */
-export interface ThreadHistoryOperations {
-  readonly send: boolean;
-  readonly edit: boolean;
-  readonly retry: boolean;
+/** The active resumable run the first tree page reports (`resume` is first-page-only). */
+export interface ThreadResume {
+  readonly runId: string;
+  readonly status: 'running' | 'waiting_children' | 'waiting_approval' | 'awaiting_grant';
+  readonly lastEventSeq: number;
 }
 
-/** The complete conversation-wide history, after following every page cursor. */
+/** The complete stored tree, after following every immutable page cursor. */
 export interface ThreadHistory {
   readonly threadId: string;
-  /** The opaque revision every page of this read was bound to. */
-  readonly transcriptRevision: string;
-  /** The action eligibility reported by the first page of this read. */
-  readonly operations: ThreadHistoryOperations;
+  readonly snapshotOrdinal: string;
+  /** The server-default head: never a Client branch-selection write. */
+  readonly headId: string | null;
+  readonly nodes: readonly ThreadTreeNode[];
+  readonly resume: ThreadResume | null;
+  /** Every payload message of every node in ordinal order (shared transcript helpers use it). */
   readonly entries: readonly ThreadHistoryMessage[];
   readonly pages: number;
 }
 
+function threadTreeResumeOf(value: unknown, url: string): ThreadResume | null {
+  if (value === null) return null;
+  if (!isRecord(value)) {
+    throw new Error(`GET ${url} answered a malformed resume (${JSON.stringify(value)})`);
+  }
+  const runId = value.run_id;
+  const status = value.status;
+  const lastEventSeq = value.last_event_seq;
+  if (typeof runId !== 'string' || runId.length === 0
+    || typeof status !== 'string' || !THREAD_TREE_RESUME_STATUSES.has(status)
+    || typeof lastEventSeq !== 'number' || !Number.isSafeInteger(lastEventSeq) || lastEventSeq < 0) {
+    throw new Error(`GET ${url} answered a malformed resume (${JSON.stringify(value)})`);
+  }
+  return {
+    runId,
+    status: status as ThreadResume['status'],
+    lastEventSeq,
+  };
+}
+
 /**
- * Page the conversation-wide history read until `next_cursor` is null.
+ * Page the Agent's durable parented tree read (`GET /chat/threads/{threadId}/tree`) until
+ * `next_cursor` is null.
  *
- * The response is the Agent's own owner-scoped read, with the attempt's bearer.
- * A malformed page, a repeated cursor or more than 100 pages fails by name:
- * a partial history must never read as the whole conversation.
+ * The Option A read replaces the retired linear `/messages` route. The helper validates the
+ * stored shape the contract states: ascending decimal ordinals, a single immutable snapshot,
+ * parent ids naming earlier nodes, the server-default head among the stored nodes, the
+ * first-page-only resume object, and message payloads with wire ids. A malformed page, a
+ * changed snapshot or head, a repeated cursor or more than 100 pages fails by name: a partial
+ * or inconsistent tree must never read as the whole conversation. `entries` is a flattened
+ * view of every node payload for transcript helpers; assertions about branching use `nodes`,
+ * `headId` and parent links directly.
  */
 export async function readThreadHistory(
   request: APIRequestContext,
@@ -300,22 +350,26 @@ export async function readThreadHistory(
   headers: Record<string, string>,
   threadId: string,
 ): Promise<ThreadHistory> {
+  const nodes: ThreadTreeNode[] = [];
   const entries: ThreadHistoryMessage[] = [];
   let after: string | null = null;
   let pages = 0;
   let lastCursor: string | null = null;
-  let transcriptRevision: string | undefined;
-  let operations: ThreadHistoryOperations | undefined;
+  let snapshotOrdinal: string | undefined;
+  let headId: string | null | undefined;
+  let resume: ThreadResume | null | undefined;
+  let lastOrdinal = '0';
+  const seen = new Map<string, ThreadTreeNode>();
   do {
-    const query = new URLSearchParams({ limit: '50' });
+    const query = new URLSearchParams({ limit: '100' });
     if (after !== null) query.set('after', after);
-    const url = agentURLOf(serviceUrl, `/threads/${encodeURIComponent(threadId)}/messages?${query.toString()}`);
+    const url = agentURLOf(serviceUrl, `/threads/${encodeURIComponent(threadId)}/tree?${query.toString()}`);
     const response = await request.get(url, {
-      headers: { ...headers, Accept: 'application/json' },
+      headers: { ...withAgentClientVersion(headers), Accept: 'application/json' },
       timeout: AGENT_READ_TIMEOUT_MS,
     });
     if (response.status() !== 200) {
-      throw new Error(`GET ${url} answered HTTP ${response.status()} instead of the conversation history`);
+      throw new Error(`GET ${url} answered HTTP ${response.status()} instead of the parented thread tree`);
     }
     let body: unknown;
     try {
@@ -326,80 +380,145 @@ export async function readThreadHistory(
         { cause: error },
       );
     }
-    if (!isRecord(body) || body.thread_id !== threadId || !Array.isArray(body.messages)) {
-      throw new Error(`GET ${url} answered a malformed history page`);
+    if (!isRecord(body) || body.thread_id !== threadId) {
+      throw new Error(`GET ${url} answered a malformed thread-tree page for ${threadId}`);
     }
-    if (typeof body.transcript_revision !== 'string' || !/^(0|[1-9][0-9]*)$/.test(body.transcript_revision)) {
+    const pageSnapshot = body.snapshot_ordinal;
+    if (typeof pageSnapshot !== 'string' || !THREAD_TREE_ORDINAL.test(pageSnapshot)) {
       throw new Error(
-        `GET ${url} answered transcript_revision ${JSON.stringify(body.transcript_revision)} instead of a decimal revision token`,
+        `GET ${url} answered snapshot_ordinal ${JSON.stringify(pageSnapshot)} instead of a decimal ordinal string`,
       );
     }
-    const pageRevision = body.transcript_revision;
-    if (transcriptRevision !== undefined && pageRevision !== transcriptRevision) {
+    if (snapshotOrdinal !== undefined && pageSnapshot !== snapshotOrdinal) {
       throw new Error(
-        `GET ${url} changed transcript_revision from ${transcriptRevision} to ${pageRevision} inside one history read`,
+        `GET ${url} changed snapshot_ordinal from ${snapshotOrdinal} to ${pageSnapshot} inside one tree read`,
       );
     }
-    transcriptRevision = pageRevision;
-    const rawOperations = body.operations;
-    if (!isRecord(rawOperations) || typeof rawOperations.send !== 'boolean'
-      || typeof rawOperations.edit !== 'boolean' || typeof rawOperations.retry !== 'boolean') {
-      throw new Error(`GET ${url} answered operations without boolean send/edit/retry members`);
+    snapshotOrdinal = pageSnapshot;
+    const pageHead = body.head_id;
+    if (pageHead !== null && (typeof pageHead !== 'string' || pageHead.length === 0)) {
+      throw new Error(`GET ${url} answered head_id ${JSON.stringify(pageHead)} neither null nor a non-empty node id`);
     }
-    const pageOperations: ThreadHistoryOperations = {
-      send: rawOperations.send,
-      edit: rawOperations.edit,
-      retry: rawOperations.retry,
-    };
-    if (operations === undefined) operations = pageOperations;
+    if (headId !== undefined && pageHead !== headId) {
+      throw new Error(`GET ${url} changed head_id from ${String(headId)} to ${String(pageHead)} inside one tree read`);
+    }
+    headId = pageHead;
+    if (pages > 0 && body.resume !== null) {
+      throw new Error(`GET ${url} answered a resume on a later tree page; the contract reports it on the first page only`);
+    }
+    if (pages === 0) resume = threadTreeResumeOf(body.resume, url);
+    if (!Array.isArray(body.nodes)) {
+      throw new Error(`GET ${url} answered no nodes array`);
+    }
+    for (const raw of body.nodes) {
+      if (!isRecord(raw)) throw new Error(`GET ${url} answered a node that is not an object`);
+      const nodeId = textOf(raw.node_id);
+      const parentId = raw.parent_id;
+      const ordinal = raw.ordinal;
+      const kind = raw.kind;
+      const runId = textOf(raw.run_id);
+      const createdAt = textOf(raw.created_at);
+      const payload = raw.payload;
+      if (nodeId === undefined || runId === undefined || createdAt === undefined
+        || typeof ordinal !== 'string' || !THREAD_TREE_ORDINAL.test(ordinal)
+        || (kind !== 'user' && kind !== 'assistant')
+        || (parentId !== null && (typeof parentId !== 'string' || parentId.length === 0))
+        || !isRecord(payload) || payload.version !== 1 || !Array.isArray(payload.messages)) {
+        throw new Error(`GET ${url} answered a malformed tree node (${JSON.stringify(raw).slice(0, 500)})`);
+      }
+      const payloadMessages: Record<string, unknown>[] = [];
+      for (const [index, message] of payload.messages.entries()) {
+        if (!isRecord(message) || typeof message.role !== 'string' || typeof message.id !== 'string'
+          || message.id.length === 0) {
+          throw new Error(
+            `GET ${url} node ${nodeId} payload message ${index} is not an AG-UI wire message with an id and role`,
+          );
+        }
+        payloadMessages.push(message);
+      }
+      if (kind === 'assistant') {
+        const status = payload.status;
+        const complete = isRecord(status) && status.type === 'complete' && status.reason === 'unknown';
+        const incomplete = isRecord(status) && status.type === 'incomplete'
+          && (status.reason === 'cancelled' || status.reason === 'error');
+        if (!complete && !incomplete) {
+          throw new Error(
+            `GET ${url} assistant node ${nodeId} carries status ${JSON.stringify(status)} `
+            + 'instead of complete/unknown or incomplete/cancelled|error',
+          );
+        }
+      } else if (payload.status !== undefined) {
+        throw new Error(`GET ${url} user node ${nodeId} carries an assistant-only status`);
+      }
+      if (kind === 'user' && (payloadMessages.length !== 1 || payloadMessages[0].role !== 'user'
+        || payloadMessages[0].id !== nodeId)) {
+        throw new Error(
+          `GET ${url} user node ${nodeId} does not carry the one admitted user wire message whose id is the node id`,
+        );
+      }
+      if (seen.has(nodeId)) {
+        throw new Error(`GET ${url} repeated tree node ${nodeId} across pages`);
+      }
+      if (BigInt(ordinal) <= BigInt(lastOrdinal)) {
+        throw new Error(
+          `GET ${url} node ${nodeId} ordinal ${ordinal} does not advance past ${lastOrdinal}`,
+        );
+      }
+      if (parentId !== null) {
+        const parent = seen.get(parentId);
+        if (parent === undefined) {
+          throw new Error(`GET ${url} node ${nodeId} names parent ${parentId}, which is not an earlier stored node`);
+        }
+        if (BigInt(parent.ordinal) >= BigInt(ordinal)) {
+          throw new Error(`GET ${url} node ${nodeId} ordinal ${ordinal} is not after its parent ${parentId}`);
+        }
+      }
+      const node: ThreadTreeNode = {
+        nodeId,
+        parentId,
+        ordinal,
+        kind,
+        runId,
+        payload: {
+          version: 1,
+          messages: payloadMessages,
+          ...(kind === 'assistant' ? { status: payload.status as Record<string, unknown> } : {}),
+        },
+        createdAt,
+      };
+      nodes.push(node);
+      seen.set(nodeId, node);
+      for (const message of payloadMessages) {
+        entries.push({ runId, message, nodeId, nodeKind: kind, ordinal });
+      }
+      lastOrdinal = ordinal;
+    }
     const next = body.next_cursor;
     if (next !== null && (typeof next !== 'string' || next.length === 0)) {
       throw new Error(`GET ${url} answered next_cursor neither null nor a non-empty cursor`);
     }
-    for (const raw of body.messages) {
-      if (!isRecord(raw) || typeof raw.run_id !== 'string' || !isRecord(raw.message)
-        || typeof raw.message.role !== 'string' || typeof raw.message.id !== 'string') {
-        throw new Error(`GET ${url} answered a history entry without run_id and an AG-UI message id/role`);
-      }
-      let occurrenceId: string | undefined;
-      if (raw.occurrence_id !== undefined) {
-        if (typeof raw.occurrence_id !== 'string' || !/^user:.+:[0-9]+$/.test(raw.occurrence_id)) {
-          throw new Error(
-            `GET ${url} answered occurrence_id ${JSON.stringify(raw.occurrence_id)} instead of a canonical user occurrence`,
-          );
-        }
-        occurrenceId = raw.occurrence_id;
-      }
-      if (raw.message.role === 'user') {
-        if (occurrenceId === undefined) {
-          throw new Error(`GET ${url} answered a user history entry without its canonical occurrence_id`);
-        }
-        if (typeof raw.message.content === 'string' && raw.message.id !== occurrenceId) {
-          throw new Error(
-            `GET ${url} answered text-only user ${occurrenceId} with message id ${JSON.stringify(raw.message.id)}`,
-          );
-        }
-      } else if (occurrenceId !== undefined) {
-        throw new Error(`GET ${url} answered a non-user ${String(raw.message.role)} entry with occurrence_id ${occurrenceId}`);
-      }
-      entries.push({ runId: raw.run_id, message: raw.message, ...(occurrenceId === undefined ? {} : { occurrenceId }) });
-    }
     if (next !== null && next === lastCursor) {
-      throw new Error(`GET ${url} repeated next_cursor ${next}; the history pager did not advance`);
+      throw new Error(`GET ${url} repeated next_cursor ${next}; the tree pager did not advance`);
     }
     lastCursor = next;
     after = next;
     pages += 1;
-    if (pages > 100) throw new Error(`GET ${url} did not finish within 100 history pages`);
+    if (pages > 100) throw new Error(`GET ${url} did not finish within 100 tree pages`);
   } while (after !== null);
-  if (transcriptRevision === undefined || operations === undefined) {
-    throw new Error(`GET the conversation history for ${threadId} returned no page`);
+  if (snapshotOrdinal === undefined || headId === undefined || resume === undefined) {
+    throw new Error(`GET the parented thread tree for ${threadId} returned no page`);
   }
-  return { threadId, transcriptRevision, operations, entries, pages };
+  if (nodes.length === 0 ? headId !== null : headId === null || !seen.has(headId)) {
+    throw new Error(
+      `GET the parented thread tree for ${threadId} answered head_id ${String(headId)} `
+      + `for ${nodes.length} stored node(s); the head must be null only for an empty tree and otherwise name a stored node`,
+    );
+  }
+  return { threadId, snapshotOrdinal, headId, nodes, resume, entries, pages };
 }
 
 /** One `ACTIVITY_SNAPSHOT`-shaped history message, validated as refs-only. */
-export function historyActivityOf(entry: ThreadHistoryMessage): ImageActivitySnapshot | undefined {
+export function historyActivityOf(entry: { readonly message: Record<string, unknown> }): ImageActivitySnapshot | undefined {
   const message = entry.message;
   if (message.role !== 'activity' || message.activityType !== ANYWEAR_IMAGE_ACTIVITY_TYPE) return undefined;
   const messageId = textOf(message.id);
@@ -419,9 +538,8 @@ export interface AgentImageCapability {
   readonly types: readonly string[];
   readonly maxImagesPerMessage: number;
   readonly maxImagesPerReply: number;
-  readonly edit: boolean;
-  readonly retry: boolean;
-  readonly revisionCursor: boolean;
+  /** The Phase 2 native thread-tree capability the image history read rides on (#549). */
+  readonly nativeThreadTree: { readonly version: 1; readonly minClientVersion: number };
 }
 
 /**
@@ -435,7 +553,7 @@ export async function readAgentImageCapabilities(
 ): Promise<AgentImageCapability> {
   const url = agentURLOf(serviceUrl, '/capabilities');
   const response = await request.get(url, {
-    headers: { ...headers, Accept: 'application/json' },
+    headers: { ...withAgentClientVersion(headers), Accept: 'application/json' },
     timeout: AGENT_READ_TIMEOUT_MS,
   });
   if (response.status() !== 200) {
@@ -453,10 +571,21 @@ export async function readAgentImageCapabilities(
     || typeof output.max_images_per_message !== 'number') {
     throw new Error(`The deployed agent capabilities precondition failed: GET ${url} answered a malformed image capability shape`);
   }
-  if (typeof body.edit !== 'boolean' || typeof body.retry !== 'boolean' || typeof body.revision_cursor !== 'boolean') {
+  if (!isRecord(body.native_thread_tree) || body.native_thread_tree.version !== 1
+    || typeof body.native_thread_tree.min_client_version !== 'number'
+    || !Number.isSafeInteger(body.native_thread_tree.min_client_version)
+    || body.native_thread_tree.min_client_version < 1) {
     throw new Error(
-      `The deployed agent capabilities precondition failed: GET ${url} answered no boolean edit/retry/revision_cursor single-branch flags`,
+      `The deployed agent capabilities precondition failed: GET ${url} answered no valid native_thread_tree capability `
+      + `(${JSON.stringify(body.native_thread_tree)})`,
     );
+  }
+  for (const retired of ['edit', 'retry', 'revision_cursor']) {
+    if (Object.prototype.hasOwnProperty.call(body, retired)) {
+      throw new Error(
+        `The deployed agent capabilities precondition failed: GET ${url} still advertises the retired #528 ${retired} flag`,
+      );
+    }
   }
   return {
     available: input.available,
@@ -464,9 +593,10 @@ export async function readAgentImageCapabilities(
     types: input.types as string[],
     maxImagesPerMessage: input.max_images_per_message,
     maxImagesPerReply: output.max_images_per_message,
-    edit: body.edit,
-    retry: body.retry,
-    revisionCursor: body.revision_cursor,
+    nativeThreadTree: {
+      version: 1,
+      minClientVersion: body.native_thread_tree.min_client_version,
+    },
   };
 }
 
