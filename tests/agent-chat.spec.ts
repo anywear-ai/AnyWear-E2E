@@ -168,6 +168,7 @@ import {
   renderedTopLevelReplyCount,
   type RootReplyFigure,
 } from './support/agent-delegated.js';
+import { subagentParentToolCallIdsOf } from './support/agent-history.js';
 import { committedReplyShowsExpectedText } from './support/committed-reply-visibility.js';
 import { rootFigureLoadState } from './support/root-figure-load.js';
 import { showWardrobeImagePrompt } from './support/show-wardrobe-prompt.js';
@@ -5913,8 +5914,16 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       ));
       expect(rootAssistantEntries.length, 'canonical history still carries a root-owned assistant reply')
         .toBeGreaterThan(0);
-      expect(rootAssistantEntries.every((entry) => !JSON.stringify(entry.message).includes(delegated.childRunId)),
-        'no root-owned assistant history record is attributed to the child run').toBe(true);
+      const taskOwnerEntries = rootAssistantEntries.filter((entry) => (
+        Array.isArray(entry.message.toolCalls)
+        && entry.message.toolCalls.some((call) => recordOf(call) && textOf(call.id) === delegated.toolCallId)
+      ));
+      expect(taskOwnerEntries, 'exactly one root-owned assistant record owns the delegated task call').toHaveLength(1);
+      const taskOwner = taskOwnerEntries[0];
+      if (taskOwner === undefined) throw new Error('the delegated task call has no root-owned assistant record');
+      expect(subagentParentToolCallIdsOf(taskOwner.message),
+        'the root task record carries the parent-link metadata needed to restore the TaskCard')
+        .toEqual({ [delegated.childRunId]: delegated.toolCallId });
       expect(childAssistantEntries.length,
         'the assistant node persists the delegated child transcript under its durable subagentRunId')
         .toBeGreaterThan(0);
