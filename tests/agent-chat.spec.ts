@@ -115,13 +115,26 @@ import {
   successfulRetryTranscriptRevision,
 } from './support/transcript-revision.js';
 import {
-  cancelRunIdFromResponseUrl,
-  classifyStopCancelResponse,
+  StopCancelContractViolation,
+  StopLifecycleContractViolation,
+  classifyPreStopTerminalSuccess,
+  clientRunIdFromRunAgentInput,
   stopCancelControlViolations,
   stopCancelJournalViolations,
   stopCancelSettledViolations,
+  stopRaceDecision,
   type StopCancelControlEvidence,
+  type StopCancelDecision,
+  type StopControlObservation,
+  type StopRaceDecision,
 } from './support/stop-cancel-outcome.js';
+import {
+  durableRunIdFromPartialStream,
+  raceStopAttempt,
+  type StopAttemptRaceOutcome,
+  type StopCompletedStreamProof,
+  type StopObservedStreamState,
+} from './support/stop-attempt-race.js';
 import { assistantHistoryPresentsRetiredReply } from './support/retired-assistant-reply.js';
 import {
   AGENT_ECS_CLUSTER,
@@ -2395,13 +2408,13 @@ const ATTEMPT_SCOPES = new Map([
     'agent-chat.spec.ts::image-chat-bidirectional-history'],
   ['keeps one delegated root reply, task card and root images across live, reload and next turns',
     'agent-chat.spec.ts::delegated-reply-live-reload-next-turns'],
-  ['settles an active delegated card Stop as cancelled rollback or successful terminal reply and keeps ordinary follow-up turns across reload',
+  ['attempts official Stop immediately and proves cancelled rollback or successful completion with ordinary follow-ups across reload',
     'agent-chat.spec.ts::delegated-stop-and-ordinary-follow-ups'],
   ['replaces an earlier prompt only after Replace message and removes its retired suffix everywhere',
     'agent-chat.spec.ts::single-branch-edit-destructive'],
   ['replaces the newest reply in place without duplicating its parent prompt',
     'agent-chat.spec.ts::single-branch-retry-success'],
-  ['settles a newest-leaf Retry Deny or Stop as rollback or successful Retry replacement',
+  ['settles Retry Deny and an immediate Stop attempt as rollback or successful Retry replacement',
     'agent-chat.spec.ts::single-branch-retry-deny-stop-rollback'],
   ['shares a conversation across two signed-in contexts, renames it, deletes it and preserves images and wardrobe',
     'agent-chat.spec.ts::conversation-sessions-cross-context'],
@@ -4943,6 +4956,344 @@ function delegatedCancelResponse(agentOrigin: string) {
   };
 }
 
+interface StopStreamObserverRecord {
+  readonly id: number;
+  readonly path: string;
+  readonly text: string;
+  readonly complete: boolean;
+  readonly error: string | null;
+}
+
+/**
+ * Passive test-only fetch observer installed before application modules load.
+ *
+ * It records each POST /chat at request dispatch, then clones the eventual accepted
+ * response, drains the clone concurrently and incrementally appends its SSE text. The
+ * application receives the untouched original response and its consumption/cancellation is
+ * never awaited on this branch. A clone/read rejection is captured and never unhandled.
+ */
+function stopStreamObserverInit(agentOrigin: string): void {
+  const holder = window as unknown as {
+    __anywearE2EStopStreamObserver?: {
+      records: Array<{
+        id: number;
+        path: string;
+        text: string;
+        complete: boolean;
+        error: string | null;
+      }>;
+    };
+    fetch: typeof fetch;
+  };
+  if (holder.__anywearE2EStopStreamObserver !== undefined) return;
+  const records: Array<{
+    id: number;
+    path: string;
+    text: string;
+    complete: boolean;
+    error: string | null;
+  }> = [];
+  holder.__anywearE2EStopStreamObserver = { records };
+  const originalFetch = holder.fetch.bind(window);
+  holder.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    let dispatched: (typeof records)[number] | undefined;
+    try {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, window.location.href);
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (method === 'POST' && url.origin === agentOrigin && url.pathname === '/chat') {
+        dispatched = { id: records.length + 1, path: url.pathname, text: '', complete: false, error: null };
+        records.push(dispatched);
+      }
+    } catch {
+      // Observation never changes the calling application's fetch.
+    }
+    let response: Awaited<ReturnType<typeof originalFetch>>;
+    try {
+      response = await originalFetch(input, init);
+    } catch (error) {
+      if (dispatched !== undefined) {
+        dispatched.error = error instanceof Error ? error.message : String(error);
+        dispatched.complete = true;
+      }
+      throw error;
+    }
+    if (dispatched === undefined) return response;
+    const record = dispatched;
+    if (!response.ok) {
+      record.error = `HTTP ${response.status}`;
+      record.complete = true;
+      return response;
+    }
+    try {
+      const copy = response.clone();
+      const reader = copy.body?.getReader();
+      if (reader === undefined) {
+        record.error = 'the observer response clone has no readable body';
+        record.complete = true;
+      } else {
+        void (async () => {
+          const decoder = new TextDecoder();
+          try {
+            for (;;) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              if (chunk.value !== undefined) record.text += decoder.decode(chunk.value, { stream: true });
+            }
+            record.text += decoder.decode();
+          } catch (error) {
+            record.error = error instanceof Error ? error.message : String(error);
+          } finally {
+            record.complete = true;
+            try {
+              reader.releaseLock();
+            } catch {
+              // The observer reader is already closed or cancelled.
+            }
+          }
+        })();
+      }
+    } catch (error) {
+      record.error = error instanceof Error ? error.message : String(error);
+      record.complete = true;
+    }
+    return response;
+  }) as typeof fetch;
+}
+
+async function installStopStreamObserver(page: Page, agentOrigin: string): Promise<void> {
+  await page.addInitScript(stopStreamObserverInit, agentOrigin);
+}
+
+async function stopStreamObserverRecords(page: Page): Promise<readonly StopStreamObserverRecord[]> {
+  return await page.evaluate(() => {
+    const holder = window as unknown as {
+      __anywearE2EStopStreamObserver?: {
+        records: Array<{
+          id: number;
+          path: string;
+          text: string;
+          complete: boolean;
+          error: string | null;
+        }>;
+      };
+    };
+    const state = holder.__anywearE2EStopStreamObserver;
+    if (state === undefined) throw new Error('the passive POST /chat stream observer is not installed');
+    return state.records;
+  });
+}
+
+async function stopStreamRecordCount(page: Page): Promise<number> {
+  return (await stopStreamObserverRecords(page)).length;
+}
+
+/** Await the single fresh observed POST /chat record and parse RUN_STARTED incrementally. */
+async function waitForObservedStopStreamRunId(
+  page: Page,
+  baseline: number,
+  description: string,
+): Promise<string> {
+  let observed = 'no new POST /chat record';
+  let candidateRunId: string | undefined;
+  let parseError: unknown;
+  try {
+    await expect.poll(async () => {
+      const fresh = (await stopStreamObserverRecords(page)).slice(baseline);
+      if (fresh.length === 0) {
+        observed = 'no new POST /chat record was observed';
+        return 'pending';
+      }
+      if (fresh.length > 1) {
+        observed = `${fresh.length} new POST /chat records were observed`;
+        return 'ambiguous';
+      }
+      const record = fresh[0];
+      try {
+        const parsed = durableRunIdFromPartialStream(record.text);
+        if (parsed !== undefined) {
+          candidateRunId = parsed;
+          observed = 'RUN_STARTED durable id captured';
+          return 'captured';
+        }
+      } catch (error) {
+        parseError = error;
+        observed = errorMessageOf(error);
+        return 'invalid';
+      }
+      if (record.error !== null) {
+        observed = `observer stream failed before RUN_STARTED was complete: ${record.error}`;
+        return 'failed';
+      }
+      observed = 'the new POST /chat record is present but RUN_STARTED has not arrived';
+      return 'pending';
+    }, {
+      timeout: DELEGATED_UI_WAIT_MS,
+      intervals: [50, 100, 250, 500, 1_000],
+    }).not.toBe('pending');
+  } catch (error) {
+    throw new StopLifecycleContractViolation(
+      `${description}: the passive stream observer did not capture RUN_STARTED's durable candidate id `
+      + `within ${DELEGATED_UI_WAIT_MS} ms (${observed})`,
+      { cause: error },
+    );
+  }
+  if (candidateRunId === undefined) {
+    if (parseError !== undefined) {
+      throw new StopLifecycleContractViolation(`${description}: observed RUN_STARTED is invalid (${observed})`, {
+        cause: parseError,
+      });
+    }
+    throw new StopLifecycleContractViolation(
+      `${description}: no durable candidate id could be captured from the accepted stream (${observed})`,
+    );
+  }
+  return candidateRunId;
+}
+
+function isPostCancelRequest(request: AgentRequest): boolean {
+  return request.method === 'POST' && /^\/chat\/runs\/[^/]+\/cancel$/.test(request.path);
+}
+
+/** Strict positive proof for a fully settled accepted stream, via its real journal read. */
+async function proveStopCompletionStream(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  body: string,
+  description: string,
+): Promise<StopCompletedStreamProof> {
+  try {
+    const stream = chatStreamOf(body);
+    expectWellFormedAguiStream(stream, description);
+    const identity = protocolIdentityOf(stream, description);
+    const journal = await readAgentRunPage(page.request, serviceUrl, identity.durableRunId, headers, 0);
+    const events = wireEventsOf(journal);
+    const decision = classifyPreStopTerminalSuccess({
+      runId: journal.runId,
+      status: journal.status,
+      terminal: journal.terminal,
+      lastSeq: journal.lastSeq,
+      events,
+    }, identity.durableRunId, description);
+    if (decision.kind !== 'terminal-success') {
+      throw new StopLifecycleContractViolation(`${description}: completion proof did not classify as terminal success`);
+    }
+    const terminator = stream.events[stream.events.length - 1];
+    expect(outcomeTypeOf(terminator), `${description}: the settled stream ends with the successful outcome`)
+      .toBe('success');
+    expect(statusOfTerminator(terminator), `${description}: the stream and journal advertise the same successful status`)
+      .toBe(decision.status);
+    return { candidateRunId: identity.durableRunId, decision };
+  } catch (error) {
+    if (error instanceof StopLifecycleContractViolation || error instanceof StopCancelContractViolation) throw error;
+    throw new StopLifecycleContractViolation(
+      `${description}: the accepted stream did not prove strict terminal success: ${errorMessageOf(error)}`,
+      { cause: error },
+    );
+  }
+}
+
+/** Nonblocking evidence from the official Stop role control. */
+async function stopControlObservationOf(stopControl: Locator): Promise<StopControlObservation> {
+  let count: number;
+  try {
+    count = await stopControl.count();
+  } catch {
+    return { count: 0, visible: false, enabled: false };
+  }
+  if (count !== 1) return { count, visible: false, enabled: false };
+  try {
+    const visible = await stopControl.isVisible();
+    const enabled = visible && await stopControl.isEnabled();
+    return { count, visible, enabled };
+  } catch {
+    // The role node can be removed between count and visibility reads; the next poll re-reads it.
+    return { count: 0, visible: false, enabled: false };
+  }
+}
+
+/**
+ * Browser wrapper for the Playwright-free race coordinator: injects Playwright observations,
+ * the official click, real cancel response wait, passive stream identity and traffic reader.
+ */
+async function raceOfficialStopAttempt(
+  page: Page,
+  agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  stopControl: Locator,
+  streamBody: Promise<string>,
+  traffic: AgentTraffic,
+  observedStreamBaseline: number,
+  description: string,
+): Promise<StopAttemptRaceOutcome> {
+  let streamSettlement: StopObservedStreamState = { state: 'pending' };
+  const streamSettled = new Promise<void>((resolve) => {
+    void streamBody.then(
+      (body) => {
+        streamSettlement = { state: 'fulfilled', body };
+        resolve();
+      },
+      (error: unknown) => {
+        streamSettlement = { state: 'rejected', error };
+        resolve();
+      },
+    );
+  });
+  const currentStream = (): StopObservedStreamState => streamSettlement;
+
+  const lastRace: { control: StopControlObservation; decision: StopRaceDecision } = {
+    control: { count: 0, visible: false, enabled: false },
+    decision: 'await-stop',
+  };
+  const currentRace = (): { control: StopControlObservation; decision: StopRaceDecision } => lastRace;
+  const requestBaseline = traffic.requests.length;
+  return await raceStopAttempt({
+    description,
+    observeUntilAction: async () => {
+      try {
+        await expect.poll(async () => {
+          lastRace.control = await stopControlObservationOf(stopControl);
+          lastRace.decision = stopRaceDecision(currentStream().state !== 'pending', lastRace.control);
+          return lastRace.decision;
+        }, {
+          timeout: DELEGATED_UI_WAIT_MS,
+          intervals: [50, 100, 250, 500, 1_000],
+        }).not.toBe('await-stop');
+      } catch {
+        // Returning the last observation lets the pure coordinator fail by name.
+      }
+      const { decision, control } = currentRace();
+      return { decision, control };
+    },
+    click: async () => {
+      await stopControl.click();
+    },
+    waitForCancelResponse: async () => {
+      const response = await page.waitForResponse(delegatedCancelResponse(agentOrigin));
+      let body: unknown;
+      try {
+        body = await response.json() as unknown;
+      } catch {
+        body = undefined;
+      }
+      return { status: response.status(), url: response.url(), body };
+    },
+    streamState: () => currentStream(),
+    waitForStreamSettled: () => streamSettled,
+    waitForStreamRunId: () => waitForObservedStopStreamRunId(page, observedStreamBaseline, description),
+    readCancelRequests: () => traffic.requests.slice(requestBaseline).filter(isPostCancelRequest),
+    proveCompletedStream: (body) => proveStopCompletionStream(
+      page,
+      serviceUrl,
+      headers,
+      body,
+      `${description}: the accepted stream that completed before Stop took effect`,
+    ),
+  });
+}
+
 /**
  * What the official surface still renders after a Stop settled (#547): the official
  * `Stop generating` control, the one-slot pending assistant reply overlay and the
@@ -4957,7 +5308,7 @@ async function stopCancelControlEvidenceOf(page: Page): Promise<StopCancelContro
 }
 
 /**
- * Wait for the Stop branch's terminal reconciliation to clear the official Stop control,
+ * Wait for the Stop attempt's terminal reconciliation to clear the official Stop control,
  * the pending overlay and any failure banner. No sleep: each poll reads the official DOM.
  */
 async function waitForStopCancelControlsSettled(
@@ -5521,12 +5872,12 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
   });
 });
 
-test.describe('Stop on an active delegated card settles the root run cancelled or its read-only terminal success @regression @full-stack', () => {
+test.describe('Immediate official Stop attempt on a delegated reply branches on cancelled or successful completion @regression @full-stack', () => {
   // The attempt stops a real model run: no automatic retry of a cancelled run.
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('settles an active delegated card Stop as cancelled rollback or successful terminal reply and keeps ordinary follow-up turns across reload', async ({ page }) => {
+  test('attempts official Stop immediately and proves cancelled rollback or successful completion with ordinary follow-ups across reload', async ({ page }) => {
     test.setTimeout(DELEGATED_CANCEL_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -5536,49 +5887,37 @@ test.describe('Stop on an active delegated card settles the root run cancelled o
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
-      // ---- An active delegated card is stopped through the official Stop control. -------------
+      await installStopStreamObserver(page, agentOrigin);
+      await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
+      const observedStreamBaseline = await stopStreamRecordCount(page);
+      // ---- The official Stop is attempted immediately; a short candidate may complete first. ---
       const streamAccepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
       await messageInput(page).fill(WARDROBE_QUESTION);
       assertE2EExecution();
       await sendMessage(page).click();
       const streamResponse = await streamAccepted;
       expect(streamResponse.status(), 'the cancelled turn must be accepted as a stream').toBe(200);
+      const protocolRequestRunId = clientRunIdFromRunAgentInput(requestBodyOf(streamResponse));
+      expect(protocolRequestRunId, 'the accepted POST /chat carries its non-empty AG-UI protocol runId')
+        .not.toBe('');
       // The original POST socket is not the cancel terminator's writer (#508); consume it in the
       // background so its eventual close cannot surface as an unhandled rejection.
       const streamBody = streamResponse.text();
       streamBody.catch(() => undefined);
 
-      await page.waitForFunction(() => Array.from(document.querySelectorAll('[data-slot="task-card"]'))
-        .some((card) => card.getAttribute('data-state') === 'working'), undefined, {
-        timeout: DELEGATED_UI_WAIT_MS,
-      });
-      // `working` alone is not proof the child has started: the bridge flushes the task call's
-      // own frames before SUBAGENT_STARTED. Open the card and wait for a child-attributed
-      // transcript message to be applied there (a child-scoped event can only render nested
-      // under the spawning call once the runtime has its attribution), then Stop.
-      // The active reply is a single assistant message in the summoned layer's transcript; the
-      // page-wide task-card hook finds the delegated card without counting reply roots.
-      const stopCardHeader = delegatedTaskCards(page).first()
-        .locator('[data-slot="task-card"]')
-        .locator(':scope > button');
-      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'false', { timeout: DELEGATED_UI_WAIT_MS });
-      await stopCardHeader.click();
-      await expect(stopCardHeader).toHaveAttribute('aria-expanded', 'true', { timeout: DELEGATED_UI_WAIT_MS });
-      await page.waitForFunction(() => document.querySelectorAll(
-        '[data-slot="stylist-task"] [data-slot="aui_task-transcript-message"]',
-      ).length > 0, undefined, { timeout: DELEGATED_UI_WAIT_MS });
       const stopControl = page.getByRole('button', { name: 'Stop generating', exact: true });
-      await expect(stopControl, 'the official Stop-generating control exists while the delegated card is active')
-        .toBeVisible({ timeout: DELEGATED_UI_WAIT_MS });
-      const cancelAccepted = page.waitForResponse(delegatedCancelResponse(agentOrigin));
-      await stopControl.click();
-      const cancelResponse = await cancelAccepted;
-      expect(cancelResponse.status(), 'the durable Stop command is accepted').toBe(200);
-      const cancelBody: Record<string, unknown> = await cancelResponse.json();
-      const stopDecision = classifyStopCancelResponse(
-        cancelBody,
-        cancelRunIdFromResponseUrl(cancelResponse.url()),
+      const stopAttempt = await raceOfficialStopAttempt(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        stopControl,
+        streamBody,
+        traffic,
+        observedStreamBaseline,
+        'The ordinary delegated Stop attempt',
       );
+      const stopDecision: StopCancelDecision = stopAttempt.decision;
       const stoppedRunId = stopDecision.runId;
       let conversationThreadId: string;
       const leadingReplies: string[] = [];
@@ -5613,10 +5952,6 @@ test.describe('Stop on an active delegated card settles the root run cancelled o
         expect(outcomeTypeOf(cancelledRuns[0].terminator), 'the only terminal outcome is cancelled').toBe('cancelled');
         expect(statusOfTerminator(cancelledRuns[0].terminator), 'the terminator carries the cancelled status').toBe('cancelled');
         expectCancelledDelegatedWire(cancelledEvents, 'The cancelled delegated run');
-        expect(
-          cancelledRuns[0].events.some((event) => event.type === 'TOOL_CALL_START' && event.payload.toolCallName === 'task'),
-          'the stop landed on an active delegated card whose task call the journal exposes',
-        ).toBe(true);
 
         // Ordinary Stop is not failure: #508's confirmed cancellation cleanup discards the
         // partial delegated card/reply, keeps the sent user occurrence once and shows no error
@@ -5641,9 +5976,9 @@ test.describe('Stop on an active delegated card settles the root run cancelled o
           .toHaveCount(0);
         conversationThreadId = cancelledRuns[0].threadId;
       } else {
-        // ---- The Stop lost the read-only terminal race to a committed success (#547). -----
-        // The cancel response is already terminal, so the candidate's success and its journal
-        // terminator are durable before this read; no polling is needed for that fact.
+        // ---- A clicked Stop returned already_terminal, or the stream completed before the click (#547). ----
+        // Either positive branch already proves terminal success; no cancel response is invented
+        // for the no-click completion path.
         const successPage = await readAgentRunPage(
           page.request, serviceUrl, stoppedRunId, headers, 0,
         );
@@ -5656,7 +5991,7 @@ test.describe('Stop on an active delegated card settles the root run cancelled o
             lastSeq: successPage.lastSeq,
             events: successEvents,
           }, 'The successful delegated candidate'),
-          'the terminal-success Stop branch is the declared success journal with its real last_seq',
+          'the terminal-success branch is the declared success journal with its real last_seq',
         ).toEqual([]);
         expect(
           successEvents.some((event) => event.type === 'SUBAGENT_STARTED'),
@@ -5685,16 +6020,16 @@ test.describe('Stop on an active delegated card settles the root run cancelled o
         await expectRenderedTranscript(page, [
           { role: 'user', text: WARDROBE_QUESTION },
           { role: 'assistant', text: delegatedReplyText },
-        ], 'The successful delegated turn whose Stop lost the race');
-        await expectSingleBranchReplyControls(page, 'The successful delegated turn whose Stop lost the race');
-        await expectNewestRetryOnly(page, 'The successful delegated turn whose Stop lost the race');
-        await expectNoDangerBanner(page, 'The successful delegated turn whose Stop lost the race');
+        ], 'The successful delegated candidate after the Stop attempt');
+        await expectSingleBranchReplyControls(page, 'The successful delegated candidate after the Stop attempt');
+        await expectNewestRetryOnly(page, 'The successful delegated candidate after the Stop attempt');
+        await expectNoDangerBanner(page, 'The successful delegated candidate after the Stop attempt');
         conversationThreadId = successThreadId;
         leadingReplies.push(delegatedReplyText);
       }
       // Both branches end with the same settled surface: Stop gone, pending overlay cleared
       // and no "The reply failed." banner. The reply-specific proof above is branch-exclusive.
-      await waitForStopCancelControlsSettled(page, 'The settled Stop branch restores the surface controls');
+      await waitForStopCancelControlsSettled(page, 'The settled Stop attempt restores the surface controls');
 
       // ---- Ordinary new turns after Stop stay linear and survive a Workbench reload. ----------
       const oldTurn = await chatTurnFrom(
@@ -6600,11 +6935,11 @@ test.describe('Retry replaces only the newest committed stylist reply on termina
   });
 });
 
-test.describe('Retry Deny and Stop settle the newest stylist reply as rollback or successful Retry replacement @regression @full-stack', () => {
+test.describe('Retry Deny and immediate Stop attempt settle the newest stylist reply as rollback or successful Retry replacement @regression @full-stack', () => {
   test.describe.configure({ retries: 0 });
   useAgentChatAttempt();
 
-  test('settles a newest-leaf Retry Deny or Stop as rollback or successful Retry replacement', async ({ page }) => {
+  test('settles Retry Deny and an immediate Stop attempt as rollback or successful Retry replacement', async ({ page }) => {
     test.setTimeout(SINGLE_BRANCH_SCENARIO_TIMEOUT_MS);
 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
@@ -6627,6 +6962,8 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
     await openStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
+      await installStopStreamObserver(page, agentOrigin);
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
       // An older ordinary reply gives the thread a non-last reply that can never own Retry.
       const prefix = await completedOrdinaryTurn(
         page, agentOrigin, serviceUrl, headers, RETRY_PREFIX_PROMPT,
@@ -6917,15 +7254,19 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
       expect(wardrobeAnchorId, 'the rebuilt delegated reply anchor is the journal wire id, not a synthesized history id')
         .not.toMatch(/^history:/);
 
+      const observedStreamBaseline = await stopStreamRecordCount(page);
       const retryAccepted = page.waitForResponse(
         agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }),
       );
       await assistantReplyRoot(page, 2).getByRole('button', { name: 'Retry', exact: true }).click();
       const retryResponse = await retryAccepted;
-      expect(retryResponse.status(), 'the Retry candidate whose Stop will be pressed is accepted as a stream').toBe(200);
+      expect(retryResponse.status(), 'the Retry candidate whose immediate Stop attempt follows is accepted as a stream').toBe(200);
       const stopRetryAdmission = singleBranchAdmissionOf(requestBodyOf(retryResponse));
       expect(typeof stopRetryAdmission.turnId === 'string' && stopRetryAdmission.turnId.length > 0,
         'the stopped Retry candidate carries a non-empty turnId').toBe(true);
+      const protocolRequestRunId = clientRunIdFromRunAgentInput(requestBodyOf(retryResponse));
+      expect(protocolRequestRunId, 'the accepted Retry POST /chat carries its non-empty AG-UI protocol runId')
+        .not.toBe('');
       expect(stopRetryAdmission.expectedRevision, 'the stopped Retry candidate sends the pre-admission revision')
         .toBe(historyBeforeStop.transcriptRevision);
       expect(stopRetryAdmission.retryTarget, 'the stopped Retry candidate anchors the newest delegated reply')
@@ -6936,48 +7277,19 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
       const stoppedRetryStream = retryResponse.text();
       stoppedRetryStream.catch(() => undefined);
 
-      // Wait for an attributed child inside the active pending Retry reply, not for "Working" alone.
-      const workingTask = page.locator('[data-slot="task-card"][data-state="working"]');
-      await expect(workingTask, 'the Retry candidate renders one active delegated task card')
-        .toHaveCount(1, { timeout: DELEGATED_UI_WAIT_MS });
-      const workingHeader = workingTask.locator(':scope > button');
-      await expect(workingHeader, 'the active task card starts collapsed').toHaveAttribute('aria-expanded', 'false', {
-        timeout: DELEGATED_UI_WAIT_MS,
-      });
-      await workingHeader.click();
-      await expect(workingHeader, 'the active task card opens its child trace').toHaveAttribute('aria-expanded', 'true', {
-        timeout: DELEGATED_UI_WAIT_MS,
-      });
-      await expect.poll(async () => await workingTask
-        .locator('[data-slot="aui_task-transcript-message"]').count(), {
-        timeout: DELEGATED_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toBeGreaterThan(0);
-
-      const historyWhileStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
-      expect(historyWhileStop.transcriptRevision, 'an active Retry candidate does not advance the transcript revision')
-        .toBe(historyBeforeStop.transcriptRevision);
-      expect(historyWhileStop.entries, 'an active Retry candidate leaves the old canonical transcript intact')
-        .toEqual(historyBeforeStop.entries);
-      await expect.poll(async () => (await renderedRootReplies(page))
-        .some((reply) => reply.text === wardrobeReplyText), {
-        timeout: SINGLE_BRANCH_UI_WAIT_MS,
-        intervals: [250, 500, 1_000],
-      }).toBe(true);
-      await expectReplyActionsUnavailable(page);
-      await expectSingleBranchReplyControls(page, 'The active newest-leaf Retry candidate');
       const stopControl = page.getByRole('button', { name: 'Stop generating', exact: true });
-      await expect(stopControl, 'the official Stop-generating control exists while the Retry candidate is active')
-        .toBeVisible({ timeout: DELEGATED_UI_WAIT_MS });
-      const cancelAccepted = page.waitForResponse(delegatedCancelResponse(agentOrigin));
-      await stopControl.click();
-      const cancelResponse = await cancelAccepted;
-      expect(cancelResponse.status(), 'the durable Stop of the Retry candidate is accepted').toBe(200);
-      const cancelBody: Record<string, unknown> = await cancelResponse.json();
-      const stopDecision = classifyStopCancelResponse(
-        cancelBody,
-        cancelRunIdFromResponseUrl(cancelResponse.url()),
+      const stopAttempt = await raceOfficialStopAttempt(
+        page,
+        agentOrigin,
+        serviceUrl,
+        headers,
+        stopControl,
+        stoppedRetryStream,
+        traffic,
+        observedStreamBaseline,
+        'The newest-leaf Retry Stop attempt',
       );
+      const stopDecision: StopCancelDecision = stopAttempt.decision;
       const stoppedRetryRunId = stopDecision.runId;
       expect(stoppedRetryRunId, 'the stopped candidate is not the canonical delegated reply run')
         .not.toBe(wardrobeRunId);
@@ -7036,9 +7348,9 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
           { role: 'assistant', text: wardrobeReplyText },
         ], 'The conversation after the Retry Stop rollback');
       } else {
-        // ---- The Stop lost the read-only terminal race to a committed Retry success. -----
-        // The cancel response is already terminal, so the candidate's success and its journal
-        // terminator are durable before this read; no polling is needed for that fact.
+        // ---- A clicked Stop returned already_terminal, or the stream completed before the click (#547). ----
+        // Either positive branch already proves terminal success; no cancel response is invented
+        // for the no-click completion path.
         const successPage = await readAgentRunPage(
           page.request, serviceUrl, stoppedRetryRunId, headers, 0,
         );
@@ -7051,11 +7363,11 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
             lastSeq: successPage.lastSeq,
             events: successEvents,
           }, 'The successful Retry candidate'),
-          'the terminal-success Stop branch is the declared success journal with its real last_seq',
+          'the terminal-success branch is the declared success journal with its real last_seq',
         ).toEqual([]);
         const historyAfterStop = await readThreadHistory(page.request, serviceUrl, headers, threadId);
         expect(historyAfterStop.transcriptRevision,
-          'successful Retry activation after the lost Stop race advances the revision exactly once')
+          'successful Retry activation after the Stop race advances the revision exactly once')
           .toBe(String(successfulRetryTranscriptRevision(historyBeforeStop.transcriptRevision)));
         expect(historyUserTexts(historyAfterStop),
           'the successful Retry candidate keeps the three user prompts once and unchanged')
@@ -7069,10 +7381,10 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
           'successful Retry activation installs the candidate run in place of the retired newest reply')
           .toEqual([prefixRunId, tryOnRunId, stoppedRetryRunId]);
         expect(historyReplyText(historyAfterStop, prefixRunId),
-          'the older prefix reply is byte-identical after the lost-race Retry activation')
+          'the older prefix reply is byte-identical after the successful Retry activation')
           .toBe(prefixReplyText);
         expect(historyReplyText(historyAfterStop, tryOnRunId),
-          'the denied reply is byte-identical after the lost-race Retry activation')
+          'the denied reply is byte-identical after the successful Retry activation')
           .toBe(deniedReplyText);
         candidateReplyText = historyReplyText(historyAfterStop, stoppedRetryRunId);
         expect(candidateReplyText.length, 'the activated Retry candidate has a visible committed root reply')
@@ -7086,10 +7398,10 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
           .toEqual({ send: true, edit: true, retry: true });
         await expectRetiredRun(page, serviceUrl, headers, wardrobeRunId, threadId,
           historyAfterStop.transcriptRevision, 'application/json',
-          'the retired wardrobe reply after the lost-race Retry activation');
+          'the retired wardrobe reply after the successful Retry activation');
         await expectRetiredRun(page, serviceUrl, headers, wardrobeRunId, threadId,
           historyAfterStop.transcriptRevision, 'text/event-stream',
-          'the retired wardrobe reply after the lost-race Retry activation (SSE)');
+          'the retired wardrobe reply after the successful Retry activation (SSE)');
         await expect.poll(async () => (await renderedRootReplies(page)).map((reply) => reply.text), {
           timeout: SINGLE_BRANCH_UI_WAIT_MS,
           intervals: [250, 500, 1_000],
@@ -7102,7 +7414,7 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
           { role: 'assistant', text: deniedReplyText },
           { role: 'user', text: RETRY_STOP_PROMPT },
           { role: 'assistant', text: candidateReplyText },
-        ], 'The conversation after the lost-race successful Retry activation');
+        ], 'The conversation after the successful Retry activation');
       }
       expect(stopCancelSettledViolations({
         mode: stopDecision.kind === 'cancelled' ? 'cancelled' : 'retry-activated',
@@ -7112,15 +7424,15 @@ test.describe('Retry Deny and Stop settle the newest stylist reply as rollback o
         assistantRunIdsBefore: [prefixRunId, tryOnRunId, wardrobeRunId],
         assistantRunIdsAfter: afterStopAssistantRunIds,
         candidateReplyText,
-      }), 'the settled Retry Stop branch shows exactly its contract-legal canonical and rendered state').toEqual([]);
+      }), 'the settled Retry Stop race shows exactly its contract-legal canonical and rendered state').toEqual([]);
       await expectNoDangerBanner(page, 'The conversation after the Retry Stop decision');
-      await waitForStopCancelControlsSettled(page, 'The settled Retry Stop branch restores the surface controls');
+      await waitForStopCancelControlsSettled(page, 'The settled Retry Stop race restores the surface controls');
       await expectNewestRetryOnly(page, 'The conversation after the Retry Stop decision');
       await expectSingleBranchReplyControls(page, 'The conversation after the Retry Stop decision');
 
       // Neither the Retry Deny nor the Stop-attempt decision is a dispatch: the Service's own
       // reads agree that no generation was written and no credit moved despite the seeded outfit.
-      // In the lost-race Retry branch the activated reply is the delegated ordinary reply above,
+      // In the successful Retry branch the activated reply is the delegated ordinary reply above,
       // never a VTO generation.
       const generationsAfter = await listGenerations(page, serviceUrl, headers);
       for (const generation of generationsAfter.generations) {

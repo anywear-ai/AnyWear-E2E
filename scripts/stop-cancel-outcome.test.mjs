@@ -2,11 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   StopCancelContractViolation,
+  StopLifecycleContractViolation,
+  cancelRequestsForRun,
   cancelRunIdFromResponseUrl,
+  classifyPreStopCompletionWithoutCancel,
+  classifyPreStopTerminalSuccess,
   classifyStopCancelResponse,
+  clientRunIdFromRunAgentInput,
+  stopCancelRequestPath,
   stopCancelControlViolations,
   stopCancelJournalViolations,
   stopCancelSettledViolations,
+  stopControlDisposition,
+  stopRaceDecision,
 } from '../tests/support/stop-cancel-outcome.ts';
 
 // #547: the first durable Stop of a live candidate answers HTTP 200 in one of exactly two
@@ -386,6 +394,156 @@ test('the settled surface requires Stop gone, the pending overlay cleared and no
     pendingOverlayCount: 0,
     errorBannerCount: 1,
   }).length > 0);
+});
+
+test('the accepted RunAgentInput keeps only a non-empty protocol runId, never a durable id', () => {
+  assert.equal(clientRunIdFromRunAgentInput({ runId: 'client-protocol-run' }), 'client-protocol-run');
+  for (const body of [undefined, null, [], {}, { runId: '' }, { runId: 42 }]) {
+    assert.throws(() => clientRunIdFromRunAgentInput(body), StopLifecycleContractViolation);
+  }
+});
+
+test('the cancel request path is exact and safely encodes one durable run id', () => {
+  assert.equal(stopCancelRequestPath(RUN), `/chat/runs/${RUN}/cancel`);
+  assert.equal(stopCancelRequestPath('run one'), '/chat/runs/run%20one/cancel');
+  assert.equal(stopCancelRequestPath('run/one'), '/chat/runs/run%2Fone/cancel');
+  assert.throws(() => stopCancelRequestPath(''), StopLifecycleContractViolation);
+});
+
+test('no-cancel evidence finds only POSTs for this candidate exact cancel path', () => {
+  const requests = [
+    { method: 'POST', path: `/chat/runs/${RUN}/cancel` },
+    { method: 'GET', path: `/chat/runs/${RUN}/cancel` },
+    { method: 'POST', path: '/chat/runs/22222222-2222-4222-8222-222222222222/cancel' },
+    { method: 'POST', path: `/chat/runs/${RUN}/cancel/extra` },
+    { method: 'POST', path: `/chat/runs/${RUN}/events` },
+    { method: 'POST', path: `https://agent.example.test/chat/runs/${RUN}/cancel` },
+  ];
+  assert.deepEqual(cancelRequestsForRun(requests, RUN), [requests[0]]);
+  assert.deepEqual(cancelRequestsForRun(requests.slice(1), RUN), []);
+  assert.deepEqual(cancelRequestsForRun(requests, 'run one'), []);
+});
+
+test('the official Stop control is clickable only when one role match is visible and enabled', () => {
+  assert.equal(stopControlDisposition({ count: 1, visible: true, enabled: true }), 'clickable');
+  assert.equal(stopControlDisposition({ count: 0, visible: false, enabled: false }), 'absent');
+  assert.equal(stopControlDisposition({ count: 1, visible: true, enabled: false }), 'not-clickable');
+  assert.equal(stopControlDisposition({ count: 1, visible: false, enabled: true }), 'not-clickable');
+  assert.equal(stopControlDisposition({ count: 2, visible: true, enabled: true }), 'ambiguous');
+  assert.throws(
+    () => stopControlDisposition({ count: -1, visible: false, enabled: false }),
+    StopLifecycleContractViolation,
+  );
+});
+
+test('the bounded Stop race clicks a ready control unless stream completion settled first', () => {
+  const clickable = { count: 1, visible: true, enabled: true };
+  assert.equal(stopRaceDecision(false, clickable), 'click-stop');
+  assert.equal(stopRaceDecision(true, clickable), 'completion-settled');
+  assert.equal(stopRaceDecision(true, { count: 0, visible: false, enabled: false }), 'completion-settled');
+  assert.equal(stopRaceDecision(false, { count: 0, visible: false, enabled: false }), 'await-stop');
+  assert.equal(
+    stopRaceDecision(false, { count: 1, visible: true, enabled: false }),
+    'await-stop',
+  );
+  assert.equal(
+    stopRaceDecision(false, { count: 2, visible: true, enabled: true }),
+    'invalid-control',
+  );
+});
+
+test('pre-Stop completion accepts only a strict successful terminal journal at its real last_seq', () => {
+  assert.deepEqual(classifyPreStopTerminalSuccess(successJournal(), RUN), successDecision);
+  const withToolErrors = successJournal({
+    status: 'succeeded_with_tool_errors',
+    events: [
+      wireEvent(1, 'RUN_STARTED'),
+      wireEvent(20, 'RUN_FINISHED', { type: 'success' }, 'succeeded_with_tool_errors'),
+    ],
+  });
+  assert.deepEqual(classifyPreStopTerminalSuccess(withToolErrors, RUN), {
+    kind: 'terminal-success',
+    runId: RUN,
+    status: 'succeeded_with_tool_errors',
+    lastSeq: 20,
+  });
+});
+
+test('pre-Stop completion rejects the wrong run, nonterminal, failed and invalid journals by name', () => {
+  const cases = [
+    [successJournal(), '22222222-2222-4222-8222-222222222222', StopCancelContractViolation],
+    [successJournal({ terminal: false }), RUN, StopLifecycleContractViolation],
+    [successJournal({ status: 'failed' }), RUN, StopLifecycleContractViolation],
+    [successJournal({ status: 'cancelled' }), RUN, StopLifecycleContractViolation],
+    [successJournal({ lastSeq: undefined }), RUN, StopLifecycleContractViolation],
+    [successJournal({
+      events: [wireEvent(1, 'RUN_STARTED'), wireEvent(20, 'RUN_FINISHED', { type: 'success' }, 'succeeded')],
+      lastSeq: 21,
+    }), RUN, StopCancelContractViolation],
+    [successJournal({
+      events: [
+        wireEvent(1, 'RUN_STARTED'),
+        wireEvent(19, 'RUN_ERROR', undefined, 'failed'),
+        wireEvent(20, 'RUN_FINISHED', { type: 'success' }, 'succeeded'),
+      ],
+    }), RUN, StopCancelContractViolation],
+    [successJournal({
+      events: [
+        wireEvent(1, 'RUN_STARTED'),
+        wireEvent(19, 'RUN_FINISHED', { type: 'cancelled' }, 'cancelled'),
+        wireEvent(20, 'RUN_FINISHED', { type: 'success' }, 'succeeded'),
+      ],
+    }), RUN, StopCancelContractViolation],
+    [successJournal({
+      events: [
+        wireEvent(1, 'RUN_STARTED'),
+        wireEvent(20, 'RUN_FINISHED', { type: 'success' }, 'succeeded_with_tool_errors'),
+      ],
+    }), RUN, StopCancelContractViolation],
+  ];
+  for (const [journal, runId, ErrorClass] of cases) {
+    assert.throws(() => classifyPreStopTerminalSuccess(journal, runId), ErrorClass);
+  }
+  assert.throws(
+    () => classifyPreStopTerminalSuccess(successJournal(), ''),
+    StopLifecycleContractViolation,
+  );
+});
+
+test('pre-Stop completion without cancel accepts success only when exact candidate traffic has no POST cancel', () => {
+  assert.deepEqual(classifyPreStopCompletionWithoutCancel({
+    candidateRunId: RUN,
+    journal: successJournal(),
+    cancelRequests: [
+      { method: 'GET', path: `/chat/runs/${RUN}/cancel` },
+      { method: 'POST', path: '/chat/runs/22222222-2222-4222-8222-222222222222/cancel' },
+    ],
+  }), successDecision);
+  assert.throws(() => classifyPreStopCompletionWithoutCancel({
+    candidateRunId: RUN,
+    journal: successJournal(),
+    cancelRequests: [{ method: 'POST', path: `/chat/runs/${RUN}/cancel` }],
+  }), StopLifecycleContractViolation);
+  assert.throws(() => classifyPreStopCompletionWithoutCancel({
+    candidateRunId: 'run one',
+    journal: successJournal({ runId: 'run one' }),
+    cancelRequests: [{ method: 'POST', path: '/chat/runs/run%20one/cancel' }],
+  }), StopLifecycleContractViolation);
+  assert.throws(() => classifyPreStopCompletionWithoutCancel({
+    candidateRunId: RUN,
+    journal: successJournal({ terminal: false }),
+    cancelRequests: [],
+  }), StopLifecycleContractViolation);
+  assert.throws(() => classifyPreStopCompletionWithoutCancel({
+    candidateRunId: RUN,
+    journal: successJournal({ status: 'failed' }),
+    cancelRequests: [],
+  }), StopLifecycleContractViolation);
+  assert.throws(() => classifyPreStopCompletionWithoutCancel({
+    candidateRunId: RUN,
+    journal: cancelledJournal(),
+    cancelRequests: [],
+  }), StopLifecycleContractViolation);
 });
 
 // Keep the two literal decisions referenced so a classifier change cannot leave these
