@@ -97,6 +97,19 @@ test('a child-attributed assistant history entry is excluded from the prior root
   assert.equal(transcript.ordered.some((message) => message.text.includes('CHILD_SCOPED_CHATTER')), false);
 });
 
+test('a child-attributed parked snapshot assistant message is excluded from the current signature', () => {
+  const transcript = expectedAssistantTranscript({
+    historyEntries: [entry(RUN_A, assistant('history:run-a:1', 'Prior root reply.'))],
+    currentRunId: RUN_CURRENT,
+    parkedEvents: parkedSnapshot([
+      assistant('snap-root', 'Current root reply.'),
+      assistant('snap-child', 'CHILD_SCOPED_CHATTER', { subagentRunId: 'child-run-proof' }),
+    ]),
+  });
+  assert.deepEqual(transcript.current, [{ text: 'Current root reply.', toolCalls: [] }]);
+  assert.equal(transcript.ordered.some((message) => message.text.includes('CHILD_SCOPED_CHATTER')), false);
+});
+
 test('ordered tool signatures combine across same-run entries in record order', () => {
   const transcript = expectedAssistantTranscript({
     historyEntries: [

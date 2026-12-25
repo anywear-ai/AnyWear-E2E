@@ -4450,15 +4450,18 @@ interface HistoryImageOccurrence {
 }
 
 /**
- * The image occurrences the conversation-wide history read carries, in API order. User parts are
- * validated as the stable refs-only durable form; activity descriptors are already validated by
- * the shared parser and are checked here against the stream's item association.
+ * The root-owned image occurrences the conversation-wide history read carries, in API order.
+ * User parts are validated as the stable refs-only durable form; activity descriptors are
+ * already validated by the shared parser and are checked here against the stream's item
+ * association. Child-attributed records persisted inside an assistant node (`subagentRunId`)
+ * belong to the delegated task card, not the root history image list, and are skipped.
  */
 function historyImagesOf(
   history: Awaited<ReturnType<typeof readThreadHistory>>,
 ): readonly HistoryImageOccurrence[] {
   const occurrences: HistoryImageOccurrence[] = [];
   for (const entry of history.entries) {
+    if (textOf(entry.message.subagentRunId) !== undefined) continue;
     const parts = userImagePartsOfMessage(entry.message, `history message ${entry.message.id}`);
     for (const part of parts) {
       expectDurableUserImagePart(part, `history message ${entry.message.id}`);
@@ -5530,13 +5533,14 @@ function normalizedRenderedText(value: string): string {
     .trim();
 }
 
-/** The text of every canonical user occurrence in history order (Option B). */
+/** The text of every root-owned canonical user occurrence in history order (Option B). */
 function historyUserTexts(history: {
   readonly entries: readonly { readonly message: Record<string, unknown> }[];
 }): string[] {
   const texts: string[] = [];
   for (const entry of history.entries) {
     if (entry.message.role !== 'user') continue;
+    if (textOf(entry.message.subagentRunId) !== undefined) continue;
     const content = entry.message.content;
     if (typeof content === 'string') {
       texts.push(content);
@@ -5900,11 +5904,31 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       expect(historyImages, 'canonical history carries the root show image once with its item association').toEqual([
         { imageId: primary.imageId, name: itemImageName, itemId: item.id },
       ]);
-      expect(
-        firstHistory.entries.filter((entry) => entry.runId === firstRunId && entry.message.role === 'assistant')
-          .every((entry) => !JSON.stringify(entry.message).includes(delegated.childRunId)),
-        'no canonical history assistant row is attributed to the child run',
-      ).toBe(true);
+      const firstRunEntries = firstHistory.entries.filter((entry) => entry.runId === firstRunId);
+      const rootAssistantEntries = firstRunEntries.filter((entry) => (
+        entry.message.role === 'assistant' && textOf(entry.message.subagentRunId) === undefined
+      ));
+      const childAssistantEntries = firstRunEntries.filter((entry) => (
+        entry.message.role === 'assistant' && textOf(entry.message.subagentRunId) === delegated.childRunId
+      ));
+      expect(rootAssistantEntries.length, 'canonical history still carries a root-owned assistant reply')
+        .toBeGreaterThan(0);
+      expect(rootAssistantEntries.every((entry) => !JSON.stringify(entry.message).includes(delegated.childRunId)),
+        'no root-owned assistant history record is attributed to the child run').toBe(true);
+      expect(childAssistantEntries.length,
+        'the assistant node persists the delegated child transcript under its durable subagentRunId')
+        .toBeGreaterThan(0);
+      const childAssistantText = childAssistantEntries.map((entry) => (
+        typeof entry.message.content === 'string'
+          ? assistantMarkdownAsRenderedText(entry.message.content)
+          : ''
+      )).filter((text) => text.length > 0);
+      for (const child of delegated.childTexts) {
+        if (child.rendered.length === 0) continue;
+        expect(childAssistantText,
+          'the persisted child-attributed assistant text keeps the child answer, not root reply text')
+          .toContain(child.rendered);
+      }
 
       // ---- Reload of the completed run: same one reply, root text, images and task status. ----
       const beforeFirstReload = traffic.requests.length;
@@ -6024,7 +6048,9 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       }
       const nextHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       const historyRunIds = [...new Set(nextHistory.entries
-        .filter((entry) => entry.message.role === 'assistant')
+        .filter((entry) => (
+          entry.message.role === 'assistant' && textOf(entry.message.subagentRunId) === undefined
+        ))
         .map((entry) => entry.runId))].sort();
       expect(historyRunIds, 'next-turn history holds one assistant reply run per user turn').toEqual([firstRunId, followRunId].sort());
       expect(historyReplyText(nextHistory, firstRunId), 'the first turn\'s history text is unchanged after the next turn')
@@ -6100,7 +6126,9 @@ test.describe('Delegated wardrobe reply stays one root reply with a task card ac
       const thirdHistory = await readThreadHistory(page.request, serviceUrl, headers, threadId);
       expect(
         [...new Set(thirdHistory.entries
-          .filter((entry) => entry.message.role === 'assistant')
+          .filter((entry) => (
+            entry.message.role === 'assistant' && textOf(entry.message.subagentRunId) === undefined
+          ))
           .map((entry) => entry.runId))].sort(),
         'the three ordinary turns leave three canonical assistant reply runs',
       ).toEqual([firstRunId, followRunId, thirdRunId].sort());
@@ -6365,7 +6393,9 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
           .toEqual([WARDROBE_QUESTION]);
         expect(
           [...new Set(successHistory.entries
-            .filter((entry) => entry.message.role === 'assistant')
+            .filter((entry) => (
+              entry.message.role === 'assistant' && textOf(entry.message.subagentRunId) === undefined
+            ))
             .map((entry) => entry.runId))],
           'the successful delegated candidate is the one canonical assistant reply',
         ).toEqual([stoppedRunId]);
