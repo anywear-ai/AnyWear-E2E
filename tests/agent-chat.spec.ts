@@ -3926,10 +3926,10 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
       expect(parkAdmission.retiredFieldPresent, 'the native turn carries no retired revision/edit/retry field').toBe(false);
       expect(parkAdmission.trailingUserTexts, 'the path admits exactly the one new try-on user message')
         .toEqual([tryOnSentence]);
-      expect(parkAdmission.wireMessages.map((message) => message.role),
-        'the browser sends the stored ancestor path plus its new user wire message')
+      expect(parkAdmission.nodeMessages.map((message) => message.role),
+        'the browser sends the stored node ancestor path plus its new user wire message; reasoning records are not nodes')
         .toEqual(['user', 'assistant', 'user', 'assistant', 'user']);
-      expect(parkAdmission.wireMessages[4]?.id, 'the new user message has its own AG-UI wire id')
+      expect(parkAdmission.nodeMessages.at(-1)?.id, 'the new trailing user message has its own AG-UI wire id')
         .toBeDefined();
       wording.runId = parked.identity.durableRunId;
       wording.attempt = parked.identity.attempt;
@@ -4008,7 +4008,7 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
       if (tryOnUser === undefined) throw new Error('the try-on turn has no stored user node');
       expect(tryOnUser.parentId, 'the new user node is parented to the previous stored reply').toBe(priorHead.nodeId);
       expect(tryOnUser.nodeId, 'the stored user node id is the AG-UI wire id the browser sent')
-        .toBe(parkAdmission.wireMessages[4]?.id);
+        .toBe(parkAdmission.nodeMessages.at(-1)?.id);
       const finalNode = expectAdoptedAssistantNode(
         history, parked.identity.durableRunId, terminalEvents, tryOnUser.nodeId,
         'The approved try-on reply after stale assistant paragraphs',
@@ -6854,13 +6854,13 @@ test.describe('Native Edit creates a user sibling branch and retains the old tra
       const secondAdmission = nativeTreeAdmissionOf(second.turn.requestBody);
       expect(firstAdmission.retiredFieldPresent, 'the ordinary turn carries no retired revision/edit/retry field').toBe(false);
       expect(secondAdmission.retiredFieldPresent, 'the ordinary turn carries no retired revision/edit/retry field').toBe(false);
-      expect(firstAdmission.wireMessages.at(-1)?.id, 'the stored first user node id is the browser wire id')
+      expect(firstAdmission.nodeMessages.at(-1)?.id, 'the stored first user node id is the browser wire id')
         .toBe(firstUser.nodeId);
-      expect(secondAdmission.wireMessages.at(-1)?.id, 'the stored second user node id is the browser wire id')
+      expect(secondAdmission.nodeMessages.at(-1)?.id, 'the stored second user node id is the browser wire id')
         .toBe(secondUser.nodeId);
       expect(firstAdmission.trailingUserTexts, 'the ordinary first turn admits exactly its prompt').toEqual([EDIT_FIRST_PROMPT]);
       expect(secondAdmission.trailingUserTexts, 'the ordinary second turn admits exactly its prompt').toEqual([EDIT_LATER_PROMPT]);
-      expect(secondAdmission.wireMessages.map((message) => message.id),
+      expect(secondAdmission.nodeMessages.map((message) => message.id),
         'the second turn path is the stored first user and assistant wire ids plus its new user id')
         .toEqual([firstUser.nodeId, firstReply.nodeId, secondUser.nodeId]);
 
@@ -6915,10 +6915,10 @@ test.describe('Native Edit creates a user sibling branch and retains the old tra
         'the native Edit carries a non-empty turnId').toBe(true);
       expect(editAdmission.trailingUserTexts, 'the root Edit admits exactly the one edited user wire message')
         .toEqual([EDIT_REPLACED_PROMPT]);
-      expect(editAdmission.wireMessages.map((message) => message.role),
+      expect(editAdmission.nodeMessages.map((message) => message.role),
         'a first-user Edit is a root turn carrying only the new user message')
         .toEqual(['user']);
-      const editWireUserId = editAdmission.wireMessages[0]?.id;
+      const editWireUserId = editAdmission.nodeMessages.at(-1)?.id;
       expect(editWireUserId, 'the edited root user message has its own AG-UI wire id').toBeDefined();
       expect(editWireUserId, 'the edited user wire id is not the original root user id').not.toBe(firstUser.nodeId);
 
@@ -7009,10 +7009,10 @@ test.describe('Native Edit creates a user sibling branch and retains the old tra
       const nextAdmission = nativeTreeAdmissionOf(next.turn.requestBody);
       expect(nextAdmission.retiredFieldPresent, 'the next ordinary turn carries no retired revision/target field').toBe(false);
       expect(nextAdmission.trailingUserTexts, 'the next ordinary turn admits only its new prompt').toEqual([EDIT_NEXT_PROMPT]);
-      expect(nextAdmission.wireMessages.map((message) => message.role),
+      expect(nextAdmission.nodeMessages.map((message) => message.role),
         'the next turn path is the edited root branch plus its new user message')
         .toEqual(['user', 'assistant', 'user']);
-      expect(nextAdmission.wireMessages.slice(0, 2).map((message) => message.id),
+      expect(nextAdmission.nodeMessages.slice(0, 2).map((message) => message.id),
         'the next turn path starts at the edited branch, not the retained old root branch')
         .toEqual([editUser.nodeId, editAssistant.nodeId]);
       expect(nextAdmission.messageTexts.join('\n'), 'the next turn request excludes the old branch text')
@@ -7029,7 +7029,7 @@ test.describe('Native Edit creates a user sibling branch and retains the old tra
       expect(nextUser.parentId, 'the next user node attaches to the edited branch assistant node')
         .toBe(editAssistant.nodeId);
       expect(nextUser.nodeId, 'the next user node id is its browser wire id')
-        .toBe(nextAdmission.wireMessages[2]?.id);
+        .toBe(nextAdmission.nodeMessages.at(-1)?.id);
       const nextAssistant = expectAdoptedAssistantNode(
         afterNext, nextRunId, await runEventsOf(page, serviceUrl, headers, nextRunId),
         nextUser.nodeId, 'The next stored assistant node on the edited branch',
@@ -7136,11 +7136,12 @@ test.describe('Native Reload creates assistant sibling branches and restores the
       expect(newestReloadAdmission.retiredFieldPresent, 'the native Reload carries no retired retry/reload target field').toBe(false);
       expect(typeof newestReloadAdmission.turnId === 'string' && newestReloadAdmission.turnId.length > 0,
         'the native Reload carries a non-empty turnId').toBe(true);
-      expect(newestReloadAdmission.trailingUserTexts, 'Reload admits no new user message').toEqual([]);
-      expect(newestReloadAdmission.wireMessages.map((message) => message.role),
+      expect(newestReloadAdmission.trailingUserTexts,
+        'Reload ends with its stored parent user prompt, not a new user admission').toEqual([RELOAD_SECOND_PROMPT]);
+      expect(newestReloadAdmission.nodeMessages.map((message) => message.role),
         'Reload sends the stored parent-user path and excludes the clicked assistant reply')
         .toEqual(['user', 'assistant', 'user']);
-      expect(newestReloadAdmission.wireMessages.map((message) => message.id),
+      expect(newestReloadAdmission.nodeMessages.map((message) => message.id),
         'the Reload path is the stored ancestor chain ending at the clicked reply parent user')
         .toEqual([firstUser.nodeId, firstReply.nodeId, secondUser.nodeId]);
 
@@ -7240,11 +7241,13 @@ test.describe('Native Reload creates assistant sibling branches and restores the
       expect(olderReloadRunId, 'the older-reply native Reload admits a fresh run').not.toBe(newestReloadRunId);
       const olderReloadAdmission = nativeTreeAdmissionOf(olderReloadTurn.requestBody);
       expect(olderReloadAdmission.retiredFieldPresent, 'the older-reply Reload carries no retired Retry target').toBe(false);
-      expect(olderReloadAdmission.trailingUserTexts, 'the older-reply Reload admits no new user message').toEqual([]);
-      expect(olderReloadAdmission.wireMessages.map((message) => message.role),
+      expect(olderReloadAdmission.trailingUserTexts,
+        'the older-reply Reload ends with its stored parent user prompt, not a new user admission')
+        .toEqual([RELOAD_FIRST_PROMPT]);
+      expect(olderReloadAdmission.nodeMessages.map((message) => message.role),
         'the older-reply Reload sends only its parent-user path')
         .toEqual(['user']);
-      expect(olderReloadAdmission.wireMessages[0]?.id, 'the older-reply Reload path ends at the root user node')
+      expect(olderReloadAdmission.nodeMessages.at(-1)?.id, 'the older-reply Reload path ends at the root user node')
         .toBe(firstUser.nodeId);
 
       const olderReloadPage = await waitForAgentRunPage(
@@ -7450,8 +7453,10 @@ test.describe('Native Reload restores a parked approval and Deny adds a retained
       expect(reloadRunId, 'the native Reload candidate is a fresh run').not.toBe(tryOnRunId);
       const reloadAdmission = nativeTreeAdmissionOf(reloadTurn.requestBody);
       expect(reloadAdmission.retiredFieldPresent, 'the native Reload carries no retired retry target').toBe(false);
-      expect(reloadAdmission.trailingUserTexts, 'the native Reload admits no new user message').toEqual([]);
-      expect(reloadAdmission.wireMessages.map((message) => message.role),
+      expect(reloadAdmission.trailingUserTexts,
+        'the native Reload ends with the stored try-on user prompt, not a new user admission')
+        .toEqual([tryOnSentence]);
+      expect(reloadAdmission.nodeMessages.map((message) => message.role),
         'the native Reload sends the stored ancestor path ending at the try-on user prompt')
         .toEqual(['user', 'assistant', 'user']);
 
