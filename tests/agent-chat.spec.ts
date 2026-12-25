@@ -115,10 +115,9 @@ import {
   successfulRetryTranscriptRevision,
 } from './support/transcript-revision.js';
 import {
+  StopCancelContractViolation,
   StopLifecycleContractViolation,
-  cancelRunIdFromResponseUrl,
-  classifyPreStopCompletionWithoutCancel,
-  classifyStopCancelResponse,
+  classifyPreStopTerminalSuccess,
   clientRunIdFromRunAgentInput,
   stopCancelControlViolations,
   stopCancelJournalViolations,
@@ -129,6 +128,13 @@ import {
   type StopControlObservation,
   type StopRaceDecision,
 } from './support/stop-cancel-outcome.js';
+import {
+  durableRunIdFromPartialStream,
+  raceStopAttempt,
+  type StopAttemptRaceOutcome,
+  type StopCompletedStreamProof,
+  type StopObservedStreamState,
+} from './support/stop-attempt-race.js';
 import { assistantHistoryPresentsRetiredReply } from './support/retired-assistant-reply.js';
 import {
   AGENT_ECS_CLUSTER,
@@ -4950,19 +4956,243 @@ function delegatedCancelResponse(agentOrigin: string) {
   };
 }
 
-type StopAttemptOutcome =
-  | { readonly kind: 'clicked'; readonly response: Response }
-  | { readonly kind: 'completed-before-stop'; readonly body: string };
+interface StopStreamObserverRecord {
+  readonly id: number;
+  readonly path: string;
+  readonly text: string;
+  readonly complete: boolean;
+  readonly error: string | null;
+}
 
-type StopStreamSettlement =
-  | { readonly state: 'pending' }
-  | { readonly state: 'fulfilled'; readonly body: string }
-  | { readonly state: 'rejected'; readonly error: unknown };
+/**
+ * Passive test-only fetch observer installed before application modules load.
+ *
+ * It records each POST /chat at request dispatch, then clones the eventual accepted
+ * response, drains the clone concurrently and incrementally appends its SSE text. The
+ * application receives the untouched original response and its consumption/cancellation is
+ * never awaited on this branch. A clone/read rejection is captured and never unhandled.
+ */
+function stopStreamObserverInit(agentOrigin: string): void {
+  const holder = window as unknown as {
+    __anywearE2EStopStreamObserver?: {
+      records: Array<{
+        id: number;
+        path: string;
+        text: string;
+        complete: boolean;
+        error: string | null;
+      }>;
+    };
+    fetch: typeof fetch;
+  };
+  if (holder.__anywearE2EStopStreamObserver !== undefined) return;
+  const records: Array<{
+    id: number;
+    path: string;
+    text: string;
+    complete: boolean;
+    error: string | null;
+  }> = [];
+  holder.__anywearE2EStopStreamObserver = { records };
+  const originalFetch = holder.fetch.bind(window);
+  holder.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    let dispatched: (typeof records)[number] | undefined;
+    try {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl, window.location.href);
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (method === 'POST' && url.origin === agentOrigin && url.pathname === '/chat') {
+        dispatched = { id: records.length + 1, path: url.pathname, text: '', complete: false, error: null };
+        records.push(dispatched);
+      }
+    } catch {
+      // Observation never changes the calling application's fetch.
+    }
+    let response: Awaited<ReturnType<typeof originalFetch>>;
+    try {
+      response = await originalFetch(input, init);
+    } catch (error) {
+      if (dispatched !== undefined) {
+        dispatched.error = error instanceof Error ? error.message : String(error);
+        dispatched.complete = true;
+      }
+      throw error;
+    }
+    if (dispatched === undefined) return response;
+    const record = dispatched;
+    if (!response.ok) {
+      record.error = `HTTP ${response.status}`;
+      record.complete = true;
+      return response;
+    }
+    try {
+      const copy = response.clone();
+      const reader = copy.body?.getReader();
+      if (reader === undefined) {
+        record.error = 'the observer response clone has no readable body';
+        record.complete = true;
+      } else {
+        void (async () => {
+          const decoder = new TextDecoder();
+          try {
+            for (;;) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              if (chunk.value !== undefined) record.text += decoder.decode(chunk.value, { stream: true });
+            }
+            record.text += decoder.decode();
+          } catch (error) {
+            record.error = error instanceof Error ? error.message : String(error);
+          } finally {
+            record.complete = true;
+            try {
+              reader.releaseLock();
+            } catch {
+              // The observer reader is already closed or cancelled.
+            }
+          }
+        })();
+      }
+    } catch (error) {
+      record.error = error instanceof Error ? error.message : String(error);
+      record.complete = true;
+    }
+    return response;
+  }) as typeof fetch;
+}
 
-type StopCancelSettlement =
-  | { readonly state: 'pending' }
-  | { readonly state: 'fulfilled'; readonly response: Response }
-  | { readonly state: 'rejected'; readonly error: unknown };
+async function installStopStreamObserver(page: Page, agentOrigin: string): Promise<void> {
+  await page.addInitScript(stopStreamObserverInit, agentOrigin);
+}
+
+async function stopStreamObserverRecords(page: Page): Promise<readonly StopStreamObserverRecord[]> {
+  return await page.evaluate(() => {
+    const holder = window as unknown as {
+      __anywearE2EStopStreamObserver?: {
+        records: Array<{
+          id: number;
+          path: string;
+          text: string;
+          complete: boolean;
+          error: string | null;
+        }>;
+      };
+    };
+    const state = holder.__anywearE2EStopStreamObserver;
+    if (state === undefined) throw new Error('the passive POST /chat stream observer is not installed');
+    return state.records;
+  });
+}
+
+async function stopStreamRecordCount(page: Page): Promise<number> {
+  return (await stopStreamObserverRecords(page)).length;
+}
+
+/** Await the single fresh observed POST /chat record and parse RUN_STARTED incrementally. */
+async function waitForObservedStopStreamRunId(
+  page: Page,
+  baseline: number,
+  description: string,
+): Promise<string> {
+  let observed = 'no new POST /chat record';
+  let candidateRunId: string | undefined;
+  let parseError: unknown;
+  try {
+    await expect.poll(async () => {
+      const fresh = (await stopStreamObserverRecords(page)).slice(baseline);
+      if (fresh.length === 0) {
+        observed = 'no new POST /chat record was observed';
+        return 'pending';
+      }
+      if (fresh.length > 1) {
+        observed = `${fresh.length} new POST /chat records were observed`;
+        return 'ambiguous';
+      }
+      const record = fresh[0];
+      try {
+        const parsed = durableRunIdFromPartialStream(record.text);
+        if (parsed !== undefined) {
+          candidateRunId = parsed;
+          observed = 'RUN_STARTED durable id captured';
+          return 'captured';
+        }
+      } catch (error) {
+        parseError = error;
+        observed = errorMessageOf(error);
+        return 'invalid';
+      }
+      if (record.error !== null) {
+        observed = `observer stream failed before RUN_STARTED was complete: ${record.error}`;
+        return 'failed';
+      }
+      observed = 'the new POST /chat record is present but RUN_STARTED has not arrived';
+      return 'pending';
+    }, {
+      timeout: DELEGATED_UI_WAIT_MS,
+      intervals: [50, 100, 250, 500, 1_000],
+    }).not.toBe('pending');
+  } catch (error) {
+    throw new StopLifecycleContractViolation(
+      `${description}: the passive stream observer did not capture RUN_STARTED's durable candidate id `
+      + `within ${DELEGATED_UI_WAIT_MS} ms (${observed})`,
+      { cause: error },
+    );
+  }
+  if (candidateRunId === undefined) {
+    if (parseError !== undefined) {
+      throw new StopLifecycleContractViolation(`${description}: observed RUN_STARTED is invalid (${observed})`, {
+        cause: parseError,
+      });
+    }
+    throw new StopLifecycleContractViolation(
+      `${description}: no durable candidate id could be captured from the accepted stream (${observed})`,
+    );
+  }
+  return candidateRunId;
+}
+
+function isPostCancelRequest(request: AgentRequest): boolean {
+  return request.method === 'POST' && /^\/chat\/runs\/[^/]+\/cancel$/.test(request.path);
+}
+
+/** Strict positive proof for a fully settled accepted stream, via its real journal read. */
+async function proveStopCompletionStream(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  body: string,
+  description: string,
+): Promise<StopCompletedStreamProof> {
+  try {
+    const stream = chatStreamOf(body);
+    expectWellFormedAguiStream(stream, description);
+    const identity = protocolIdentityOf(stream, description);
+    const journal = await readAgentRunPage(page.request, serviceUrl, identity.durableRunId, headers, 0);
+    const events = wireEventsOf(journal);
+    const decision = classifyPreStopTerminalSuccess({
+      runId: journal.runId,
+      status: journal.status,
+      terminal: journal.terminal,
+      lastSeq: journal.lastSeq,
+      events,
+    }, identity.durableRunId, description);
+    if (decision.kind !== 'terminal-success') {
+      throw new StopLifecycleContractViolation(`${description}: completion proof did not classify as terminal success`);
+    }
+    const terminator = stream.events[stream.events.length - 1];
+    expect(outcomeTypeOf(terminator), `${description}: the settled stream ends with the successful outcome`)
+      .toBe('success');
+    expect(statusOfTerminator(terminator), `${description}: the stream and journal advertise the same successful status`)
+      .toBe(decision.status);
+    return { candidateRunId: identity.durableRunId, decision };
+  } catch (error) {
+    if (error instanceof StopLifecycleContractViolation || error instanceof StopCancelContractViolation) throw error;
+    throw new StopLifecycleContractViolation(
+      `${description}: the accepted stream did not prove strict terminal success: ${errorMessageOf(error)}`,
+      { cause: error },
+    );
+  }
+}
 
 /** Nonblocking evidence from the official Stop role control. */
 async function stopControlObservationOf(stopControl: Locator): Promise<StopControlObservation> {
@@ -4984,26 +5214,21 @@ async function stopControlObservationOf(stopControl: Locator): Promise<StopContr
 }
 
 /**
- * Race the official Stop button against the accepted POST /chat stream ending (#547).
- *
- * The stream starts before any card expansion, history read or action check. A ready
- * visible+enabled role button is clicked without waiting for a card or transcript. If the
- * stream settles first (or the role button disappears/fails as the candidate completes),
- * the only accepted outcome is that body: the caller derives its real durable run id from
- * RUN_STARTED, reads that candidate's journal and must prove strict successful completion
- * plus no exact candidate cancel request. The clicked path returns its real HTTP response
- * for the existing classifier (cancelled or already_terminal). A click with neither an
- * actual cancel response nor positive terminal success fails by name; nothing is fabricated.
+ * Browser wrapper for the Playwright-free race coordinator: injects Playwright observations,
+ * the official click, real cancel response wait, passive stream identity and traffic reader.
  */
-async function attemptOfficialStopOrAwaitCompletedStream(
+async function raceOfficialStopAttempt(
   page: Page,
   agentOrigin: string,
+  serviceUrl: string,
+  headers: Record<string, string>,
   stopControl: Locator,
   streamBody: Promise<string>,
   traffic: AgentTraffic,
+  observedStreamBaseline: number,
   description: string,
-): Promise<StopAttemptOutcome> {
-  let streamSettlement: StopStreamSettlement = { state: 'pending' };
+): Promise<StopAttemptRaceOutcome> {
+  let streamSettlement: StopObservedStreamState = { state: 'pending' };
   const streamSettled = new Promise<void>((resolve) => {
     void streamBody.then(
       (body) => {
@@ -5016,122 +5241,57 @@ async function attemptOfficialStopOrAwaitCompletedStream(
       },
     );
   });
-  const currentStream = (): StopStreamSettlement => streamSettlement;
+  const currentStream = (): StopObservedStreamState => streamSettlement;
 
   const lastRace: { control: StopControlObservation; decision: StopRaceDecision } = {
     control: { count: 0, visible: false, enabled: false },
     decision: 'await-stop',
   };
   const currentRace = (): { control: StopControlObservation; decision: StopRaceDecision } => lastRace;
-  try {
-    await expect.poll(async () => {
-      lastRace.control = await stopControlObservationOf(stopControl);
-      lastRace.decision = stopRaceDecision(currentStream().state !== 'pending', lastRace.control);
-      return lastRace.decision;
-    }, {
-      timeout: DELEGATED_UI_WAIT_MS,
-      intervals: [50, 100, 250, 500, 1_000],
-    }).not.toBe('await-stop');
-  } catch (error) {
-    const { control: lastControl } = currentRace();
-    throw new StopLifecycleContractViolation(
-      `${description}: neither the official Stop generating role button became visible and clickable nor the accepted `
-      + `POST /chat stream completed within ${DELEGATED_UI_WAIT_MS} ms `
-      + `(last control ${JSON.stringify(lastControl)}, stream pending)`,
-      { cause: error },
-    );
-  }
-
-  const { control: lastControl, decision: lastDecision } = currentRace();
-  const streamBeforeClick = currentStream();
-  if (lastDecision === 'completion-settled' || streamBeforeClick.state !== 'pending') {
-    if (streamBeforeClick.state === 'rejected') {
-      throw new StopLifecycleContractViolation(
-        `${description}: the accepted POST /chat stream ended before Stop was clicked without a completed run: `
-        + errorMessageOf(streamBeforeClick.error),
-        { cause: streamBeforeClick.error },
-      );
-    }
-    if (streamBeforeClick.state === 'pending') {
-      throw new StopLifecycleContractViolation(`${description}: stream completion won the race without a settled body`);
-    }
-    return { kind: 'completed-before-stop', body: streamBeforeClick.body };
-  }
-  if (lastDecision === 'invalid-control') {
-    throw new StopLifecycleContractViolation(
-      `${description}: ${lastControl.count} accessible "Stop generating" role buttons were rendered; the official control must be unique`,
-    );
-  }
-  if (lastDecision !== 'click-stop') {
-    throw new StopLifecycleContractViolation(`${description}: the Stop race ended without a click or completion`);
-  }
-
-  let cancelSettlement: StopCancelSettlement = { state: 'pending' };
-  const cancelSettled = new Promise<void>((resolve) => {
-    void page.waitForResponse(delegatedCancelResponse(agentOrigin)).then(
-      (response) => {
-        cancelSettlement = { state: 'fulfilled', response };
-        resolve();
-      },
-      (error: unknown) => {
-        cancelSettlement = { state: 'rejected', error };
-        resolve();
-      },
-    );
-  });
-  const currentCancel = (): StopCancelSettlement => cancelSettlement;
   const requestBaseline = traffic.requests.length;
-  let clickError: unknown;
-  try {
-    await stopControl.click();
-  } catch (error) {
-    clickError = error;
-  }
-
-  for (;;) {
-    const stream = currentStream();
-    const cancel = currentCancel();
-    if (cancel.state === 'fulfilled') {
-      return { kind: 'clicked', response: cancel.response };
-    }
-    const clickFailed = clickError !== undefined;
-    const issuedCancels = traffic.requests.slice(requestBaseline)
-      .filter((request) => request.method === 'POST' && /^\/chat\/runs\/[^/]+\/cancel$/.test(request.path));
-    // Only a click that actually failed (for example, the control vanished as the candidate
-    // completed) may take the no-click proof. A resolved click issued a Stop: its real cancel
-    // response is awaited and classified, even if the stream completed first.
-    if (clickFailed && issuedCancels.length === 0 && stream.state === 'fulfilled') {
-      return { kind: 'completed-before-stop', body: stream.body };
-    }
-    if (clickFailed && issuedCancels.length === 0 && stream.state === 'rejected') {
-      throw new StopLifecycleContractViolation(
-        `${description}: the official Stop click failed: ${errorMessageOf(clickError)}; no cancel request was `
-        + `issued and the accepted POST /chat stream ended without positive terminal success: ${errorMessageOf(stream.error)}`,
-        { cause: stream.error },
-      );
-    }
-    if (cancel.state === 'rejected') {
-      const clickNote = clickError === undefined
-        ? 'the official Stop click resolved'
-        : `the official Stop click failed: ${errorMessageOf(clickError)}`;
-      throw new StopLifecycleContractViolation(
-        `${description}: ${clickNote}, but no HTTP cancel response arrived before the wait ended `
-        + `(recorded cancel POSTs: ${issuedCancels.length}; accepted POST /chat stream: ${stream.state})`,
-        { cause: clickError ?? cancel.error },
-      );
-    }
-    if (clickFailed && issuedCancels.length > 0) {
-      await cancelSettled;
-      continue;
-    }
-    if (stream.state === 'pending') {
-      await Promise.race([cancelSettled, streamSettled]);
-    } else {
-      // A resolved click must wait for its actual cancel response; the stream's completion or
-      // failure alone is not the Stop outcome.
-      await cancelSettled;
-    }
-  }
+  return await raceStopAttempt({
+    description,
+    observeUntilAction: async () => {
+      try {
+        await expect.poll(async () => {
+          lastRace.control = await stopControlObservationOf(stopControl);
+          lastRace.decision = stopRaceDecision(currentStream().state !== 'pending', lastRace.control);
+          return lastRace.decision;
+        }, {
+          timeout: DELEGATED_UI_WAIT_MS,
+          intervals: [50, 100, 250, 500, 1_000],
+        }).not.toBe('await-stop');
+      } catch {
+        // Returning the last observation lets the pure coordinator fail by name.
+      }
+      const { decision, control } = currentRace();
+      return { decision, control };
+    },
+    click: async () => {
+      await stopControl.click();
+    },
+    waitForCancelResponse: async () => {
+      const response = await page.waitForResponse(delegatedCancelResponse(agentOrigin));
+      let body: unknown;
+      try {
+        body = await response.json() as unknown;
+      } catch {
+        body = undefined;
+      }
+      return { status: response.status(), url: response.url(), body };
+    },
+    streamState: () => currentStream(),
+    waitForStreamSettled: () => streamSettled,
+    waitForStreamRunId: () => waitForObservedStopStreamRunId(page, observedStreamBaseline, description),
+    readCancelRequests: () => traffic.requests.slice(requestBaseline).filter(isPostCancelRequest),
+    proveCompletedStream: (body) => proveStopCompletionStream(
+      page,
+      serviceUrl,
+      headers,
+      body,
+      `${description}: the accepted stream that completed before Stop took effect`,
+    ),
+  });
 }
 
 /**
@@ -5727,6 +5887,9 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
     await openStylist(page);
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
+      await installStopStreamObserver(page, agentOrigin);
+      await reloadAndOpenStylist(page, DELEGATED_UI_WAIT_MS);
+      const observedStreamBaseline = await stopStreamRecordCount(page);
       // ---- The official Stop is attempted immediately; a short candidate may complete first. ---
       const streamAccepted = page.waitForResponse(agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }));
       await messageInput(page).fill(WARDROBE_QUESTION);
@@ -5743,62 +5906,18 @@ test.describe('Immediate official Stop attempt on a delegated reply branches on 
       streamBody.catch(() => undefined);
 
       const stopControl = page.getByRole('button', { name: 'Stop generating', exact: true });
-      const stopAttempt = await attemptOfficialStopOrAwaitCompletedStream(
+      const stopAttempt = await raceOfficialStopAttempt(
         page,
         agentOrigin,
+        serviceUrl,
+        headers,
         stopControl,
         streamBody,
         traffic,
+        observedStreamBaseline,
         'The ordinary delegated Stop attempt',
       );
-      let stopDecision: StopCancelDecision;
-      if (stopAttempt.kind === 'clicked') {
-        const cancelResponse = stopAttempt.response;
-        expect(cancelResponse.status(), 'the durable Stop command is accepted').toBe(200);
-        const cancelBody: Record<string, unknown> = await cancelResponse.json();
-        stopDecision = classifyStopCancelResponse(
-          cancelBody,
-          cancelRunIdFromResponseUrl(cancelResponse.url()),
-        );
-      } else {
-        const completionStream = chatStreamOf(stopAttempt.body);
-        expectWellFormedAguiStream(
-          completionStream,
-          'The delegated candidate stream that completed before Stop was clicked',
-        );
-        const completionIdentity = protocolIdentityOf(
-          completionStream,
-          'The delegated candidate stream that completed before Stop was clicked',
-        );
-        const completionPage = await readAgentRunPage(
-          page.request,
-          serviceUrl,
-          completionIdentity.durableRunId,
-          headers,
-          0,
-        );
-        const completionEvents = wireEventsOf(completionPage);
-        stopDecision = classifyPreStopCompletionWithoutCancel({
-          candidateRunId: completionIdentity.durableRunId,
-          journal: {
-            runId: completionPage.runId,
-            status: completionPage.status,
-            terminal: completionPage.terminal,
-            lastSeq: completionPage.lastSeq,
-            events: completionEvents,
-          },
-          cancelRequests: traffic.requests,
-        });
-        const streamTerminator = completionStream.events[completionStream.events.length - 1];
-        expect(
-          outcomeTypeOf(streamTerminator),
-          'the candidate stream that completed before Stop ends with the successful outcome',
-        ).toBe('success');
-        expect(
-          statusOfTerminator(streamTerminator),
-          'the candidate stream and its strict terminal journal advertise the same successful status',
-        ).toBe(stopDecision.status);
-      }
+      const stopDecision: StopCancelDecision = stopAttempt.decision;
       const stoppedRunId = stopDecision.runId;
       let conversationThreadId: string;
       const leadingReplies: string[] = [];
@@ -6843,6 +6962,8 @@ test.describe('Retry Deny and immediate Stop attempt settle the newest stylist r
     await openStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
     const traffic = recordAgentTraffic(page, agentOrigin);
     try {
+      await installStopStreamObserver(page, agentOrigin);
+      await reloadAndOpenStylist(page, SINGLE_BRANCH_UI_WAIT_MS);
       // An older ordinary reply gives the thread a non-last reply that can never own Retry.
       const prefix = await completedOrdinaryTurn(
         page, agentOrigin, serviceUrl, headers, RETRY_PREFIX_PROMPT,
@@ -7133,6 +7254,7 @@ test.describe('Retry Deny and immediate Stop attempt settle the newest stylist r
       expect(wardrobeAnchorId, 'the rebuilt delegated reply anchor is the journal wire id, not a synthesized history id')
         .not.toMatch(/^history:/);
 
+      const observedStreamBaseline = await stopStreamRecordCount(page);
       const retryAccepted = page.waitForResponse(
         agentResponseMatcher(agentOrigin, { method: 'POST', path: '/chat' }),
       );
@@ -7156,62 +7278,18 @@ test.describe('Retry Deny and immediate Stop attempt settle the newest stylist r
       stoppedRetryStream.catch(() => undefined);
 
       const stopControl = page.getByRole('button', { name: 'Stop generating', exact: true });
-      const stopAttempt = await attemptOfficialStopOrAwaitCompletedStream(
+      const stopAttempt = await raceOfficialStopAttempt(
         page,
         agentOrigin,
+        serviceUrl,
+        headers,
         stopControl,
         stoppedRetryStream,
         traffic,
+        observedStreamBaseline,
         'The newest-leaf Retry Stop attempt',
       );
-      let stopDecision: StopCancelDecision;
-      if (stopAttempt.kind === 'clicked') {
-        const cancelResponse = stopAttempt.response;
-        expect(cancelResponse.status(), 'the durable Stop of the Retry candidate is accepted').toBe(200);
-        const cancelBody: Record<string, unknown> = await cancelResponse.json();
-        stopDecision = classifyStopCancelResponse(
-          cancelBody,
-          cancelRunIdFromResponseUrl(cancelResponse.url()),
-        );
-      } else {
-        const completionStream = chatStreamOf(stopAttempt.body);
-        expectWellFormedAguiStream(
-          completionStream,
-          'The Retry candidate stream that completed before Stop was clicked',
-        );
-        const completionIdentity = protocolIdentityOf(
-          completionStream,
-          'The Retry candidate stream that completed before Stop was clicked',
-        );
-        const completionPage = await readAgentRunPage(
-          page.request,
-          serviceUrl,
-          completionIdentity.durableRunId,
-          headers,
-          0,
-        );
-        const completionEvents = wireEventsOf(completionPage);
-        stopDecision = classifyPreStopCompletionWithoutCancel({
-          candidateRunId: completionIdentity.durableRunId,
-          journal: {
-            runId: completionPage.runId,
-            status: completionPage.status,
-            terminal: completionPage.terminal,
-            lastSeq: completionPage.lastSeq,
-            events: completionEvents,
-          },
-          cancelRequests: traffic.requests,
-        });
-        const streamTerminator = completionStream.events[completionStream.events.length - 1];
-        expect(
-          outcomeTypeOf(streamTerminator),
-          'the Retry candidate stream that completed before Stop ends with the successful outcome',
-        ).toBe('success');
-        expect(
-          statusOfTerminator(streamTerminator),
-          'the Retry candidate stream and its strict terminal journal advertise the same successful status',
-        ).toBe(stopDecision.status);
-      }
+      const stopDecision: StopCancelDecision = stopAttempt.decision;
       const stoppedRetryRunId = stopDecision.runId;
       expect(stoppedRetryRunId, 'the stopped candidate is not the canonical delegated reply run')
         .not.toBe(wardrobeRunId);
