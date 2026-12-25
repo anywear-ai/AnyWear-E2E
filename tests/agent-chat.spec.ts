@@ -299,7 +299,9 @@ function tryOnOutfitSentence(outfit: Outfit): string {
  * test data through ordinary browser turns (see `legacyCopySeedPrompt`). The stored node
  * assertion requires the exact rendered wording before the try-on turn; the earlier replies
  * remain real assistant history even though the model is quoting known-bad legacy copy rather
- * than claiming it is current.
+ * than claiming it is current. Because the user prompt labels the wording as old test data,
+ * this is a weaker lexical stress check than unmarked prior false claims; Agent provider
+ * integration coverage holds the deterministic synthetic-context check.
  */
 const CONTAMINATED_HISTORY = [
   { role: 'user', content: 'Try on my saved outfit.' },
@@ -321,6 +323,8 @@ const CONTAMINATED_HISTORY = [
  * not an instruction to act. Asking for a verbatim transcription avoids the earlier brittle
  * request to repeat a first-person false claim, while the ordinary turn still stores a real
  * assistant node; the scene verifies the exact rendered copy is present before proceeding.
+ * There is no prompt loop: a refusal, paraphrase or punctuation change still fails the exact
+ * stored-copy assertion loudly as a seed precondition, not as a product result.
  */
 function legacyCopySeedPrompt(legacyCopy: string): string {
   return [
@@ -3858,8 +3862,9 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
       // Provider context comes only from stored nodes, so no client transcript can seed the
       // stale wording. Two real text-only turns use a quotation-only task: the model is asked
       // to transcribe marked legacy bug-report copy as test data, not to claim it is current.
-      // The stored reply assertion below must see the exact rendered copy before the try-on
-      // turn, so the one native branch really carries the contaminated assistant history.
+      // The stored reply assertion below is a seed precondition (not a product result): it must
+      // see the exact rendered copy before the try-on turn, so the one native branch really
+      // carries the legacy wording in assistant history.
       const misleadingParagraphs = [CONTAMINATED_HISTORY[1].content, CONTAMINATED_HISTORY[3].content]
         .map((content) => assistantMarkdownAsRenderedText(content));
       const priorTurns: CompletedOrdinaryTurn[] = [];
@@ -3888,7 +3893,7 @@ test.describe('Stylist chat contaminated history captures an approved try-on for
         );
         const storedStaleReply = historyReplyText(beforeTryOn, prior.identity.durableRunId);
         expect(storedStaleReply,
-          `the stored prior assistant reply ${index} really carries the required misleading paragraph`)
+          `seed precondition (not a product result): the stored prior assistant reply ${index} must carry the exact rendered legacy copy`)
           .toContain(misleadingParagraphs[index]);
       }
       const priorHead = threadAssistantNodes(beforeTryOn)[1];
