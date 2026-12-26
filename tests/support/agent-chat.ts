@@ -12,6 +12,7 @@ import {
   isOrdinaryServiceIdempotencyKey,
   validateAgentCheckpointHealth,
   validateCheckpointCapabilities,
+  validatePublicActionEffectId,
 } from '../../scripts/checkpoint-memory-contract.mjs';
 
 /**
@@ -571,6 +572,15 @@ export interface ActionPart {
   readonly state: CardState;
   readonly disclosed_cost: DisclosedCost | null;
   readonly summary: string;
+  /**
+   * #559 VTO outcome-projection amendment: typed UUID | null. Non-null only for a
+   * submitted `vto.start` action part (the accepted generation id); null for every
+   * non-submitted VTO state, a legacy card and every wardrobe action. This is a
+   * client-reported Service reference, not proof of ownership or existence.
+   */
+  readonly effect_id: string | null;
+  /** Migrated v7 card: history only, no decision was recorded, never actionable. */
+  readonly legacy?: true;
 }
 
 export interface ToolCallPart {
@@ -756,6 +766,7 @@ function parsePart(value: unknown, where: string): MessagePart {
       if (Object.hasOwn(value, 'approval_id')) {
         throw new Error(`${where}: action.approval_id is retired; an API card has no approval id or gate`);
       }
+      const effectId = validatePublicActionEffectId(value, where);
       const summary = assertString(value.summary, where, 'action.summary');
       if (summary.length > 1000) throw new Error(`${where}: action.summary is over the 1000-char bound`);
       return {
@@ -765,6 +776,8 @@ function parsePart(value: unknown, where: string): MessagePart {
         state: value.state as CardState,
         disclosed_cost: parseDisclosedCost(value.disclosed_cost, where),
         summary,
+        effect_id: effectId,
+        ...(value.legacy === true ? { legacy: true as const } : {}),
       };
     }
     case 'tool_call': {
@@ -860,6 +873,80 @@ export function parseReplyView(value: unknown, where: string): ReplyView {
     message,
     status: message.status,
     terminal: isReplyTerminal(message.status),
+  };
+}
+
+export type VtoOutcomeStatus = 'Pending' | 'Processing' | 'Complete' | 'Failed';
+
+/**
+ * The existing owner-scoped `GET /vto/generations/{generation_id}` read the Client
+ * projects into the existing submitted VTO card (approved outcome-projection
+ * amendment, contract §6.1). No new Service response field is assumed: this is the
+ * existing `VtoStatusResponse` shape the Service already serves.
+ */
+export interface VtoOutcomeRead {
+  readonly generationId: string;
+  readonly status: VtoOutcomeStatus;
+  readonly stateVersion: number;
+  readonly imageId: string | null;
+  readonly url: string | null;
+  /** Service allows nullable rendition entries; the Client treats null/empty as absent. */
+  readonly urls: Readonly<Record<string, string | null>> | null;
+  readonly errorMessage: string | null;
+  readonly createdAt: string;
+  readonly promptUsed: string | null;
+  readonly rating: number | null;
+}
+
+/**
+ * Mirrors the Client's image-choice fallback (`urls.display ?? urls.original ?? url`),
+ * treating null and empty values as absent. The URL is memory-only; callers compare
+ * stable identity (image id / URL path) rather than signed query strings.
+ */
+export function vtoOutcomeImageUrlOf(outcome: VtoOutcomeRead): string | null {
+  const display = outcome.urls?.display;
+  if (typeof display === 'string' && display.length > 0) return display;
+  const original = outcome.urls?.original;
+  if (typeof original === 'string' && original.length > 0) return original;
+  return outcome.url !== null && outcome.url.length > 0 ? outcome.url : null;
+}
+
+export function parseVtoOutcomeRead(value: unknown, where: string): VtoOutcomeRead {
+  const raw = assertRecord(value, where, 'VtoStatusResponse');
+  const status = raw.status;
+  if (status !== 'Pending' && status !== 'Processing' && status !== 'Complete' && status !== 'Failed') {
+    throw new Error(`${where}: status is ${JSON.stringify(status)}; not one of the four Service VTO outcomes`);
+  }
+  let urls: Readonly<Record<string, string | null>> | null = null;
+  if (raw.urls !== null) {
+    const rawUrls = assertRecord(raw.urls, where, 'urls');
+    for (const [name, url] of Object.entries(rawUrls)) {
+      if (url !== null && typeof url !== 'string') {
+        throw new Error(`${where}: urls.${name} is neither a string nor null`);
+      }
+    }
+    urls = rawUrls as Record<string, string | null>;
+  }
+  if (raw.url !== null && typeof raw.url !== 'string') {
+    throw new Error(`${where}: url is neither a string nor null (${JSON.stringify(raw.url)})`);
+  }
+  const rating = raw.rating;
+  if (rating !== null && (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 0 || rating > 5)) {
+    throw new Error(`${where}: rating is ${JSON.stringify(rating)}; expected null or an integer 0..5`);
+  }
+  return {
+    generationId: assertUuid(raw.generation_id, where, 'generation_id'),
+    status,
+    stateVersion: assertInteger(raw.state_version, where, 'state_version', 1),
+    imageId: raw.imageId === null ? null : assertUuid(raw.imageId, where, 'imageId'),
+    url: raw.url as string | null,
+    urls,
+    errorMessage: raw.error_message === null || raw.error_message === undefined
+      ? null : assertString(raw.error_message, where, 'error_message'),
+    createdAt: assertString(raw.created_at, where, 'created_at'),
+    promptUsed: raw.prompt_used === null || raw.prompt_used === undefined
+      ? null : assertString(raw.prompt_used, where, 'prompt_used'),
+    rating,
   };
 }
 

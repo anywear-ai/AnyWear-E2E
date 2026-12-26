@@ -33,7 +33,19 @@ import {
   SERVICE_LAST_MIGRATION,
   SERVICE_SCHEMA_VERSION,
   V7_IMPORT_LIMITS,
+  VTO_OUTCOME_PHASES,
+  VTO_OUTCOME_POLL_INTERVAL_MS,
+  VTO_OUTCOME_PROJECTION_RULES,
+  VTO_OUTCOME_RETRYABLE_PHASES,
+  VTO_OUTCOME_STATUSES,
+  VTO_OUTCOME_TERMINAL_PHASES,
+  VTO_OUTCOME_TERMINAL_STATUSES,
   assertSingleActiveReply,
+  classifyVtoOutcomeStatus,
+  isTerminalVtoOutcomeStatus,
+  shouldPollVtoOutcome,
+  validatePublicActionEffectId,
+  vtoOutcomePhaseForStatus,
   classifyAllowReplay,
   classifyCardTransition,
   classifyGenerationDelete,
@@ -533,4 +545,114 @@ test('#559 D1 accepts visible-only deletion limits and the manifest stays non-co
   assert.ok(MANIFEST_FORBIDDEN_KEYS.includes('request_key'));
   assert.ok(MANIFEST_FORBIDDEN_KEYS.includes('execution_token'));
   assert.ok(MANIFEST_FORBIDDEN_KEYS.includes('deadline_at'));
+});
+
+const GENERATION_ID = '55555555-5555-4555-8555-555555555555';
+
+test('#559 VTO outcome-projection amendment: public action effect_id is UUID|null only for submitted vto.start', () => {
+  const base = {
+    type: 'action', action_id: '44444444-4444-4444-8444-444444444444',
+    kind: 'vto.start', state: 'submitted', effect_id: GENERATION_ID,
+  };
+  assert.equal(validatePublicActionEffectId(base, 'fixture'), GENERATION_ID);
+  // null is legal for every state/non-submitted vto.start.
+  for (const state of ['open', 'declined', 'allow_intent', 'unknown']) {
+    assert.equal(validatePublicActionEffectId({ ...base, state, effect_id: null }, 'fixture'), null);
+    assert.throws(
+      () => validatePublicActionEffectId({ ...base, state }, 'fixture'),
+      /only exposed for a submitted vto\.start/,
+    );
+  }
+  assert.equal(validatePublicActionEffectId({ ...base, effect_id: null }, 'fixture'), null);
+  // Wardrobe add (the only other action kind) never exposes a non-null effect id,
+  // whether its Agent state is submitted or not.
+  for (const state of ['open', 'submitted']) {
+    assert.throws(
+      () => validatePublicActionEffectId({ ...base, kind: 'wardrobe.add_item', state }, 'fixture'),
+      /only exposed for a vto\.start action part/,
+    );
+    assert.equal(validatePublicActionEffectId({ ...base, kind: 'wardrobe.add_item', state, effect_id: null }, 'fixture'), null);
+  }
+  // Required member, typed UUID.
+  const withoutField = { ...base };
+  delete withoutField.effect_id;
+  assert.throws(() => validatePublicActionEffectId(withoutField, 'fixture'), /no effect_id member/);
+  assert.throws(() => validatePublicActionEffectId({ ...base, effect_id: 'generation-1' }, 'fixture'), /neither null nor a UUID/);
+  assert.throws(() => validatePublicActionEffectId({ ...base, effect_id: 42 }, 'fixture'), /neither null nor a UUID/);
+  // A migrated legacy card is history-only and never exposes a non-null effect id.
+  assert.equal(validatePublicActionEffectId({ ...base, legacy: true, effect_id: null }, 'fixture'), null);
+  assert.throws(
+    () => validatePublicActionEffectId({ ...base, legacy: true }, 'fixture'),
+    /migrated legacy action part must carry effect_id null/,
+  );
+});
+
+test('#559 VTO outcome polling gate: terminal is complete/failed only; 404 stops; unknown/timeout/5xx retry while visible', () => {
+  assert.equal(VTO_OUTCOME_POLL_INTERVAL_MS, 10_000);
+  assert.deepEqual([...VTO_OUTCOME_STATUSES], ['Pending', 'Processing', 'Complete', 'Failed']);
+  assert.deepEqual([...VTO_OUTCOME_TERMINAL_STATUSES], ['Complete', 'Failed']);
+  assert.deepEqual([...VTO_OUTCOME_PHASES], [
+    'loading', 'pending', 'processing', 'complete', 'failed', 'unavailable', 'not_found',
+  ]);
+  assert.deepEqual([...VTO_OUTCOME_TERMINAL_PHASES], ['complete', 'failed', 'not_found']);
+  assert.deepEqual([...VTO_OUTCOME_RETRYABLE_PHASES], ['loading', 'pending', 'processing', 'unavailable']);
+  assert.equal(classifyVtoOutcomeStatus('Pending'), 'in_progress');
+  assert.equal(classifyVtoOutcomeStatus('Processing'), 'in_progress');
+  assert.equal(classifyVtoOutcomeStatus('Complete'), 'complete');
+  assert.equal(classifyVtoOutcomeStatus('Failed'), 'failed');
+  assert.equal(classifyVtoOutcomeStatus('Queued'), 'unknown');
+  assert.equal(isTerminalVtoOutcomeStatus('Complete'), true);
+  assert.equal(isTerminalVtoOutcomeStatus('Failed'), true);
+  assert.equal(isTerminalVtoOutcomeStatus('Pending'), false);
+  assert.equal(isTerminalVtoOutcomeStatus('Unknown'), false);
+  // Unknown status is temporary-unavailable (retryable), never Failed/terminal.
+  assert.equal(classifyVtoOutcomeStatus('Unknown'), 'unknown');
+  assert.equal(vtoOutcomePhaseForStatus('Pending'), 'pending');
+  assert.equal(vtoOutcomePhaseForStatus('Processing'), 'processing');
+  assert.equal(vtoOutcomePhaseForStatus('Complete'), 'complete');
+  assert.equal(vtoOutcomePhaseForStatus('Failed'), 'failed');
+  assert.equal(vtoOutcomePhaseForStatus('Unknown'), 'unavailable');
+  assert.equal(vtoOutcomePhaseForStatus('not-a-status'), 'unavailable');
+  assert.equal(vtoOutcomePhaseForStatus(undefined), 'unavailable');
+
+  const submitted = {
+    kind: 'vto.start', agentState: 'submitted', effectId: GENERATION_ID, phase: 'processing', documentVisible: true,
+  };
+  for (const phase of ['loading', 'pending', 'processing', 'unavailable']) {
+    assert.equal(shouldPollVtoOutcome({ ...submitted, phase }), true, phase);
+  }
+  for (const phase of ['complete', 'failed', 'not_found', 'unknown-phase', undefined]) {
+    assert.equal(shouldPollVtoOutcome({ ...submitted, phase }), false, String(phase));
+  }
+  assert.equal(shouldPollVtoOutcome({ ...submitted, documentVisible: false }), false);
+  for (const agentState of ['open', 'declined', 'allow_intent', 'unknown']) {
+    assert.equal(shouldPollVtoOutcome({ ...submitted, agentState }), false);
+  }
+  assert.equal(shouldPollVtoOutcome({ ...submitted, kind: 'wardrobe.add_item' }), false);
+  assert.equal(shouldPollVtoOutcome({ ...submitted, effectId: null }), false);
+  assert.equal(shouldPollVtoOutcome({ ...submitted, effectId: 'generation-1' }), false);
+});
+
+test('#559 VTO outcome projection is read-time only: no outcome in Agent state, no refund badge, no wardrobe polling', () => {
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.readPath, '/vto/generations/{generation_id}');
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.pollIntervalMs, 10_000);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.pollOnlyWhileVisibleAndNonterminal, true);
+  assert.deepEqual([...VTO_OUTCOME_PROJECTION_RULES.terminalPhases], ['complete', 'failed', 'not_found']);
+  assert.deepEqual([...VTO_OUTCOME_PROJECTION_RULES.retryablePhases], ['loading', 'pending', 'processing', 'unavailable']);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.unknownStatusPhase, 'unavailable');
+  assert.deepEqual([...VTO_OUTCOME_PROJECTION_RULES.readTriggers], ['mount', 'reload', 'new_device', 'focus', 'reconnect']);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.refundBadge, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.newAssistantMessage, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.newCheckpointPublication, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.newModelRun, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.outcomeStoredInAgentState, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.staleBranchShowsCurrentServiceOutcome, true);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.wardrobeOutcomeProjection, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.wardrobePolling, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.wardrobeDisplay, 'accepted_only_check_wardrobe');
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.newServiceRoute, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.newServiceDdl, false);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.agentSse, false);
+  assert.match(VTO_OUTCOME_PROJECTION_RULES.failed, /no_refund_badge/);
+  assert.match(VTO_OUTCOME_PROJECTION_RULES.splitRetryWithAcceptedEffect, /never_allow_repost/);
 });
