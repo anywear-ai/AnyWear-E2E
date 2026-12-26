@@ -303,11 +303,46 @@ The live tuple is:
   `component: 'AnyWear-Client'`, `source_commit`, `client_version` and `built_at`;
 - the Service at `E2E_SERVICE_URL`: `/health` with `status: 'ok'`, `service_commit`,
   `image_digest` and `minimum_client_version`;
-- the agent at `agent_url`: `/chat/health` with `agent_commit`, `agent_image_digest` and
-  `chat_protocol: 'durable-messages-v1'`, when the dispatch named the agent triple. The
-  chat surface is the clean-room Option S one (Agent `chat` schema 7, Service migration
-  `0041` and the Agent/Service chat floor 26); there is no AG-UI, run, event-journal,
-  thread-tree or graph-approval compatibility.
+- the agent at `agent_url`: `/chat/health` with `agent_commit`, `agent_image_digest`,
+  `chat_protocol: 'durable-checkpoint-v1'`, Agent `schema_version: 8` and the **existing**
+  health field `minimum_client_version` = the Service global compiled floor **27** (not the
+  Agent chat floor), when the dispatch named the agent triple. The Agent chat floor **28**
+  is advertised only by `GET /chat/capabilities` (`min_client_version: 28`;
+  `durable_checkpoint` v1 and `checkpoint_memory` v1 both at `min_client_version: 28`) and
+  enforced on stateful `/chat/**` requests. The chat surface is the #559
+  checkpoint-memory one (ADR-0059: one conversation-scoped LangGraph thread owned by
+  the official `agent_checkpoints` saver, the accepted manifest pointer and the slim
+  R-b reply-attempt table). Service is the Recovery-A target schema 34 / journal 41
+  with no `service_actions`; the global Service floor is 27. There is no AG-UI, run,
+  event-journal, thread-tree, graph-approval or Option S `durable-messages` fallback.
+
+**Approved Beta waiver (Option A, #559).** The single existing `anywear_agent`
+database-owner login and secret is shared by the Agent runtime task family and the
+`agent-migrate` one-shot; no second runtime database role or secret exists. The two
+task families and code paths remain distinct: runtime declares `ddl:false` /
+`calls_setup:false`; the migrate one-shot declares `ddl:true` / `calls_setup:true`.
+Runtime is **not** DML-only at the PostgreSQL grant layer. The contract validation
+item "runtime role DML-only tests" is waived as an approved Beta limitation and is
+not claimed as satisfied. The sealed `checkpointer` declaration
+(`checkpointer-contract.json`, carried by `agent-schema.json`) records the exact
+honest `schema_privileges` strings
+`single_database_owner_login_runtime_code_dml_only` (runtime) and
+`single_database_owner_login` (migrate); `scripts/checkpoint-memory-contract.mjs`
+pins that exact object offline.
+
+**What the deployed E2E qualification observes — and does not.** The deployed
+candidate scenarios read the live tuple through `/build-metadata.json`,
+`/chat/health`, `/chat/readyz`, `/chat/capabilities`, Service `/health` and
+`/readyz` (it exposes schema version 34 only), and exercise the HTTP
+admission/history/reply/card/deletion flows. They do not read the database, the
+sealed Agent artifact bytes or internal checkpoint state: saver setup/readiness
+(four tables, migration rows 0..5), forced summarization/compaction/truncation,
+the official empty-baseline checkpoint, two-connection token/deadline/sweeper/crash
+races, Recovery-A journal 41 / zero-action-row / removed-column evidence and the
+rich v7→v8 import are Agent, Service and Infra qualification, not E2E evidence.
+`scripts/checkpoint-memory-contract.mjs` and `scripts/checkpoint-chat-dto.test.mjs`
+are offline contract pins for `pnpm test:core`, not proof that a deployed
+implementation behaves that way.
 
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
@@ -322,18 +357,24 @@ without `environment: beta` cannot resolve environment-scoped variables. If a di
 ever recreated, the constants move with it in one reviewed change.
 
 The only committed input on the live path is
-[`minimum-supported-client.json`](minimum-supported-client.json): `{ "version": 26 }`. It
-states the reviewed Client floor version only — the Client commit it used to name was read
-by the deleted oldest-Client leg. The Option S cutover raises the Agent and Service chat
-floor from 25/21 to one version, 26. Its `version` must equal the live Service's
-`minimum_client_version`, and a disagreement is refused — never resolved by picking the
-oldest version — with a message that says to sync the file. Every direct Service request in
-the deployed suite presents that version in the `X-AnyWear-Client-Version` header, because
-at a floor above 0 the Service refuses a headerless request; the
-`tests/rejection-contract.spec.ts` scenarios prove the Service floor and its
-`/chat/actions/**` gates while preserving the bearer-only `GET /chat/deletions` exemption,
-and the first `tests/agent-chat.spec.ts` scenario proves the Agent's stateful chat floor
-with a valid owner bearer.
+[`minimum-supported-client.json`](minimum-supported-client.json): `{ "version": 27 }`. It
+states the reviewed Service global compiled floor — the Client commit it used to name was
+read by the deleted oldest-Client leg. The #559 tuple is Client compiled 28 / Agent chat
+floor 28 / Service global compiled floor 27, with `durable-checkpoint-v1`,
+`durable_checkpoint` v1 and `checkpoint_memory` v1 all at `min_client_version` 28. The
+file's `version` must equal the live Service's `minimum_client_version`, and a
+disagreement is refused — never resolved by picking the oldest version — with a message
+that says to sync the file. Every direct Service request in the deployed suite presents
+that Service floor (27) in the `X-AnyWear-Client-Version` header; direct Agent requests
+present the chat floor 28 resolved from the capability. The
+`tests/rejection-contract.spec.ts` scenarios prove the Service floor 27 and the Agent
+`/chat/health` declaration (protocol, schema 8, existing `minimum_client_version` 27)
+while preserving the bearer-only `GET /chat/deletions` exemption; the first
+`tests/agent-chat.spec.ts` scenario reads the Agent chat floor 28 from
+`/chat/capabilities`, proves the Agent's stateful chat floor with a valid owner bearer,
+and checks the retired AG-UI/run/tree Agent route paths answer 404 at the deployed edge.
+Service `/chat/actions/**` route removal is Service-owned evidence: the shared edge sends
+`/chat/*` to the Agent, so E2E does not claim a Service-direct route-removal probe.
 
 `AnyWear-Service`'s deploy chain verifies its own sealed artifact before deploying it; E2E
 independently verifies that the live Service commit resolves to an immutable

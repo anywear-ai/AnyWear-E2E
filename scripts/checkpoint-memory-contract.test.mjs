@@ -1,0 +1,536 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  AGENT_CHAT_FLOOR,
+  AGENT_CHAT_SCHEMA_VERSION,
+  AGENT_CHAT_TABLES,
+  CARD_STATES,
+  CHECKPOINT_CAPABILITY_KEYS,
+  CHECKPOINT_DATABASE_ROLE_WAIVER,
+  CHECKPOINT_MEMORY_PROTOCOL,
+  CHECKPOINTER_DECLARATION,
+  CHECKPOINTER_DECLARATION_FIELDS,
+  CHECKPOINTER_PROTOCOL,
+  CHECKPOINTER_READINESS_CHECKS,
+  CHECKPOINTER_READINESS_FAILURE_REASONS,
+  CHECKPOINTER_READINESS_ROUTES,
+  CHECKPOINTER_ROLES,
+  CHECKPOINTER_SETUP_ENTRYPOINT,
+  CHECKPOINTER_SETUP_LOCK_KEY,
+  CLIENT_COMPILED_VERSION,
+  D1_DELETION_LIMITS,
+  MANIFEST_FORBIDDEN_KEYS,
+  REPLY_ATTEMPT_FORBIDDEN_COLUMNS,
+  REPLY_ATTEMPT_REQUIRED_COLUMNS,
+  REPLY_ATTEMPT_STATUSES,
+  SAVER_MIGRATION_ROWS,
+  SAVER_PACKAGE,
+  SAVER_PACKAGE_VERSION,
+  SAVER_SCHEMA,
+  SAVER_TABLES,
+  SERVICE_GLOBAL_FLOOR,
+  SERVICE_JOURNAL_VERSION,
+  SERVICE_LAST_MIGRATION,
+  SERVICE_SCHEMA_VERSION,
+  V7_IMPORT_LIMITS,
+  assertSingleActiveReply,
+  classifyAllowReplay,
+  classifyCardTransition,
+  classifyGenerationDelete,
+  classifyReplyKeyReuse,
+  clientMeetsAgentChatFloor,
+  isActiveReplyStatus,
+  isFlatNotFound,
+  isOrdinaryServiceIdempotencyKey,
+  isRetiredServiceActionPath,
+  isTerminalReplyStatus,
+  migratedV7ReplyStatus,
+  validateAgentChatSchema,
+  validateAgentCheckpointHealth,
+  validateCheckpointCapabilities,
+  validateCheckpointTupleDeclaration,
+  validateCheckpointerDeclaration,
+  validateCheckpointerRoleWaiver,
+  validateMigratedMemoryMessages,
+  validateNoSaverTablesInAgentSchema,
+  validateReplyAttemptColumns,
+  validateSaverPackagePin,
+  validateSaverReadiness,
+  validateServiceRecoveryPreconditions,
+  validateServiceRecoveryTarget,
+} from './checkpoint-memory-contract.mjs';
+
+// #559 offline contract tests. These pin the approved checkpoint-memory qualification
+// tuple and the pure decision rules the deployed candidate scenarios will assert. They
+// read no deployed system and stand in for no deployed result.
+
+const CAPABILITIES = {
+  chat_protocol: 'durable-checkpoint-v1',
+  min_client_version: 28,
+  durable_checkpoint: { version: 1, min_client_version: 28 },
+  checkpoint_memory: { version: 1, min_client_version: 28 },
+  conversations: { version: 1, enabled: true },
+  try_on_selection: { version: 1, min_client_version: 28 },
+  image_input: {
+    available: true,
+    types: ['image/jpeg', 'image/png', 'image/webp'],
+    max_bytes: 10_485_760,
+    min_side_px: 64,
+    max_side_px: 8192,
+    max_pixels: 50_000_000,
+    max_images_per_message: 4,
+    vision_model_configured: true,
+  },
+  image_output: { max_images_per_message: 4 },
+};
+
+test('#559 tuple is Client 28 / Agent chat floor 28 / Service global floor 27', () => {
+  assert.equal(CLIENT_COMPILED_VERSION, 28);
+  assert.equal(AGENT_CHAT_FLOOR, 28);
+  assert.equal(SERVICE_GLOBAL_FLOOR, 27);
+  assert.equal(CHECKPOINT_MEMORY_PROTOCOL, 'durable-checkpoint-v1');
+  assert.equal(AGENT_CHAT_SCHEMA_VERSION, 8);
+  assert.equal(SERVICE_SCHEMA_VERSION, 34);
+  assert.equal(SERVICE_JOURNAL_VERSION, 41);
+  assert.equal(SERVICE_LAST_MIGRATION, '0040_weather_snapshot_cache_leases');
+  assert.deepEqual(AGENT_CHAT_TABLES, ['chat.conversations', 'chat.reply_attempts']);
+});
+
+test('#559 capability JSON is exactly the settled durable-checkpoint-v1 tuple', () => {
+  const parsed = validateCheckpointCapabilities(CAPABILITIES, 'fixture');
+  assert.equal(parsed.chatProtocol, 'durable-checkpoint-v1');
+  assert.equal(parsed.minClientVersion, 28);
+  assert.deepEqual(parsed.durableCheckpoint, { version: 1, minClientVersion: 28 });
+  assert.deepEqual(parsed.checkpointMemory, { version: 1, minClientVersion: 28 });
+  assert.deepEqual([...CHECKPOINT_CAPABILITY_KEYS].sort(), Object.keys(CAPABILITIES).sort());
+});
+
+test('#559 capability JSON rejects the retired Option S members and any changed gate', () => {
+  assert.throws(
+    () => validateCheckpointCapabilities({ ...CAPABILITIES, durable_messages: { version: 1, min_client_version: 26 } }, 'fixture'),
+    /not exactly/,
+  );
+  assert.throws(
+    () => validateCheckpointCapabilities({ ...CAPABILITIES, native_thread_tree: { version: 1 } }, 'fixture'),
+    /not exactly/,
+  );
+  const missingDurable = { ...CAPABILITIES };
+  delete missingDurable.durable_checkpoint;
+  assert.throws(() => validateCheckpointCapabilities(missingDurable, 'fixture'), /not exactly/);
+  const missingMemory = { ...CAPABILITIES };
+  delete missingMemory.checkpoint_memory;
+  assert.throws(() => validateCheckpointCapabilities(missingMemory, 'fixture'), /not exactly/);
+  assert.throws(
+    () => validateCheckpointCapabilities({ ...CAPABILITIES, chat_protocol: 'durable-messages-v1' }, 'fixture'),
+    /chat_protocol/,
+  );
+  assert.throws(
+    () => validateCheckpointCapabilities({ ...CAPABILITIES, min_client_version: 27 }, 'fixture'),
+    /min_client_version/,
+  );
+  assert.throws(
+    () => validateCheckpointCapabilities({
+      ...CAPABILITIES,
+      checkpoint_memory: { version: 1, min_client_version: 27 },
+    }, 'fixture'),
+    /checkpoint_memory\.min_client_version/,
+  );
+  assert.throws(
+    () => validateCheckpointCapabilities({
+      ...CAPABILITIES,
+      durable_checkpoint: { version: 2, min_client_version: 28 },
+    }, 'fixture'),
+    /durable_checkpoint\.version/,
+  );
+  assert.throws(
+    () => validateCheckpointCapabilities({ ...CAPABILITIES, try_on_selection: { version: 1, min_client_version: 26 } }, 'fixture'),
+    /try_on_selection/,
+  );
+});
+
+test('#559 /chat/health keeps the Service floor 27 while /chat/capabilities gates the chat floor 28', () => {
+  // The existing health contract field is the sealed Service contract client_version
+  // (Service global compiled floor 27); it is NOT the Agent chat floor.
+  const healthBody = { minimum_client_version: 27, chat_protocol: 'durable-checkpoint-v1', schema_version: 8 };
+  const health = validateAgentCheckpointHealth(healthBody, 'fixture');
+  assert.deepEqual(health, { minimumClientVersion: 27, chatProtocol: 'durable-checkpoint-v1', schemaVersion: 8 });
+  assert.equal(health.minimumClientVersion, SERVICE_GLOBAL_FLOOR);
+  assert.throws(
+    () => validateAgentCheckpointHealth({ ...healthBody, minimum_client_version: 28 }, 'fixture'),
+    /Service global compiled floor 27.*chat floor 28 is advertised by \/chat\/capabilities/,
+  );
+  assert.throws(
+    () => validateAgentCheckpointHealth({ ...healthBody, minimum_client_version: 26 }, 'fixture'),
+    /minimum_client_version/,
+  );
+  assert.throws(
+    () => validateAgentCheckpointHealth({ ...healthBody, chat_protocol: 'durable-messages-v1' }, 'fixture'),
+    /chat_protocol/,
+  );
+  assert.throws(
+    () => validateAgentCheckpointHealth({ ...healthBody, schema_version: 7 }, 'fixture'),
+    /schema_version/,
+  );
+
+  // Pairing: health floor 27 + capabilities chat floor 28 is accepted; the chat
+  // floor is read from the capabilities gate, never from /chat/health.
+  assert.deepEqual(validateCheckpointTupleDeclaration(healthBody, CAPABILITIES, 'fixture'), {
+    serviceFloor: 27,
+    chatFloor: 28,
+    chatProtocol: 'durable-checkpoint-v1',
+    schemaVersion: 8,
+  });
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, { ...CAPABILITIES, min_client_version: 27 }, 'fixture'),
+    /min_client_version/,
+  );
+  const missingCheckpointMemory = { ...CAPABILITIES };
+  delete missingCheckpointMemory.checkpoint_memory;
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, missingCheckpointMemory, 'fixture'),
+    /not exactly/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, {
+      ...CAPABILITIES, checkpoint_memory: { version: 1, min_client_version: 27 },
+    }, 'fixture'),
+    /checkpoint_memory\.min_client_version/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, { ...CAPABILITIES, chat_protocol: 'durable-messages-v1' }, 'fixture'),
+    /chat_protocol/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration({ ...healthBody, schema_version: 7 }, CAPABILITIES, 'fixture'),
+    /schema_version/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration({ ...healthBody, minimum_client_version: 28 }, CAPABILITIES, 'fixture'),
+    /Service global compiled floor 27/,
+  );
+  assert.equal(clientMeetsAgentChatFloor(28), true);
+  assert.equal(clientMeetsAgentChatFloor(27), false);
+  assert.equal(clientMeetsAgentChatFloor(26), false);
+  assert.equal(clientMeetsAgentChatFloor(Number.NaN), false);
+});
+
+test('#559 official saver readiness accepts exactly schema agent_checkpoints, four tables and rows 0..5', () => {
+  const readiness = {
+    schema: 'agent_checkpoints',
+    tables: ['checkpoint_writes', 'checkpoint_blobs', 'checkpoint_migrations', 'checkpoints'],
+    migrationRows: [0, 1, 2, 3, 4, 5],
+  };
+  assert.deepEqual(validateSaverReadiness(readiness, 'fixture'), {
+    schema: 'agent_checkpoints',
+    tables: ['checkpoint_blobs', 'checkpoint_migrations', 'checkpoint_writes', 'checkpoints'],
+    migrationRows: [0, 1, 2, 3, 4, 5],
+  });
+  assert.equal(SAVER_SCHEMA, 'agent_checkpoints');
+  assert.deepEqual(SAVER_TABLES, ['checkpoint_migrations', 'checkpoints', 'checkpoint_blobs', 'checkpoint_writes']);
+  assert.deepEqual(SAVER_MIGRATION_ROWS, [0, 1, 2, 3, 4, 5]);
+});
+
+test('#559 saver readiness fails closed on missing, extra, gapped, duplicated or divergent state', () => {
+  assert.throws(() => validateSaverReadiness({
+    schema: 'agent_checkpoints', tables: ['checkpoint_migrations', 'checkpoints', 'checkpoint_writes'], migrationRows: [0, 1, 2, 3, 4, 5],
+  }, 'fixture'), /missing \[checkpoint_blobs\]/);
+  assert.throws(() => validateSaverReadiness({
+    schema: 'agent_checkpoints', tables: [...SAVER_TABLES, 'extra_table'], migrationRows: [0, 1, 2, 3, 4, 5],
+  }, 'fixture'), /extra \[extra_table\]/);
+  assert.throws(() => validateSaverReadiness({
+    schema: 'agent_checkpoints', tables: SAVER_TABLES, migrationRows: [0, 1, 2, 4, 5],
+  }, 'fixture'), /missing \[3\]/);
+  assert.throws(() => validateSaverReadiness({
+    schema: 'agent_checkpoints', tables: SAVER_TABLES, migrationRows: [0, 1, 2, 3, 4, 5, 6],
+  }, 'fixture'), /extra \[6\]/);
+  assert.throws(() => validateSaverReadiness({
+    schema: 'agent_checkpoints', tables: SAVER_TABLES, migrationRows: [0, 1, 2, 3, 4, 5, 5],
+  }, 'fixture'), /repeats|extra/);
+  assert.throws(() => validateSaverReadiness({
+    schema: 'public', tables: SAVER_TABLES, migrationRows: [0, 1, 2, 3, 4, 5],
+  }, 'fixture'), /schema/);
+});
+
+test('#559 checkpointer declaration is the exact Agent/Infra shape, setup lock and readiness vocabulary', () => {
+  const declaration = CHECKPOINTER_DECLARATION;
+  assert.equal(validateCheckpointerDeclaration(declaration, 'fixture'), declaration);
+  assert.deepEqual(Object.keys(declaration).sort(), [...CHECKPOINTER_DECLARATION_FIELDS].sort());
+  assert.equal(CHECKPOINTER_PROTOCOL, 'durable-checkpoint-v1');
+  assert.equal(declaration.package, '@langchain/langgraph-checkpoint-postgres');
+  assert.equal(declaration.version, '1.2.0');
+  assert.equal(declaration.schema, 'agent_checkpoints');
+  assert.deepEqual([...declaration.tables].sort(),
+    ['checkpoint_blobs', 'checkpoint_migrations', 'checkpoint_writes', 'checkpoints']);
+  assert.deepEqual(declaration.migration_rows, [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(CHECKPOINTER_SETUP_ENTRYPOINT, ['node', 'dist/agent-migrate.js']);
+  assert.deepEqual(declaration.setup_lock, { kind: 'pg_advisory_lock', key: 559005590001 });
+  assert.equal(CHECKPOINTER_SETUP_LOCK_KEY, 559005590001);
+  assert.deepEqual(CHECKPOINTER_READINESS_ROUTES, ['/readyz', '/chat/readyz']);
+  assert.deepEqual(CHECKPOINTER_READINESS_CHECKS, ['drizzle-journal', 'checkpoint-migrations', 'checkpoint-tables']);
+  assert.deepEqual([...CHECKPOINTER_READINESS_FAILURE_REASONS].sort(),
+    ['checkpoint-schema-incomplete', 'checkpoint-schema-missing']);
+  assert.equal(declaration.readiness.fail_closed, true);
+
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, protocol: 'durable-messages-v1' }, 'fixture'), /protocol/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, version: '1.1.4' }, 'fixture'), /1\.2\.0/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, schema: 'chat' }, 'fixture'), /schema/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, tables: [...SAVER_TABLES, 'extra'] }, 'fixture'), /tables/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, migration_rows: [0, 1, 2, 3, 4] }, 'fixture'), /migration_rows/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, setup_entrypoint: ['node', 'dist/agent.js'] }, 'fixture'), /setup_entrypoint/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, setup_lock: { ...declaration.setup_lock, kind: 'none' } }, 'fixture'), /setup_lock\.kind/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, setup_lock: { ...declaration.setup_lock, key: 1 } }, 'fixture'), /setup_lock\.key/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, readiness: { ...declaration.readiness, fail_closed: false } }, 'fixture'), /fail_closed/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, readiness: { ...declaration.readiness, routes: ['/readyz'] } }, 'fixture'), /readiness\.routes/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, readiness: { ...declaration.readiness, checks: ['drizzle-journal'] } }, 'fixture'), /readiness\.checks/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, extra: true }, 'fixture'), /not exactly/);
+});
+
+test('#559 Option A Beta waiver: one shared anywear_agent login, runtime not DML-only at the grant layer', () => {
+  assert.equal(CHECKPOINTER_ROLES.runtime.login, 'anywear_agent');
+  assert.equal(CHECKPOINTER_ROLES.migrate.login, 'anywear_agent');
+  assert.deepEqual(
+    { ddl: CHECKPOINTER_ROLES.runtime.ddl, calls_setup: CHECKPOINTER_ROLES.runtime.calls_setup },
+    { ddl: false, calls_setup: false },
+  );
+  assert.deepEqual(
+    { ddl: CHECKPOINTER_ROLES.migrate.ddl, calls_setup: CHECKPOINTER_ROLES.migrate.calls_setup },
+    { ddl: true, calls_setup: true },
+  );
+  assert.equal(CHECKPOINTER_ROLES.runtime.schema_privileges, 'single_database_owner_login_runtime_code_dml_only');
+  assert.equal(CHECKPOINTER_ROLES.migrate.schema_privileges, 'single_database_owner_login');
+  assert.match(CHECKPOINTER_ROLES.runtime.note, /single database-owner login shared with migrate/);
+  assert.match(CHECKPOINTER_ROLES.runtime.note, /perform only read-only\/DML SQL and never call setup\(\)\/DDL/);
+  assert.equal(CHECKPOINT_DATABASE_ROLE_WAIVER.approved, true);
+  assert.equal(CHECKPOINT_DATABASE_ROLE_WAIVER.waived_verification_item, 'runtime role DML-only tests');
+  assert.match(CHECKPOINT_DATABASE_ROLE_WAIVER.limitation, /Runtime is NOT DML-only at the PostgreSQL grant layer/);
+
+  const waiver = validateCheckpointerRoleWaiver(CHECKPOINTER_DECLARATION, 'fixture');
+  assert.equal(waiver.shared_login, true);
+  assert.equal(waiver.runtime_login, 'anywear_agent');
+  assert.equal(waiver.migrate_login, 'anywear_agent');
+  assert.deepEqual(waiver.runtime, { ddl: false, calls_setup: false });
+  assert.deepEqual(waiver.migrate, { ddl: true, calls_setup: true });
+
+  const withRuntime = (changes) => ({
+    ...CHECKPOINTER_DECLARATION,
+    roles: {
+      ...CHECKPOINTER_DECLARATION.roles,
+      runtime: { ...CHECKPOINTER_DECLARATION.roles.runtime, ...changes },
+    },
+  });
+  const withMigrate = (changes) => ({
+    ...CHECKPOINTER_DECLARATION,
+    roles: {
+      ...CHECKPOINTER_DECLARATION.roles,
+      migrate: { ...CHECKPOINTER_DECLARATION.roles.migrate, ...changes },
+    },
+  });
+  // Any invented runtime login or "runtime DML-only" grant claim refuses by name.
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ login: 'anywear_agent_runtime_dml' }), 'fixture'), /roles\.runtime\.login/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ schema_privileges: 'runtime_dml_only' }), 'fixture'), /roles\.runtime\.schema_privileges/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ schema_privileges: 'single_database_owner_login' }), 'fixture'), /roles\.runtime\.schema_privileges/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ ddl: true }), 'fixture'), /roles\.runtime\.ddl/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ calls_setup: true }), 'fixture'), /roles\.runtime\.calls_setup/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ login: 'anywear_agent_migrate' }), 'fixture'), /roles\.migrate\.login/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ ddl: false }), 'fixture'), /roles\.migrate\.ddl/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ calls_setup: false }), 'fixture'), /roles\.migrate\.calls_setup/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ schema_privileges: 'runtime_dml_only' }), 'fixture'), /roles\.migrate\.schema_privileges/);
+  assert.throws(
+    () => validateCheckpointerDeclaration(withRuntime({ note: 'runtime role DML-only' }), 'fixture'),
+    /roles\.runtime\.note/,
+  );
+  // The saver package pin validator stays exact.
+  assert.deepEqual(validateSaverPackagePin({ packageName: SAVER_PACKAGE, version: '1.2.0' }, 'fixture'), {
+    packageName: '@langchain/langgraph-checkpoint-postgres', version: '1.2.0',
+  });
+  assert.throws(() => validateSaverPackagePin({ packageName: SAVER_PACKAGE, version: '1.1.4' }, 'fixture'), /1\.2\.0/);
+  assert.equal(SAVER_PACKAGE_VERSION, '1.2.0');
+});
+
+test('#559 Recovery-A preconditions require the 35/42 state, zero action rows and zero non-null links', () => {
+  assert.deepEqual(validateServiceRecoveryPreconditions({
+    schemaVersion: 35, journalVersion: 42, actionRowCount: 0, actionLinkCount: 0,
+  }, 'fixture'), { schemaVersion: 35, journalVersion: 42, actionRowCount: 0, actionLinkCount: 0 });
+  assert.throws(() => validateServiceRecoveryPreconditions({
+    schemaVersion: 35, journalVersion: 42, actionRowCount: 1, actionLinkCount: 0,
+  }, 'fixture'), /1 row\(s\).*blocks the reverse/);
+  assert.throws(() => validateServiceRecoveryPreconditions({
+    schemaVersion: 35, journalVersion: 42, actionRowCount: 0, actionLinkCount: 1,
+  }, 'fixture'), /non-null service_action_id/);
+  assert.throws(() => validateServiceRecoveryPreconditions({
+    schemaVersion: 34, journalVersion: 41, actionRowCount: 0, actionLinkCount: 0,
+  }, 'fixture'), /not the #554 partial state/);
+  assert.throws(() => validateServiceRecoveryPreconditions({
+    schemaVersion: 35, journalVersion: 42, actionRowCount: -1, actionLinkCount: 0,
+  }, 'fixture'), /actionRowCount/);
+});
+
+test('#559 Recovery-A target is schema 34 / journal 41 ending at 0040 with no service action surface', () => {
+  const target = {
+    schemaVersion: 34,
+    journalVersion: 41,
+    lastMigration: '0040_weather_snapshot_cache_leases',
+    tables: ['wardrobe_items', 'outfit_generations'],
+    actionLinkColumns: [],
+    migrations: ['0039_previous', '0040_weather_snapshot_cache_leases'],
+  };
+  assert.deepEqual(validateServiceRecoveryTarget(target, 'fixture'), {
+    schemaVersion: 34, journalVersion: 41, lastMigration: '0040_weather_snapshot_cache_leases',
+  });
+  assert.throws(() => validateServiceRecoveryTarget({ ...target, schemaVersion: 35, journalVersion: 42 }, 'fixture'), /34\/41/);
+  assert.throws(() => validateServiceRecoveryTarget({ ...target, lastMigration: '0041_service_actions' }, 'fixture'), /lastMigration/);
+  assert.throws(() => validateServiceRecoveryTarget({ ...target, tables: ['service_actions'] }, 'fixture'), /service_actions/);
+  assert.throws(() => validateServiceRecoveryTarget({ ...target, actionLinkColumns: ['outfit_generations.service_action_id'] }, 'fixture'), /service_action_id/);
+  assert.throws(() => validateServiceRecoveryTarget({ ...target, migrations: ['0040_weather_snapshot_cache_leases', '0041_service_actions'] }, 'fixture'), /0041_service_actions/);
+});
+
+test('#559 Agent schema v8 has exactly two chat tables and no retired transcript or saver DDL', () => {
+  assert.deepEqual(validateAgentChatSchema({
+    schemaVersion: 8, chatTables: ['chat.conversations', 'chat.reply_attempts'],
+  }, 'fixture'), { schemaVersion: 8, chatTables: ['chat.conversations', 'chat.reply_attempts'] });
+  assert.throws(() => validateAgentChatSchema({ schemaVersion: 7, chatTables: AGENT_CHAT_TABLES }, 'fixture'), /schemaVersion/);
+  assert.throws(() => validateAgentChatSchema({
+    schemaVersion: 8, chatTables: ['chat.conversations', 'chat.messages', 'chat.reply_attempts'],
+  }, 'fixture'), /retired chat\.messages/);
+  assert.throws(() => validateAgentChatSchema({
+    schemaVersion: 8, chatTables: ['chat.conversations', 'chat.reply_attempts', 'thread_nodes'],
+  }, 'fixture'), /retired thread_nodes/);
+  assert.throws(() => validateAgentChatSchema({ schemaVersion: 8, chatTables: ['chat.conversations'] }, 'fixture'), /expected exactly/);
+  assert.deepEqual(validateNoSaverTablesInAgentSchema(['chat.conversations', 'chat.reply_attempts'], 'fixture'),
+    ['chat.conversations', 'chat.reply_attempts']);
+  assert.throws(() => validateNoSaverTablesInAgentSchema(['chat.conversations', 'agent_checkpoints.checkpoints'], 'fixture'), /saver table/);
+  assert.throws(() => validateNoSaverTablesInAgentSchema(['chat.conversations', 'checkpoint_migrations'], 'fixture'), /saver table/);
+});
+
+test('#559 slim R-b keeps one active reply and refuses transcript, lease or budget columns', () => {
+  assert.deepEqual([...REPLY_ATTEMPT_STATUSES].sort(),
+    ['cancelled', 'complete', 'expired', 'failed', 'pending', 'running']);
+  assert.equal(isActiveReplyStatus('pending'), true);
+  assert.equal(isActiveReplyStatus('running'), true);
+  assert.equal(isActiveReplyStatus('complete'), false);
+  assert.equal(isTerminalReplyStatus('cancelled'), true);
+  assert.equal(isTerminalReplyStatus('pending'), false);
+  assert.equal(assertSingleActiveReply(['complete', 'pending', 'failed', 'cancelled'], 'fixture'), 1);
+  assert.equal(assertSingleActiveReply(['complete', 'failed'], 'fixture'), 0);
+  assert.throws(() => assertSingleActiveReply(['pending', 'running'], 'fixture'), /2 active replies/);
+  assert.throws(() => assertSingleActiveReply(['unknown'], 'fixture'), /six reply-attempt statuses/);
+  const validColumns = [
+    'assistant_message_id', 'owner_id', 'conversation_id', 'request_key', 'request_fingerprint',
+    'status', 'execution_token', 'deadline_at', 'created_at', 'terminal_at',
+  ];
+  assert.deepEqual(validateReplyAttemptColumns(validColumns, 'fixture'), [...validColumns].sort());
+  assert.throws(() => validateReplyAttemptColumns(validColumns.filter((column) => column !== 'deadline_at'), 'fixture'), /deadline_at/);
+  for (const forbidden of [...REPLY_ATTEMPT_FORBIDDEN_COLUMNS].filter((column) => column !== 'message_text')) {
+    assert.throws(() => validateReplyAttemptColumns([...validColumns, forbidden], 'fixture'), /slim R-b table/, forbidden);
+  }
+  assert.ok(REPLY_ATTEMPT_REQUIRED_COLUMNS.includes('request_key'));
+});
+
+test('#559 owner-wide reply key replay is same-conversation+same-fingerprint only; every other reuse is 409', () => {
+  const request = { conversationId: 'conversation-a', fingerprint: 'fingerprint-1' };
+  assert.deepEqual(classifyReplyKeyReuse(null, request), { outcome: 'admit' });
+  assert.deepEqual(classifyReplyKeyReuse({ conversationId: 'conversation-a', fingerprint: 'fingerprint-1' }, request), { outcome: 'replay' });
+  assert.deepEqual(classifyReplyKeyReuse({ conversationId: 'conversation-a', fingerprint: 'fingerprint-2' }, request), {
+    outcome: 'conflict', status: 409, reason: 'fingerprint_mismatch',
+  });
+  assert.deepEqual(classifyReplyKeyReuse({ conversationId: 'conversation-b', fingerprint: 'fingerprint-1' }, request), {
+    outcome: 'conflict', status: 409, reason: 'key_used_in_another_conversation',
+  });
+  assert.deepEqual(classifyReplyKeyReuse({ conversationId: 'conversation-b', fingerprint: 'fingerprint-2' }, request), {
+    outcome: 'conflict', status: 409, reason: 'key_used_in_another_conversation',
+  });
+  assert.throws(() => classifyReplyKeyReuse(null, { conversationId: 'conversation-a', fingerprint: '' }), /fingerprint/);
+});
+
+test('#559 card lifecycle is immutable, terminal states never reopen and incompatible transitions conflict', () => {
+  assert.deepEqual([...CARD_STATES], ['open', 'declined', 'allow_intent', 'unknown', 'submitted']);
+  assert.equal(classifyCardTransition('open', 'declined').allowed, true);
+  assert.equal(classifyCardTransition('open', 'allow_intent').allowed, true);
+  assert.equal(classifyCardTransition('allow_intent', 'unknown').allowed, true);
+  assert.equal(classifyCardTransition('allow_intent', 'submitted').allowed, false);
+  assert.equal(classifyCardTransition('allow_intent', 'submitted', { verifiedOwnerBoundAcceptance: true }).allowed, true);
+  assert.equal(classifyCardTransition('unknown', 'submitted', { verifiedOwnerBoundAcceptance: true }).allowed, true);
+  assert.equal(classifyCardTransition('declined', 'allow_intent').allowed, false);
+  assert.equal(classifyCardTransition('submitted', 'open').allowed, false);
+  assert.equal(classifyCardTransition('allow_intent', 'declined').allowed, false);
+  assert.equal(classifyCardTransition('allow_intent', 'open', { definitePreCommitRefusalZeroEffect: true }).allowed, false);
+  assert.equal(classifyCardTransition('allow_intent', 'open', {
+    definitePreCommitRefusalZeroEffect: true, noDeliveryOutstanding: true,
+  }).allowed, true);
+  assert.equal(classifyCardTransition('unknown', 'open', {
+    definitePreCommitRefusalZeroEffect: true, noDeliveryOutstanding: true,
+  }).allowed, true);
+  assert.equal(classifyCardTransition('open', 'open').allowed, true);
+  assert.equal(classifyCardTransition('open', 'cancelled').allowed, false);
+  assert.equal(classifyCardTransition('open', 'closed').allowed, false);
+  assert.ok(!CARD_STATES.includes('expired'));
+  assert.ok(!CARD_STATES.includes('cancelled'));
+});
+
+test('#559 Allow replay uses only the ordinary seven-day Service window; afterwards it may charge again', () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(classifyAllowReplay({ receiptPresent: true, ageMs: 0 }), 'service_replay_or_conflict_within_window');
+  assert.equal(classifyAllowReplay({ receiptPresent: true, ageMs: 7 * day - 1 }), 'service_replay_or_conflict_within_window');
+  assert.equal(classifyAllowReplay({ receiptPresent: true, ageMs: 7 * day }), 'may_charge_again');
+  assert.equal(classifyAllowReplay({ receiptPresent: false, ageMs: 0 }), 'may_charge_again');
+  assert.throws(() => classifyAllowReplay({ receiptPresent: true, ageMs: -1 }), /ageMs/);
+  assert.equal(isOrdinaryServiceIdempotencyKey('9f6c4b3e-ordinary-service-key'), true);
+  assert.equal(isOrdinaryServiceIdempotencyKey('chat-action:v1:abc'), false);
+  assert.equal(isOrdinaryServiceIdempotencyKey(''), false);
+  assert.equal(isOrdinaryServiceIdempotencyKey('x'.repeat(129)), false);
+  assert.equal(isOrdinaryServiceIdempotencyKey(undefined), false);
+});
+
+test('#559 DELETE /vto/generations stays terminal-only and the old Service action surface is removed', () => {
+  assert.equal(classifyGenerationDelete('Pending'), 'refused_in_progress');
+  assert.equal(classifyGenerationDelete('Processing'), 'refused_in_progress');
+  assert.equal(classifyGenerationDelete('Complete'), 'allowed_terminal_only');
+  assert.equal(classifyGenerationDelete('Failed'), 'allowed_terminal_only');
+  assert.equal(classifyGenerationDelete(''), 'unknown_status');
+  assert.equal(isRetiredServiceActionPath('/chat/actions'), true);
+  assert.equal(isRetiredServiceActionPath('/chat/actions/abc/cancel'), true);
+  assert.equal(isRetiredServiceActionPath('/chat/threads/abc/actions/abc/allow'), false);
+  assert.equal(isRetiredServiceActionPath('/chat/actionsX'), false);
+  assert.equal(isRetiredServiceActionPath(undefined), false);
+});
+
+test('#559 flat not-found is the single indistinguishable 404 body', () => {
+  assert.equal(isFlatNotFound(404, { error: 'not_found' }), true);
+  assert.equal(isFlatNotFound(404, { error: 'not_found', detail: 'deleted' }), false);
+  assert.equal(isFlatNotFound(200, { error: 'not_found' }), false);
+  assert.equal(isFlatNotFound(404, { error: 'other' }), false);
+  assert.equal(isFlatNotFound(404, null), false);
+});
+
+test('#559 v7 import terminalises active replies, is inert for legacy actions and rebuilds plain-text-only memory', () => {
+  assert.equal(migratedV7ReplyStatus('pending'), 'cancelled');
+  assert.equal(migratedV7ReplyStatus('running'), 'cancelled');
+  assert.equal(migratedV7ReplyStatus('complete'), 'complete');
+  assert.equal(migratedV7ReplyStatus('failed'), 'failed');
+  assert.throws(() => migratedV7ReplyStatus('unknown'), /not a known reply attempt status/);
+  assert.deepEqual(validateMigratedMemoryMessages([
+    { role: 'user', text: 'Show me a weekend look.' },
+    { role: 'assistant', text: 'Try the saved linen outfit.' },
+  ], 'fixture').length, 2);
+  assert.throws(() => validateMigratedMemoryMessages([{ role: 'system', text: 'hidden' }], 'fixture'), /visible user\/assistant text/);
+  assert.throws(() => validateMigratedMemoryMessages([{ role: 'assistant', parts: [{ type: 'text', text: 'x' }] }], 'fixture'), /plain text/);
+  assert.equal(V7_IMPORT_LIMITS.hiddenReasoningRecoverable, false);
+  assert.equal(V7_IMPORT_LIMITS.toolStateRecoverable, false);
+  assert.equal(V7_IMPORT_LIMITS.compactedContextRecoverable, false);
+  assert.equal(V7_IMPORT_LIMITS.activeRepliesResumed, false);
+  assert.equal(V7_IMPORT_LIMITS.legacyActionParts, 'inert');
+  assert.equal(V7_IMPORT_LIMITS.memoryReconstructedFrom, 'visible_plain_text_only');
+});
+
+test('#559 D1 accepts visible-only deletion limits and the manifest stays non-content', () => {
+  assert.equal(D1_DELETION_LIMITS.visibleTombstone, 'flat_not_found');
+  assert.equal(D1_DELETION_LIMITS.physicalErasurePromise, false);
+  assert.equal(D1_DELETION_LIMITS.boundedStoragePromise, false);
+  assert.equal(D1_DELETION_LIMITS.perCheckpointGc, false);
+  assert.equal(D1_DELETION_LIMITS.serviceEffectsSurvive, true);
+  assert.match(D1_DELETION_LIMITS.eraseWholeThread, /deleteThread_best_effort/);
+  assert.ok(MANIFEST_FORBIDDEN_KEYS.includes('messages'));
+  assert.ok(MANIFEST_FORBIDDEN_KEYS.includes('request_key'));
+  assert.ok(MANIFEST_FORBIDDEN_KEYS.includes('execution_token'));
+  assert.ok(MANIFEST_FORBIDDEN_KEYS.includes('deadline_at'));
+});
