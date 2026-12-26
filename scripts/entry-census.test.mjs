@@ -591,14 +591,15 @@ test('[c1] the consumer-side drift gate and the qualification ledger are removed
   // The report the run keeps is declared once, as the job environment the reporter reads.
   assert.equal(full.env.E2E_REPORT_PATH, GATE_REPORT_PATH);
   assert.doesNotMatch(qualify, /E2E_QUALIFICATION_REPORT/);
-  // #528: the account-budget cap follows the current @regression selection. It holds twenty-one
-  // scenarios; twenty lease a pool address (`rejection-contract` leases none) — `vto` (3),
-  // `wardrobe` (2) and the twelve `@regression` `agent-chat` scenarios declare `retries: 0`, so
-  // those seventeen leases happen once; `auth-startup`, `worker-smoke` and `account-deletion` lease
-  // one each at the workflow's two CI retries, so 17 + 3 × 3 = 26. Keep the value and its
+  // #554: the account-budget cap follows the current @regression selection. It holds fifteen
+  // test scenarios; thirteen lease a pool address (the two `rejection-contract` probes lease
+  // none) — `vto` (3), `wardrobe` (2) and the five `@regression` `agent-chat` scenarios
+  // declare `retries: 0`, so
+  // those ten leases happen once; `auth-startup`, `worker-smoke` and `account-deletion` lease
+  // one each at the workflow's two CI retries, so 10 + 3 × 3 = 19. Keep the value and its
   // explanatory comment in step with that selection.
   assert.equal(full.env.E2E_MAX_ACTIVE_ACCOUNTS, '2');
-  assert.equal(full.env.E2E_MAX_NEW_ACCOUNTS_PER_RUN, '26');
+  assert.equal(full.env.E2E_MAX_NEW_ACCOUNTS_PER_RUN, '19');
 
   // The `smoke` diagnostic keeps its own evidence: the authenticated observation and its
   // revision upload, which no machine reads any more, and no verdict of its own.

@@ -673,18 +673,18 @@ jobs:
       E2E_WORKERS: 2
       E2E_WORKER_SLOT_OFFSET: ${{ inputs.worker_slot_offset }}
       E2E_MAX_ACTIVE_ACCOUNTS: 2
-      # The `@regression` selection holds twenty-one scenarios; twenty of them lease a pool
-      # address and `rejection-contract` leases none (it uses the bare Playwright `request`
-      # fixture). 26 = 17 non-retrying leasers + 3 leasers × 3 attempts: `vto` (3) and
-      # `wardrobe` (2) declare `retries: 0`, and the twelve `@regression` `agent-chat` scenarios
-      # (approval, refused tool call, Deny, approved error, contaminated history, image chat,
-      # delegated wardrobe reply, Stop, destructive Edit, Retry success, Retry Deny/Stop and
-      # conversation sessions) declare `retries: 0` and lease one each, so those seventeen leases
-      # happen once; `auth-startup`, `worker-smoke` and `account-deletion` lease one each at the
-      # workflow's two CI retries, so three leasers × three attempts = 9; 17 + 9 = 26. The cap is
-      # derived, not guessed: run 44931518368 measured the old cap of 6 refusing `worker-smoke`
-      # with `E2E new-account budget exhausted` at the seventh lease.
-      E2E_MAX_NEW_ACCOUNTS_PER_RUN: 26
+      # The `@regression` selection holds fifteen test scenarios after the clean-room Option S
+      # rewrite; thirteen of them lease a pool address and the two `rejection-contract` probes
+      # lease none (they use the bare Playwright `request` fixture). 19 = 10 non-retrying
+      # leasers + 3 leasers × 3 attempts: `vto` (3) and `wardrobe` (2) declare `retries: 0`, and the five
+      # `@regression` `agent-chat` scenarios (durable branches/Stop/Retry, Allow + worker
+      # receipt, Deny + Change selection, conversation delete cleanup, cancel/refund) declare
+      # `retries: 0` and lease one each, so those ten leases happen once; `auth-startup`,
+      # `worker-smoke` and `account-deletion` lease one each at the workflow's two CI retries,
+      # so three leasers × three attempts = 9; 10 + 9 = 19. The cap is derived, not guessed:
+      # run 44931518368 measured the old cap of 6 refusing `worker-smoke` with
+      # `E2E new-account budget exhausted` at the seventh lease.
+      E2E_MAX_NEW_ACCOUNTS_PER_RUN: 19
       # The run's own Playwright JSON report, kept with the gate diagnostics for a reader and
       # for the failure screenshots beside it. Nothing derives a verdict from these bytes: the
       # run's conclusion is the verdict, and the report is what a human opens to read it.
