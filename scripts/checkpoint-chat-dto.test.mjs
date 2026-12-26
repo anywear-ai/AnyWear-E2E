@@ -12,6 +12,7 @@ import {
   parseReplyStream,
   parseReplyView,
   parseThreadSummary,
+  parseVtoOutcomeRead,
 } from '../tests/support/agent-chat.ts';
 
 // #559 offline tests for the HTTP DTO/SSE parser. The parser is the one place the
@@ -51,6 +52,9 @@ const ACTION_PART = {
   state: 'open',
   disclosed_cost: { credits: 1, label: '1 credit' },
   summary: 'Try on the saved weekend outfit',
+  // #559 VTO outcome-projection amendment (contract §6.1): the public action part
+  // gains typed effect_id: UUID | null; non-null only for submitted vto.start.
+  effect_id: null,
 };
 
 const ASSISTANT = {
@@ -287,6 +291,101 @@ test('#559 card receipts use the five-state vocabulary and the submitted receipt
     ...ASSISTANT, parts: [{ ...ACTION_PART, state: 'submitted' }],
   }, 'fixture');
   assert.equal(submitted.parts[0].state, 'submitted');
+});
+
+test('#559 public action effect_id is UUID|null, non-null only for submitted vto.start', () => {
+  const generationId = '55555555-5555-4555-8555-555555555555';
+  const vtoSubmitted = { ...ACTION_PART, state: 'submitted', effect_id: generationId };
+  const parsed = parseMessageView({ ...ASSISTANT, parts: [vtoSubmitted] }, 'fixture');
+  assert.equal(parsed.parts[0].effect_id, generationId);
+  assert.equal(parsed.parts[0].state, 'submitted');
+
+  // null is legal for every state, including a submitted VTO with no reference.
+  assert.equal(parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, state: 'submitted' }] }, 'fixture').parts[0].effect_id, null);
+  for (const state of ['open', 'declined', 'allow_intent', 'unknown']) {
+    assert.equal(parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, state }] }, 'fixture').parts[0].effect_id, null);
+  }
+  // Non-submitted VTO states never expose a non-null effect id.
+  for (const state of ['open', 'declined', 'allow_intent', 'unknown']) {
+    assert.throws(
+      () => parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, state, effect_id: generationId }] }, 'fixture'),
+      /only exposed for a submitted vto\.start/,
+    );
+  }
+  // Wardrobe actions (submitted or not) must carry null.
+  for (const state of ['open', 'submitted']) {
+    assert.throws(
+      () => parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, kind: 'wardrobe.add_item', state, effect_id: generationId }] }, 'fixture'),
+      /only exposed for a vto\.start action part/,
+    );
+    assert.equal(
+      parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, kind: 'wardrobe.add_item', state }] }, 'fixture').parts[0].effect_id,
+      null,
+    );
+  }
+  // A migrated legacy card is history-only: optional legacy:true is allowed, but
+  // it never exposes a non-null effect id.
+  const legacy = parseMessageView({
+    ...ASSISTANT, parts: [{ ...ACTION_PART, state: 'declined', legacy: true }],
+  }, 'fixture').parts[0];
+  assert.equal(legacy.legacy, true);
+  assert.equal(legacy.effect_id, null);
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ ...vtoSubmitted, legacy: true }] }, 'fixture'),
+    /migrated legacy action part must carry effect_id null/,
+  );
+  // The member is required, and its non-null value must be a UUID.
+  const missing = { ...ACTION_PART, state: 'submitted' };
+  delete missing.effect_id;
+  assert.throws(() => parseMessageView({ ...ASSISTANT, parts: [missing] }, 'fixture'), /no effect_id member/);
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ ...vtoSubmitted, effect_id: 'generation-1' }] }, 'fixture'),
+    /neither null nor a UUID/,
+  );
+});
+
+test('#559 VTO outcome read parses the existing owner-scoped Service GET shape', () => {
+  const generationId = '55555555-5555-4555-8555-555555555555';
+  const imageId = '66666666-6666-4666-8666-666666666666';
+  const complete = {
+    generation_id: generationId,
+    status: 'Complete',
+    state_version: 4,
+    imageId,
+    url: 'https://signed.example/result.png?signature=fresh',
+    urls: { original: 'https://signed.example/result.png?signature=fresh', display: 'https://signed.example/display.png' },
+    error_message: null,
+    created_at: '2026-12-26T00:00:00.000Z',
+    prompt_used: 'Studio lighting',
+    rating: null,
+  };
+  const parsed = parseVtoOutcomeRead(complete, 'fixture');
+  assert.equal(parsed.generationId, generationId);
+  assert.equal(parsed.status, 'Complete');
+  assert.equal(parsed.stateVersion, 4);
+  assert.equal(parsed.imageId, imageId);
+  assert.equal(parsed.url, complete.url);
+  assert.deepEqual(parsed.urls, complete.urls);
+  assert.equal(parsed.rating, null);
+
+  const pending = parseVtoOutcomeRead({
+    ...complete, status: 'Pending', state_version: 1, imageId: null, url: null, urls: null, error_message: undefined, prompt_used: undefined,
+  }, 'fixture');
+  assert.equal(pending.status, 'Pending');
+  assert.equal(pending.imageId, null);
+  assert.equal(pending.url, null);
+  assert.equal(pending.urls, null);
+  assert.equal(pending.errorMessage, null);
+
+  const failed = parseVtoOutcomeRead({ ...complete, status: 'Failed', imageId: null, url: null, urls: null, error_message: 'Generation failed' }, 'fixture');
+  assert.equal(failed.status, 'Failed');
+  assert.equal(failed.errorMessage, 'Generation failed');
+
+  assert.throws(() => parseVtoOutcomeRead({ ...complete, status: 'Queued' }, 'fixture'), /four Service VTO outcomes/);
+  assert.throws(() => parseVtoOutcomeRead({ ...complete, state_version: 0 }, 'fixture'), /state_version/);
+  assert.throws(() => parseVtoOutcomeRead({ ...complete, imageId: 'not-a-uuid' }, 'fixture'), /imageId/);
+  assert.throws(() => parseVtoOutcomeRead({ ...complete, rating: 9 }, 'fixture'), /rating/);
+  assert.throws(() => parseVtoOutcomeRead({ ...complete, urls: { original: 7 } }, 'fixture'), /urls\.original/);
 });
 
 test('#559 delete receipt and flat not-found readers match the published shapes', () => {

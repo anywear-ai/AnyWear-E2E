@@ -46,6 +46,7 @@ import {
   parseAllowCardReceipt,
   parseCardActionReceipt,
   parseDeleteThreadAnswer,
+  parseVtoOutcomeRead,
   postCardTransition,
   postEditMessage,
   postReloadMessage,
@@ -443,6 +444,7 @@ async function proposeTryOn(
   );
   expect(found.part.kind, 'the card is the accepted try-on proposal').toBe('vto.start');
   expect(found.part.state, 'a fresh accepted card is open').toBe('open');
+  expect(found.part.effect_id, 'a non-submitted VTO card exposes effect_id null').toBeNull();
   return { receipt: turn.receipt, part: found.part };
 }
 
@@ -1375,6 +1377,7 @@ test.describe('Checkpoint memory action Deny and concurrency qualification @regr
     expect(deniedReceipt.action_id).toBe(actionId);
     expect(await actionStateIn(page, serviceUrl, deniedConversation, actionId)).toBe('declined');
     const deniedHistory = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), deniedConversation);
+    expect(actionPartOf(deniedHistory, actionId)?.effect_id, 'a non-submitted (declined) VTO card exposes effect_id null').toBeNull();
     expect(deniedHistory.viewCheckpointId).toBe(deniedReceipt.view_checkpoint_id);
     expect(deniedHistory.messages.find((message) => message.message_id === denied.receipt.assistant_message_id)?.status).toBe('complete');
 
@@ -1471,6 +1474,10 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     expect(frozenKey, 'the frozen request carries an ordinary Service Idempotency-Key').toBeTruthy();
     expect(frozenKey?.startsWith('chat-action:v1:'), 'there is no dedicated chat-action key namespace').toBe(false);
     expect(await actionStateIn(page, serviceUrl, conversationId, actionId)).toBe('allow_intent');
+    expect(
+      actionPartOf(await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId), actionId)?.effect_id,
+      'an allow_intent VTO card exposes effect_id null',
+    ).toBeNull();
     expect((await listGenerations(page, serviceUrl, headers)).total, 'Allow alone dispatches no Service effect').toBe(baselineGenerations);
     expect(await dailyCredits(page, serviceUrl, headers)).toBe(baselineCredits);
 
@@ -1486,6 +1493,10 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     );
     expect(unknown.state).toBe('unknown');
     expect(await actionStateIn(page, serviceUrl, conversationId, actionId)).toBe('unknown');
+    expect(
+      actionPartOf(await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId), actionId)?.effect_id,
+      'an unknown VTO card exposes effect_id null',
+    ).toBeNull();
     expect((await listGenerations(page, serviceUrl, headers)).total).toBe(baselineGenerations);
     expect(await dailyCredits(page, serviceUrl, headers)).toBe(baselineCredits);
 
@@ -1543,6 +1554,10 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     expect(submitted.state).toBe('submitted');
     expect(submitted.effect_id).toBe(generationId);
     expect(await actionStateIn(page, serviceUrl, conversationId, actionId)).toBe('submitted');
+    const submittedHistory = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId);
+    const submittedPart = actionPartOf(submittedHistory, actionId);
+    expect(submittedPart?.state).toBe('submitted');
+    expect(submittedPart?.effect_id, 'the submitted VTO action exposes its typed accepted generation id').toBe(generationId);
 
     // submitted is terminal: allow/deny never reopen it (the card is still the default branch).
     const allowAfterSubmit = await postCardTransition(page.request, serviceUrl, bearerHeaders(), conversationId, actionId, 'allow');
@@ -1721,6 +1736,16 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
       const url = new URL(request.url());
       if (url.origin === serviceOrigin && url.pathname === '/vto/generations') serviceAllowPosts += 1;
     });
+    // Count the page's own read-time VTO outcome GETs (the approved §6.1
+    // projection): mount/reload/focus reads of the existing owner-scoped route.
+    const outcomeReadPaths: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() !== 'GET') return;
+      const url = new URL(request.url());
+      if (url.origin === serviceOrigin && url.pathname.startsWith('/vto/generations/')) {
+        outcomeReadPaths.push(url.pathname);
+      }
+    });
 
     await openStylist(page);
     const sent = await sendBrowserMessage(
@@ -1738,6 +1763,7 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     );
     const actionId = found.part.action_id;
     expect(found.part.state).toBe('open');
+    expect(found.part.effect_id, 'the open VTO card exposes effect_id null').toBeNull();
 
     // Reload so the rendered card comes from the committed accepted history, not a stream.
     await reloadAndOpenStylist(page);
@@ -1803,24 +1829,81 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
       { timeout: AGENT_CARD_WAIT_MS, intervals: [500, 1_000, 2_000, 5_000] },
     ).toBe('submitted');
     await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    const submittedHistory = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId);
+    const submittedPart = actionPartOf(submittedHistory, actionId);
+    expect(submittedPart?.state).toBe('submitted');
+    expect(submittedPart?.effect_id, 'the submitted Client Allow card history exposes its typed generation effect_id')
+      .toBe(generationId);
+
+    // ---- Approved VTO outcome-projection amendment (contract §6.1/§9.1). The
+    // immutable submitted card reads the existing owner-scoped generation GET and
+    // projects the current Service outcome inside the SAME existing card. ----
+    const outcomeReadPath = `/vto/generations/${generationId}`;
+    const outcomeReadCount = () => outcomeReadPaths.filter((path) => path === outcomeReadPath).length;
 
     await expect.poll(async () => {
       const listed = await listGenerations(page, serviceUrl, headers);
       const generation = listed.generations.find((candidate) => candidate.id === generationId);
       return generation === undefined ? 'missing' : (generation.status === 'Complete' || generation.status === 'Failed' ? 'terminal' : generation.status);
     }, { timeout: AGENT_WORKER_WAIT_MS, intervals: [1_000, 2_000, 5_000] }).toBe('terminal');
-    expect((await getGeneration(page, serviceUrl, headers, generationId)).status).toBe('Complete');
+    const finalGeneration = await getGeneration(page, serviceUrl, headers, generationId);
+    expect(finalGeneration.status).toBe('Complete');
     expect((await listGenerations(page, serviceUrl, headers)).total).toBe(baselineGenerations + 1);
     expect(await dailyCredits(page, serviceUrl, headers), 'the Allow click charged exactly one credit').toBe(baselineCredits - 1);
 
-    // A reload re-reads the accepted submitted card and never re-sends the direct Service request.
+    const outcome = card.locator('[data-slot="stylist-vto-outcome"]');
+    const resultImage = card.locator('[data-slot="stylist-vto-result-image"]');
+    await expect(outcome, 'the submitted VTO card carries the read-time outcome projection').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_WORKER_WAIT_MS });
+    await expect(resultImage).toBeVisible();
+    expect(outcomeReadCount(), 'the Client read the existing owner-scoped generation GET').toBeGreaterThan(0);
+
+    const outcomeResponse = await page.request.get(`${serviceUrl}/vto/generations/${generationId}`, { headers });
+    expect(outcomeResponse.status()).toBe(200);
+    const outcomeRead = parseVtoOutcomeRead(await outcomeResponse.json(), 'the existing VTO generation GET');
+    expect(outcomeRead.status).toBe('Complete');
+    const expectedImageUrl = outcomeRead.urls?.display ?? outcomeRead.urls?.original ?? outcomeRead.url;
+    expect(expectedImageUrl, 'Complete carries a fresh signed image URL').toBeTruthy();
+    expect(await resultImage.getAttribute('src'), 'the result image is painted from the fresh signed URL inside the same card')
+      .toBe(expectedImageUrl);
+    expect(await resultImage.getAttribute('data-image-id')).toBe(outcomeRead.imageId);
+    expect(outcomeRead.imageId).toBe(finalGeneration.imageId);
+    expect(await card.innerText(), 'the completed card shows no refund badge or claim').not.toMatch(/\brefund/i);
+
+    // Oracle: no new assistant message, checkpoint publication or model run. The
+    // accepted history and pointer are exactly the submitted snapshot.
+    const afterOutcome = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId);
+    expect(afterOutcome.messages, 'the outcome projection creates no new assistant message').toEqual(submittedHistory.messages);
+    expect(afterOutcome.viewCheckpointId, 'the outcome projection publishes no checkpoint').toBe(submittedHistory.viewCheckpointId);
+    expect(actionPartOf(afterOutcome, actionId)?.state).toBe('submitted');
+    expect(actionPartOf(afterOutcome, actionId)?.effect_id).toBe(generationId);
+    await expect(card).toHaveAttribute('data-action-state', 'submitted');
+
+    // A reload re-reads the current accepted card and the current Service outcome
+    // from the existing GET; it never re-sends Allow or creates a new message/charge.
+    const readsBeforeReload = outcomeReadCount();
     await reloadAndOpenStylist(page);
     await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
     await expect(card).toContainText('Stopping the chat reply does not cancel this request');
+    await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(resultImage).toBeVisible();
+    await expect.poll(outcomeReadCount, { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] })
+      .toBeGreaterThan(readsBeforeReload);
     await page.waitForTimeout(1_000);
     expect(serviceAllowPosts, 'reload/reconnect never resends the accepted direct Service request').toBe(1);
     expect(await dailyCredits(page, serviceUrl, headers), 'no second charge on reload').toBe(baselineCredits - 1);
     expect((await listGenerations(page, serviceUrl, headers)).total, 'no second generation on reload').toBe(baselineGenerations + 1);
+    const afterOutcomeReload = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId);
+    expect(afterOutcomeReload.messages).toEqual(submittedHistory.messages);
+    expect(afterOutcomeReload.viewCheckpointId).toBe(submittedHistory.viewCheckpointId);
+
+    // Focus/reconnect resumes the existing owner-scoped read from current Service
+    // state (same effect; no Allow POST and no Agent message).
+    const readsBeforeFocus = outcomeReadCount();
+    await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+    await expect.poll(outcomeReadCount, { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] })
+      .toBeGreaterThan(readsBeforeFocus);
+    expect(serviceAllowPosts, 'focus re-reads the outcome only, never posts Allow again').toBe(1);
     productResult = 'passed';
   });
 });

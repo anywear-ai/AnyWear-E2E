@@ -823,3 +823,120 @@ export const MANIFEST_FORBIDDEN_KEYS = Object.freeze([
   'messages', 'message_body', 'parts', 'text', 'prompt', 'reasoning', 'raw_tool_result',
   'child_transcript', 'request_key', 'request_fingerprint', 'execution_token', 'deadline_at',
 ]);
+
+// ---------------------------------------------------------------------------------------------
+// Approved VTO outcome-projection amendment (Meta PR #424 at 61dd9fc, contract 6.1 / 9.1).
+//
+// After Allow the existing immutable card reads the existing owner-scoped Service
+// generation GET (read-time projection only). The public history DTO gains a typed
+// `effect_id: UUID | null` on the action part: non-null only for a submitted
+// `vto.start` card (the accepted generation id), null for every non-submitted VTO
+// state, a legacy card and every wardrobe action. The Agent card state stays
+// terminal `submitted` for every VTO outcome; no outcome enters checkpoints,
+// the manifest or action state, no new assistant message or model run is created,
+// and no Service route/schema/DDL is added. Polling is Client display only:
+// visible + nonterminal -> about every 10s; stop terminal, 404, hidden or unmounted.
+// Failed is bounded and shows no refund badge; unknown/timeout/5xx stays submitted
+// and temporary-unavailable; 404 shows no-longer-available. Wardrobe add remains
+// accepted-only with no outcome projection or polling.
+// ---------------------------------------------------------------------------------------------
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const VTO_OUTCOME_ACTION_KIND = 'vto.start';
+export const VTO_OUTCOME_POLL_INTERVAL_MS = 10_000;
+export const VTO_OUTCOME_STATUSES = Object.freeze(['Pending', 'Processing', 'Complete', 'Failed']);
+export const VTO_OUTCOME_TERMINAL_STATUSES = Object.freeze(['Complete', 'Failed']);
+
+/** Classify the existing Service generation GET status; an unknown value is never a terminal outcome. */
+export function classifyVtoOutcomeStatus(status) {
+  if (status === 'Pending' || status === 'Processing') return 'in_progress';
+  if (status === 'Complete') return 'complete';
+  if (status === 'Failed') return 'failed';
+  return 'unknown';
+}
+
+export function isTerminalVtoOutcomeStatus(status) {
+  return VTO_OUTCOME_TERMINAL_STATUSES.includes(status);
+}
+
+/**
+ * The approved polling gate: a submitted VTO action with a non-null UUID effect_id
+ * polls only while the document is visible and Service reports Pending/Processing.
+ * Terminal, 404, unknown, hidden or unmounted states stop the loop.
+ */
+export function shouldPollVtoOutcome({ kind, agentState, effectId, status, documentVisible }) {
+  return kind === VTO_OUTCOME_ACTION_KIND
+    && agentState === 'submitted'
+    && typeof effectId === 'string'
+    && UUID_PATTERN.test(effectId)
+    && documentVisible === true
+    && (status === 'Pending' || status === 'Processing');
+}
+
+/**
+ * Validate the public action part's new typed `effect_id` member.
+ *
+ * The field is required (`UUID | null`). A non-null value is only legal for a
+ * `vto.start` action part whose Agent decision state is `submitted`; every
+ * non-submitted VTO state, legacy card and every wardrobe action must carry null.
+ * The value is a client-reported Service reference, shape-checked by the Agent
+ * only; it is not proof of ownership or existence (the later owner-scoped Service
+ * GET establishes the current outcome and ownership).
+ */
+export function validatePublicActionEffectId(action, where = 'public action part') {
+  const value = assertObject(action, where);
+  if (value.type !== 'action') throw new Error(`${where}: type is ${JSON.stringify(value.type)}, not "action"`);
+  if (!Object.hasOwn(value, 'effect_id')) {
+    throw new Error(`${where}: the action part has no effect_id member (it must be UUID | null)`);
+  }
+  const effectId = value.effect_id;
+  if (effectId === null) return null;
+  if (typeof effectId !== 'string' || !UUID_PATTERN.test(effectId)) {
+    throw new Error(`${where}: effect_id is neither null nor a UUID (${JSON.stringify(effectId)})`);
+  }
+  if (value.legacy === true) {
+    throw new Error(`${where}: a migrated legacy action part must carry effect_id null (no accepted Service reference is claimed)`);
+  }
+  if (value.kind !== VTO_OUTCOME_ACTION_KIND) {
+    throw new Error(
+      `${where}: a non-null effect_id is only exposed for a vto.start action part; `
+      + `${JSON.stringify(value.kind)} actions (wardrobe add included) must carry null`,
+    );
+  }
+  if (value.state !== 'submitted') {
+    throw new Error(
+      `${where}: a non-null effect_id is only exposed for a submitted vto.start action part; `
+      + `state ${JSON.stringify(value.state)} must carry null`,
+    );
+  }
+  return effectId;
+}
+
+/** The approved read-time projection scope, pinned for offline tests only. */
+export const VTO_OUTCOME_PROJECTION_RULES = Object.freeze({
+  readPath: '/vto/generations/{generation_id}',
+  readBearer: 'current_in_memory_owner_bearer',
+  readTriggers: Object.freeze(['mount', 'reload', 'new_device', 'focus', 'reconnect']),
+  pollIntervalMs: VTO_OUTCOME_POLL_INTERVAL_MS,
+  pollOnlyWhileVisibleAndNonterminal: true,
+  stopOn: Object.freeze(['Complete', 'Failed', '404_deleted_foreign', 'hidden', 'unmounted']),
+  complete: 'result_image_in_same_existing_card_memory_only_signed_url',
+  failed: 'bounded_safe_error_no_refund_badge',
+  unknownTimeout5xx: 'temporary_unavailable_agent_state_stays_submitted',
+  notFound: 'no_longer_available_stops_polling_never_reposts_allow',
+  refundBadge: false,
+  newAssistantMessage: false,
+  newCheckpointPublication: false,
+  newModelRun: false,
+  outcomeStoredInAgentState: false,
+  staleBranchShowsCurrentServiceOutcome: true,
+  splitRetryWithAcceptedEffect: 'agent_submitted_only_never_allow_repost',
+  unresolvedRetry: 'existing_same_frozen_key_and_body_manual_retry',
+  wardrobeOutcomeProjection: false,
+  wardrobePolling: false,
+  wardrobeDisplay: 'accepted_only_check_wardrobe',
+  newServiceRoute: false,
+  newServiceDdl: false,
+  agentSse: false,
+});

@@ -126,3 +126,15 @@ export function migratedV7ReplyStatus(status: string): string;
 export function validateMigratedMemoryMessages(messages: readonly unknown[], where?: string): readonly unknown[];
 export const V7_IMPORT_LIMITS: Readonly<Record<string, unknown>>;
 export const MANIFEST_FORBIDDEN_KEYS: readonly string[];
+
+export const VTO_OUTCOME_ACTION_KIND: 'vto.start';
+export const VTO_OUTCOME_POLL_INTERVAL_MS: 10000;
+export const VTO_OUTCOME_STATUSES: readonly ['Pending', 'Processing', 'Complete', 'Failed'];
+export const VTO_OUTCOME_TERMINAL_STATUSES: readonly ['Complete', 'Failed'];
+export function classifyVtoOutcomeStatus(status: unknown): 'in_progress' | 'complete' | 'failed' | 'unknown';
+export function isTerminalVtoOutcomeStatus(status: unknown): boolean;
+export function shouldPollVtoOutcome(input: {
+  kind: unknown; agentState: unknown; effectId: unknown; status: unknown; documentVisible: unknown;
+}): boolean;
+export function validatePublicActionEffectId(action: unknown, where?: string): string | null;
+export const VTO_OUTCOME_PROJECTION_RULES: Readonly<Record<string, unknown>>;

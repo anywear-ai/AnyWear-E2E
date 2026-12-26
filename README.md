@@ -344,6 +344,26 @@ rich v7→v8 import are Agent, Service and Infra qualification, not E2E evidence
 are offline contract pins for `pnpm test:core`, not proof that a deployed
 implementation behaves that way.
 
+**VTO outcome-projection amendment (Meta PR #424, contract §6.1/§9.1).** The public
+history `action` DTO now carries the required typed `effect_id: UUID | null`: non-null
+only for a submitted `vto.start` card (the accepted generation id), null for every
+non-submitted VTO state, a legacy card and every wardrobe action. After a submitted
+VTO card, the Client reads the existing owner-scoped `GET /vto/generations/{id}` on
+mount/reload/focus/reconnect and projects the current Service outcome into the same
+immutable card (poll about every 10s only while visible and nonterminal; stop on
+terminal/404/hidden/unmount); the Agent action state stays `submitted`, no outcome
+enters checkpoints or the manifest, no new assistant message or model run is created,
+and there is no new Service route/DDL or Agent SSE. The Client Allow candidate asserts
+the happy path on the deployed tuple: the submitted card reads the existing owner-scoped
+GET, paints the `Complete` result image inside the same card from the fresh signed
+URL, keeps Agent state `submitted` with `effect_id` equal to the generation id,
+publishes no new message or checkpoint, and a reload/focus re-reads the outcome
+without another Allow POST. The failure/unknown/timeout/5xx/404 copy, ~10s polling
+cadence, hidden-document stop, `state_version` ordering, historical-branch projection,
+split accepted-retry (`/submitted` only; never Allow again) and wardrobe accepted-only
+`Check Wardrobe` with no polling are pinned by offline contract tests and Client
+component tests; they are not claimed as deployed E2E evidence.
+
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
 platform's stability across the suite is now carried by the identity reads the run made — two,
