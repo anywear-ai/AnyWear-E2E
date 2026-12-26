@@ -28,11 +28,20 @@ export const SERVICE_IDEMPOTENCY_WINDOW_MS: number;
 export const NON_TERMINAL_VTO_STATUSES: readonly ['Pending', 'Processing'];
 export const RETIRED_SERVICE_ACTION_PREFIX: '/chat/actions';
 export const CHECKPOINT_CAPABILITY_KEYS: readonly string[];
-export const AGENT_MIGRATE_ENTRYPOINT: 'node dist/agent-migrate.js';
-export const AGENT_SAVER_SETUP_DECLARATION: Readonly<Record<string, unknown>>;
-export const AGENT_READINESS_SCHEMA_REASONS: readonly ['checkpoint-schema-missing', 'checkpoint-schema-incomplete'];
-export const AGENT_READINESS_ORDER: readonly string[];
-export const AGENT_DATABASE_ROLES: Readonly<Record<string, string>>;
+export const CHECKPOINTER_PROTOCOL: 'durable-checkpoint-v1';
+export const CHECKPOINTER_SETUP_ENTRYPOINT: readonly ['node', 'dist/agent-migrate.js'];
+export const CHECKPOINTER_SETUP_LOCK_KIND: 'pg_advisory_lock';
+export const CHECKPOINTER_SETUP_LOCK_KEY: 559005590001;
+export const CHECKPOINTER_READINESS_ROUTES: readonly ['/readyz', '/chat/readyz'];
+export const CHECKPOINTER_READINESS_CHECKS: readonly ['drizzle-journal', 'checkpoint-migrations', 'checkpoint-tables'];
+export const CHECKPOINTER_READINESS_FAILURE_REASONS: readonly ['checkpoint-schema-missing', 'checkpoint-schema-incomplete'];
+export const CHECKPOINT_DATABASE_ROLE_WAIVER: Readonly<{
+  decision: string; issue: string; approved: boolean;
+  waived_verification_item: string; limitation: string;
+}>;
+export const CHECKPOINTER_ROLES: Readonly<Record<'runtime' | 'migrate', Readonly<Record<string, unknown>>>>;
+export const CHECKPOINTER_DECLARATION: Readonly<Record<string, unknown>>;
+export const CHECKPOINTER_DECLARATION_FIELDS: readonly string[];
 
 export interface CheckpointCapabilityGate {
   readonly version: number;
@@ -84,7 +93,8 @@ export type GenerationDeleteOutcome = 'refused_in_progress' | 'allowed_terminal_
 export function validateCheckpointCapabilities(body: unknown, where?: string): CheckpointCapabilities;
 export function clientMeetsAgentChatFloor(clientVersion: number): boolean;
 export function validateAgentCheckpointHealth(body: unknown, where?: string): AgentCheckpointHealth;
-export function validateAgentSaverDeclaration(declaration: unknown, where?: string): Record<string, unknown>;
+export function validateCheckpointerDeclaration(declaration: unknown, where?: string): Record<string, unknown>;
+export function validateCheckpointerRoleWaiver(declaration: unknown, where?: string): Record<string, unknown>;
 export function validateSaverReadiness(observation: unknown, where?: string): SaverReadiness;
 export function validateSaverPackagePin(observation: unknown, where?: string): { packageName: string; version: string };
 export function validateServiceRecoveryPreconditions(

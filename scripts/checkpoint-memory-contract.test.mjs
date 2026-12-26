@@ -4,12 +4,19 @@ import {
   AGENT_CHAT_FLOOR,
   AGENT_CHAT_SCHEMA_VERSION,
   AGENT_CHAT_TABLES,
-  AGENT_READINESS_SCHEMA_REASONS,
-  AGENT_SAVER_SETUP_DECLARATION,
-  AGENT_MIGRATE_ENTRYPOINT,
   CARD_STATES,
   CHECKPOINT_CAPABILITY_KEYS,
+  CHECKPOINT_DATABASE_ROLE_WAIVER,
   CHECKPOINT_MEMORY_PROTOCOL,
+  CHECKPOINTER_DECLARATION,
+  CHECKPOINTER_DECLARATION_FIELDS,
+  CHECKPOINTER_PROTOCOL,
+  CHECKPOINTER_READINESS_CHECKS,
+  CHECKPOINTER_READINESS_FAILURE_REASONS,
+  CHECKPOINTER_READINESS_ROUTES,
+  CHECKPOINTER_ROLES,
+  CHECKPOINTER_SETUP_ENTRYPOINT,
+  CHECKPOINTER_SETUP_LOCK_KEY,
   CLIENT_COMPILED_VERSION,
   D1_DELETION_LIMITS,
   MANIFEST_FORBIDDEN_KEYS,
@@ -40,8 +47,9 @@ import {
   migratedV7ReplyStatus,
   validateAgentChatSchema,
   validateAgentCheckpointHealth,
-  validateAgentSaverDeclaration,
   validateCheckpointCapabilities,
+  validateCheckpointerDeclaration,
+  validateCheckpointerRoleWaiver,
   validateMigratedMemoryMessages,
   validateNoSaverTablesInAgentSchema,
   validateReplyAttemptColumns,
@@ -199,29 +207,100 @@ test('#559 saver readiness fails closed on missing, extra, gapped, duplicated or
   }, 'fixture'), /schema/);
 });
 
-test('#559 saver package pin is exact 1.2.0 and the migrate one-shot owns setup+verify', () => {
+test('#559 checkpointer declaration is the exact Agent/Infra shape, setup lock and readiness vocabulary', () => {
+  const declaration = CHECKPOINTER_DECLARATION;
+  assert.equal(validateCheckpointerDeclaration(declaration, 'fixture'), declaration);
+  assert.deepEqual(Object.keys(declaration).sort(), [...CHECKPOINTER_DECLARATION_FIELDS].sort());
+  assert.equal(CHECKPOINTER_PROTOCOL, 'durable-checkpoint-v1');
+  assert.equal(declaration.package, '@langchain/langgraph-checkpoint-postgres');
+  assert.equal(declaration.version, '1.2.0');
+  assert.equal(declaration.schema, 'agent_checkpoints');
+  assert.deepEqual([...declaration.tables].sort(),
+    ['checkpoint_blobs', 'checkpoint_migrations', 'checkpoint_writes', 'checkpoints']);
+  assert.deepEqual(declaration.migration_rows, [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(CHECKPOINTER_SETUP_ENTRYPOINT, ['node', 'dist/agent-migrate.js']);
+  assert.deepEqual(declaration.setup_lock, { kind: 'pg_advisory_lock', key: 559005590001 });
+  assert.equal(CHECKPOINTER_SETUP_LOCK_KEY, 559005590001);
+  assert.deepEqual(CHECKPOINTER_READINESS_ROUTES, ['/readyz', '/chat/readyz']);
+  assert.deepEqual(CHECKPOINTER_READINESS_CHECKS, ['drizzle-journal', 'checkpoint-migrations', 'checkpoint-tables']);
+  assert.deepEqual([...CHECKPOINTER_READINESS_FAILURE_REASONS].sort(),
+    ['checkpoint-schema-incomplete', 'checkpoint-schema-missing']);
+  assert.equal(declaration.readiness.fail_closed, true);
+
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, protocol: 'durable-messages-v1' }, 'fixture'), /protocol/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, version: '1.1.4' }, 'fixture'), /1\.2\.0/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, schema: 'chat' }, 'fixture'), /schema/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, tables: [...SAVER_TABLES, 'extra'] }, 'fixture'), /tables/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, migration_rows: [0, 1, 2, 3, 4] }, 'fixture'), /migration_rows/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, setup_entrypoint: ['node', 'dist/agent.js'] }, 'fixture'), /setup_entrypoint/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, setup_lock: { ...declaration.setup_lock, kind: 'none' } }, 'fixture'), /setup_lock\.kind/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, setup_lock: { ...declaration.setup_lock, key: 1 } }, 'fixture'), /setup_lock\.key/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, readiness: { ...declaration.readiness, fail_closed: false } }, 'fixture'), /fail_closed/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, readiness: { ...declaration.readiness, routes: ['/readyz'] } }, 'fixture'), /readiness\.routes/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, readiness: { ...declaration.readiness, checks: ['drizzle-journal'] } }, 'fixture'), /readiness\.checks/);
+  assert.throws(() => validateCheckpointerDeclaration({ ...declaration, extra: true }, 'fixture'), /not exactly/);
+});
+
+test('#559 Option A Beta waiver: one shared anywear_agent login, runtime not DML-only at the grant layer', () => {
+  assert.equal(CHECKPOINTER_ROLES.runtime.login, 'anywear_agent');
+  assert.equal(CHECKPOINTER_ROLES.migrate.login, 'anywear_agent');
+  assert.deepEqual(
+    { ddl: CHECKPOINTER_ROLES.runtime.ddl, calls_setup: CHECKPOINTER_ROLES.runtime.calls_setup },
+    { ddl: false, calls_setup: false },
+  );
+  assert.deepEqual(
+    { ddl: CHECKPOINTER_ROLES.migrate.ddl, calls_setup: CHECKPOINTER_ROLES.migrate.calls_setup },
+    { ddl: true, calls_setup: true },
+  );
+  assert.equal(CHECKPOINTER_ROLES.runtime.schema_privileges, 'single_database_owner_login_runtime_code_dml_only');
+  assert.equal(CHECKPOINTER_ROLES.migrate.schema_privileges, 'single_database_owner_login');
+  assert.match(CHECKPOINTER_ROLES.runtime.note, /single database-owner login shared with migrate/);
+  assert.match(CHECKPOINTER_ROLES.runtime.note, /perform only read-only\/DML SQL and never call setup\(\)\/DDL/);
+  assert.equal(CHECKPOINT_DATABASE_ROLE_WAIVER.approved, true);
+  assert.equal(CHECKPOINT_DATABASE_ROLE_WAIVER.waived_verification_item, 'runtime role DML-only tests');
+  assert.match(CHECKPOINT_DATABASE_ROLE_WAIVER.limitation, /Runtime is NOT DML-only at the PostgreSQL grant layer/);
+
+  const waiver = validateCheckpointerRoleWaiver(CHECKPOINTER_DECLARATION, 'fixture');
+  assert.equal(waiver.shared_login, true);
+  assert.equal(waiver.runtime_login, 'anywear_agent');
+  assert.equal(waiver.migrate_login, 'anywear_agent');
+  assert.deepEqual(waiver.runtime, { ddl: false, calls_setup: false });
+  assert.deepEqual(waiver.migrate, { ddl: true, calls_setup: true });
+
+  const withRuntime = (changes) => ({
+    ...CHECKPOINTER_DECLARATION,
+    roles: {
+      ...CHECKPOINTER_DECLARATION.roles,
+      runtime: { ...CHECKPOINTER_DECLARATION.roles.runtime, ...changes },
+    },
+  });
+  const withMigrate = (changes) => ({
+    ...CHECKPOINTER_DECLARATION,
+    roles: {
+      ...CHECKPOINTER_DECLARATION.roles,
+      migrate: { ...CHECKPOINTER_DECLARATION.roles.migrate, ...changes },
+    },
+  });
+  // Any invented runtime login or "runtime DML-only" grant claim refuses by name.
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ login: 'anywear_agent_runtime_dml' }), 'fixture'), /roles\.runtime\.login/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ schema_privileges: 'runtime_dml_only' }), 'fixture'), /roles\.runtime\.schema_privileges/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ schema_privileges: 'single_database_owner_login' }), 'fixture'), /roles\.runtime\.schema_privileges/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ ddl: true }), 'fixture'), /roles\.runtime\.ddl/);
+  assert.throws(() => validateCheckpointerDeclaration(withRuntime({ calls_setup: true }), 'fixture'), /roles\.runtime\.calls_setup/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ login: 'anywear_agent_migrate' }), 'fixture'), /roles\.migrate\.login/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ ddl: false }), 'fixture'), /roles\.migrate\.ddl/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ calls_setup: false }), 'fixture'), /roles\.migrate\.calls_setup/);
+  assert.throws(() => validateCheckpointerDeclaration(withMigrate({ schema_privileges: 'runtime_dml_only' }), 'fixture'), /roles\.migrate\.schema_privileges/);
+  assert.throws(
+    () => validateCheckpointerDeclaration(withRuntime({ note: 'runtime role DML-only' }), 'fixture'),
+    /roles\.runtime\.note/,
+  );
+  // The saver package pin validator stays exact.
   assert.deepEqual(validateSaverPackagePin({ packageName: SAVER_PACKAGE, version: '1.2.0' }, 'fixture'), {
     packageName: '@langchain/langgraph-checkpoint-postgres', version: '1.2.0',
   });
   assert.throws(() => validateSaverPackagePin({ packageName: SAVER_PACKAGE, version: '1.1.4' }, 'fixture'), /1\.2\.0/);
   assert.equal(SAVER_PACKAGE_VERSION, '1.2.0');
-  assert.equal(AGENT_MIGRATE_ENTRYPOINT, 'node dist/agent-migrate.js');
-  assert.deepEqual([...AGENT_READINESS_SCHEMA_REASONS].sort(),
-    ['checkpoint-schema-incomplete', 'checkpoint-schema-missing']);
-  const declaration = {
-    packageName: SAVER_PACKAGE,
-    version: SAVER_PACKAGE_VERSION,
-    setupVia: AGENT_MIGRATE_ENTRYPOINT,
-    runtimeReplicasCallSetup: false,
-    advisoryLockSpansSetupAndVerify: true,
-    readinessReasons: [...AGENT_READINESS_SCHEMA_REASONS],
-  };
-  assert.equal(validateAgentSaverDeclaration(declaration, 'fixture'), declaration);
-  assert.throws(() => validateAgentSaverDeclaration({ ...declaration, runtimeReplicasCallSetup: true }, 'fixture'), /setup/);
-  assert.throws(() => validateAgentSaverDeclaration({ ...declaration, setupVia: 'node dist/agent.js' }, 'fixture'), /setup/);
-  assert.throws(() => validateAgentSaverDeclaration({ ...declaration, advisoryLockSpansSetupAndVerify: false }, 'fixture'), /advisory lock/);
-  assert.throws(() => validateAgentSaverDeclaration({ ...declaration, readinessReasons: ['checkpoint-schema-missing'] }, 'fixture'), /checkpoint-schema-incomplete/);
-  assert.equal(AGENT_SAVER_SETUP_DECLARATION.runtimeReplicasCallSetup, false);
 });
 
 test('#559 Recovery-A preconditions require the 35/42 state, zero action rows and zero non-null links', () => {

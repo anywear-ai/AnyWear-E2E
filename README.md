@@ -312,6 +312,34 @@ The live tuple is:
   with no `service_actions`; the global Service floor is 27. There is no AG-UI, run,
   event-journal, thread-tree, graph-approval or Option S `durable-messages` fallback.
 
+**Approved Beta waiver (Option A, #559).** The single existing `anywear_agent`
+database-owner login and secret is shared by the Agent runtime task family and the
+`agent-migrate` one-shot; no second runtime database role or secret exists. The two
+task families and code paths remain distinct: runtime declares `ddl:false` /
+`calls_setup:false`; the migrate one-shot declares `ddl:true` / `calls_setup:true`.
+Runtime is **not** DML-only at the PostgreSQL grant layer. The contract validation
+item "runtime role DML-only tests" is waived as an approved Beta limitation and is
+not claimed as satisfied. The sealed `checkpointer` declaration
+(`checkpointer-contract.json`, carried by `agent-schema.json`) records the exact
+honest `schema_privileges` strings
+`single_database_owner_login_runtime_code_dml_only` (runtime) and
+`single_database_owner_login` (migrate); `scripts/checkpoint-memory-contract.mjs`
+pins that exact object offline.
+
+**What the deployed E2E qualification observes — and does not.** The deployed
+candidate scenarios read the live tuple through `/build-metadata.json`,
+`/chat/health`, `/chat/readyz`, `/chat/capabilities`, Service `/health` and
+`/readyz` (it exposes schema version 34 only), and exercise the HTTP
+admission/history/reply/card/deletion flows. They do not read the database, the
+sealed Agent artifact bytes or internal checkpoint state: saver setup/readiness
+(four tables, migration rows 0..5), forced summarization/compaction/truncation,
+the official empty-baseline checkpoint, two-connection token/deadline/sweeper/crash
+races, Recovery-A journal 41 / zero-action-row / removed-column evidence and the
+rich v7→v8 import are Agent, Service and Infra qualification, not E2E evidence.
+`scripts/checkpoint-memory-contract.mjs` and `scripts/checkpoint-chat-dto.test.mjs`
+are offline contract pins for `pnpm test:core`, not proof that a deployed
+implementation behaves that way.
+
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
 platform's stability across the suite is now carried by the identity reads the run made — two,

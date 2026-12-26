@@ -20,7 +20,6 @@ import {
   AGENT_CARD_WAIT_MS,
   AGENT_READ_TIMEOUT_MS,
   AGENT_REPLY_WAIT_MS,
-  AGENT_STREAM_WAIT_MS,
   AGENT_WORKER_WAIT_MS,
   AGENT_SCHEMA_VERSION,
   CHAT_CLIENT_FLOOR,
@@ -43,8 +42,8 @@ import {
   markActionSubmitted,
   markActionUnknown,
   messageTextOf,
-  openLiveReplyStream,
   parseAdmissionReceipt,
+  parseAllowCardReceipt,
   parseCardActionReceipt,
   parseDeleteThreadAnswer,
   postCardTransition,
@@ -57,6 +56,7 @@ import {
   resolveAndAdoptAgentClientVersionFloor,
   retryDeletion,
   stopReply,
+  streamReply,
   waitForActionPart,
   waitForReplyTerminal,
   withAgentClientVersion,
@@ -394,6 +394,26 @@ function actionPartOf(history: ThreadHistory, actionId: string): ActionPart | un
   return undefined;
 }
 
+/**
+ * Walk the accepted parent links from one message to its root (excluding the message
+ * itself). This is the accepted-history ancestry only: it does not read checkpoint IDs,
+ * so it proves a new root has no accepted ancestor in another branch, not which
+ * official checkpoint the Agent forked from (that remains Agent integration proof).
+ */
+function acceptedAncestorsOf(messages: readonly MessageView[], messageId: string): readonly string[] {
+  const byId = new Map(messages.map((message) => [message.message_id, message]));
+  const ancestors: string[] = [];
+  let cursor = byId.get(messageId)?.parent_id ?? null;
+  const seen = new Set<string>([messageId]);
+  while (cursor !== null) {
+    if (seen.has(cursor)) throw new Error(`The accepted history has a parent cycle at ${cursor}`);
+    seen.add(cursor);
+    ancestors.push(cursor);
+    cursor = byId.get(cursor)?.parent_id ?? null;
+  }
+  return ancestors;
+}
+
 async function actionStateIn(
   page: Page,
   serviceUrl: string,
@@ -572,6 +592,8 @@ const ATTEMPT_SCOPES = new Map([
     'checkpoint-chat.spec.ts::action-allow-frozen-request'],
   ['renders an accepted reply in the Stylist layer, restores it after reload and fits the phone viewport',
     'checkpoint-chat.spec.ts::client-runtime-reload-phone'],
+  ['clicks the rendered Allow card, sends the frozen direct Service request with the current bearer and never resends on reload',
+    'checkpoint-chat.spec.ts::client-ui-allow-direct-service'],
 ]);
 
 let teardown: DirectTeardown | undefined;
@@ -740,9 +762,27 @@ test.describe('Checkpoint memory conversation history qualification @regression 
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
     const conversationId = randomUUID();
 
-    const first = await sendTurn(page, conversationId, 'First turn: suggest one quiet linen outfit for a summer lunch.', null);
-    const second = await sendTurn(page, conversationId, 'Second turn: keep that outfit and suggest one pair of shoes.', first.receipt.assistant_message_id);
-    const third = await sendTurn(page, conversationId, 'Third turn: remind me briefly of the outfit and shoes you chose.', second.receipt.assistant_message_id);
+    const first = await sendTurn(
+      page, conversationId,
+      'Please remember this codeword for our conversation: AMBER-OWL-417. Reply with only: stored.',
+      null,
+    );
+    const second = await sendTurn(
+      page, conversationId,
+      'Second turn: suggest one quiet linen outfit for a summer lunch in one sentence.',
+      first.receipt.assistant_message_id,
+    );
+    const third = await sendTurn(
+      page, conversationId,
+      'Third turn: what was the codeword I asked you to remember at the start? Reply with only that codeword.',
+      second.receipt.assistant_message_id,
+    );
+    // Observable model memory: the third turn's reply is produced from the same
+    // conversation thread and names the codeword only the first user turn supplied.
+    // (Forced summarization / compaction preserving content is Agent integration proof,
+    // not claimed by this deployed scenario.)
+    expect(messageTextOf(third.reply.message).toUpperCase(), 'the model recalls the codeword from the first turn')
+      .toContain('AMBER-OWL-417');
 
     for (const [label, turn, expectedParent] of [
       ['first', first, null],
@@ -832,6 +872,8 @@ test.describe('Checkpoint memory conversation history qualification @regression 
     expect(oldAfterRetry, 'the previous assistant sibling is still accepted and unchanged').toEqual(oldThirdAssistant);
     const newAssistant = afterRetry.messages.find((message) => message.message_id === retried.receipt.assistant_message_id);
     expect(newAssistant?.parent_id).toBe(third.receipt.user_message_id);
+    expect(messageTextOf(newAssistant as MessageView).toUpperCase(), 'the retried reply still recalls the earlier-turn codeword')
+      .toContain('AMBER-OWL-417');
     expect(afterRetry.defaultHeadId, 'only the new accepted continuation becomes the default head')
       .toBe(retried.receipt.assistant_message_id);
     expect(afterRetry.viewCheckpointId).not.toBe(history.viewCheckpointId);
@@ -889,7 +931,9 @@ test.describe('Checkpoint memory branch edit and reload qualification @regressio
       .toEqual(beforeBranch.messages.find((message) => message.message_id === second.receipt.assistant_message_id));
     expect(history.defaultHeadId, 'the new accepted continuation becomes the default head').toBe(middle.receipt.assistant_message_id);
 
-    // Root edit after completion: forks from the explicit empty baseline, a new user root.
+    // Root edit after completion: a new accepted root with no accepted ancestor from
+    // the old branch. (The official empty-baseline checkpoint itself is Agent
+    // integration proof; this deployed scenario reads only accepted-history parents.)
     const rootEdit = await postEditMessage(
       page.request, serviceUrl, bearerHeaders(), conversationId, first.receipt.user_message_id,
       { idempotencyKey: randomUUID(), parts: [{ type: 'text', text: 'Edited first turn: one relaxed weekend outfit idea, please.' }] },
@@ -902,7 +946,11 @@ test.describe('Checkpoint memory branch edit and reload qualification @regressio
     expect(rootReply.message.status).toBe('complete');
     history = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId);
     const newRoot = history.messages.find((message) => message.message_id === rootEdit.receipt.user_message_id);
-    expect(newRoot?.parent_id, 'a root edit uses the explicit empty baseline, never the newest sibling').toBeNull();
+    expect(newRoot?.parent_id, 'a root edit is a new accepted root, never the newest sibling').toBeNull();
+    expect(acceptedAncestorsOf(history.messages, rootEdit.receipt.user_message_id), 'the root edit has no accepted ancestor in another branch')
+      .toEqual([]);
+    expect(acceptedAncestorsOf(history.messages, rootEdit.receipt.assistant_message_id), 'the root-edit reply belongs only to the new root')
+      .toEqual([rootEdit.receipt.user_message_id]);
     expect(history.messages.find((message) => message.message_id === first.receipt.user_message_id), 'the old root branch is retained')
       .toEqual(beforeBranch.messages.find((message) => message.message_id === first.receipt.user_message_id));
     expect(history.messages.find((message) => message.message_id === first.receipt.assistant_message_id), 'the old root reply is retained')
@@ -946,6 +994,10 @@ test.describe('Checkpoint memory branch edit and reload qualification @regressio
     const finalRoot = final.messages.find((message) => message.message_id === newRootTurn.receipt.user_message_id);
     expect(finalRoot?.parent_id).toBeNull();
     expect(finalRoot?.message_id).not.toBe(first.receipt.user_message_id);
+    expect(acceptedAncestorsOf(final.messages, newRootTurn.receipt.user_message_id), 'the new root has no accepted ancestor')
+      .toEqual([]);
+    expect(acceptedAncestorsOf(final.messages, newRootTurn.receipt.assistant_message_id), 'the new root reply has only its own user parent')
+      .toEqual([newRootTurn.receipt.user_message_id]);
     expect(final.defaultHeadId).toBe(newRootTurn.receipt.assistant_message_id);
     for (const oldId of [
       first.receipt.user_message_id, first.receipt.assistant_message_id,
@@ -1486,11 +1538,30 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
       expect(response.status(), `no post-Allow cancel/status route exists: ${retired}`).toBe(404);
     }
 
-    // Stopping the reply does not cancel the accepted effect: the reply is already
-    // terminal (Stop returns its actual status, cancelled:false) and the generation stands.
-    const replyStop = await stopReply(page.request, serviceUrl, bearerHeaders(), proposal.receipt.reply_id);
-    expect(replyStop.status).toBe(200);
-    expect(replyStop.view?.cancelled).toBe(false);
+    // A reply Stop while a new reply is in flight does not cancel the accepted effect.
+    // The Allow reply itself is already terminal; this fresh root reply is stopped
+    // while active, and the Pending/Processing generation still completes below.
+    let stoppedActiveReply = false;
+    for (let attempt = 0; attempt < 4 && !stoppedActiveReply; attempt += 1) {
+      const afterAllowRoot = await postUserMessage(page.request, serviceUrl, bearerHeaders(), conversationId, {
+        idempotencyKey: randomUUID(),
+        parentId: null,
+        parts: [{ type: 'text', text: 'Please plan several detailed evening outfits; take your time before answering.' }],
+      });
+      expect(afterAllowRoot.status).toBe(201);
+      const stopped = await stopReply(page.request, serviceUrl, bearerHeaders(), afterAllowRoot.receipt.reply_id);
+      if (stopped.status === 200 && stopped.view?.cancelled === true) {
+        stoppedActiveReply = true;
+        expect(stopped.view.status).toBe('cancelled');
+      } else {
+        // The reply terminalised before Stop arrived: finish it honestly and try
+        // another fresh root so the active-reply Stop is actually observed.
+        await waitForReplyTerminal(page.request, serviceUrl, bearerHeaders(), afterAllowRoot.receipt.reply_id, {
+          timeout: AGENT_REPLY_WAIT_MS, description: 'the reply that finished before Stop arrived',
+        });
+      }
+    }
+    expect(stoppedActiveReply, 'an active reply was stopped while the accepted effect was in progress').toBe(true);
     const generationAfterStop = await getGeneration(page, serviceUrl, headers, generationId);
     expect(generationAfterStop.id).toBe(generationId);
 
@@ -1575,11 +1646,11 @@ test.describe('Checkpoint memory Client runtime qualification @regression @full-
 
     // The terminal stream is the committed snapshot then the terminal done; it has no
     // event id, no [DONE] sentinel and no replay authority.
-    const terminal = await openLiveReplyStream(bearerHeaders(), serviceUrl, sent.receipt.reply_id, 'terminal reply stream');
-    await terminal.waitFor((events) => events.some((event) => event.event === 'done'), AGENT_STREAM_WAIT_MS, 'wait for done');
+    const terminal = await streamReply(page.request, serviceUrl, bearerHeaders(), sent.receipt.reply_id);
     expect(terminal.events[0]?.event, 'the reply stream starts from the committed snapshot').toBe('snapshot');
-    expect(terminal.events[terminal.events.length - 1]?.event).toBe('done');
-    await terminal.close();
+    const terminalEvent = terminal.events[terminal.events.length - 1];
+    expect(terminalEvent?.event).toBe('done');
+    expect(terminalEvent?.event === 'done' ? terminalEvent.terminal : false).toBe(true);
     const historyBeforeReload = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), sent.receipt.conversation_id);
     expect(historyBeforeReload.messages).toHaveLength(2);
     expect(historyBeforeReload.viewCheckpointId).toBeTruthy();
@@ -1613,5 +1684,135 @@ test.describe('Checkpoint memory Client runtime qualification @regression @full-
     const historyAtPhone = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), sent.receipt.conversation_id);
     expect(historyAtPhone.messages).toEqual(historyBeforeReload.messages);
     expect(historyAtPhone.viewCheckpointId).toBe(historyBeforeReload.viewCheckpointId);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 10. Client runtime Allow: the rendered card records allow_intent on the Agent and then
+//     sends the frozen direct Service request with the Client's current in-memory bearer.
+// ---------------------------------------------------------------------------------------------
+
+test.describe('Checkpoint memory Client Allow qualification @regression @full-stack', () => {
+  useCheckpointChatAttempt();
+
+  test('clicks the rendered Allow card, sends the frozen direct Service request with the current bearer and never resends on reload', async ({ page }) => {
+    test.setTimeout(SCENE_ACTION_TIMEOUT_MS);
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const serviceOrigin = serviceOriginOf(serviceUrl);
+    const headers = serviceHeaders();
+    const serviceJson = serviceJsonFor(serviceUrl);
+
+    const garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: garment.id });
+    const outfit = await saveOneOutfit(page, serviceUrl, garment);
+    captured.push({ kind: 'outfit', id: outfit.id });
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    const baselineGenerations = (await listGenerations(page, serviceUrl, headers)).total;
+
+    // Count the page's own direct Service Allow POSTs (not page.request helpers): a
+    // reload or reconnect after Allow must never send a second direct Service request.
+    let serviceAllowPosts = 0;
+    page.on('request', (request) => {
+      if (request.method() !== 'POST') return;
+      const url = new URL(request.url());
+      if (url.origin === serviceOrigin && url.pathname === '/vto/generations') serviceAllowPosts += 1;
+    });
+
+    await openStylist(page);
+    const sent = await sendBrowserMessage(
+      page, agentOrigin, tryOnOutfitSentence(outfit), 'the try-on turn through the real composer',
+    );
+    const conversationId = sent.receipt.conversation_id;
+    const reply = await waitForReplyTerminal(page.request, serviceUrl, bearerHeaders(), sent.receipt.reply_id, {
+      timeout: AGENT_REPLY_WAIT_MS,
+      description: 'the Client-admitted try-on reply must settle',
+    });
+    expect(reply.message.status).toBe('complete');
+    const found = await waitForActionPart(
+      page.request, serviceUrl, bearerHeaders(), conversationId, sent.receipt.assistant_message_id,
+      { timeout: AGENT_REPLY_WAIT_MS, description: 'the accepted try-on reply must commit an action card' },
+    );
+    const actionId = found.part.action_id;
+    expect(found.part.state).toBe('open');
+
+    // Reload so the rendered card comes from the committed accepted history, not a stream.
+    await reloadAndOpenStylist(page);
+    const card = page.locator(`[data-slot="stylist-action-card"][data-action-id="${actionId}"]`);
+    await expect(card, 'the accepted action card renders for the exact action id').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+    await expect(card).toHaveAttribute('data-action-state', 'open');
+    // The card states the accepted ordinary seven-day limit and the no-cancel note.
+    await expect(card).toContainText('7-day window');
+    await expect(card).toContainText('may be treated as a new request and charged again');
+    await expect(card).toContainText('Stopping the chat reply does not cancel this request');
+
+    const allowResponseWait = page.waitForResponse((response) => {
+      if (response.request().method() !== 'POST') return false;
+      const url = new URL(response.url());
+      return url.origin === agentOrigin
+        && url.pathname === `/chat/threads/${conversationId}/actions/${actionId}/allow`;
+    }, { timeout: AGENT_CARD_WAIT_MS });
+    const serviceResponseWait = page.waitForResponse((response) => {
+      if (response.request().method() !== 'POST') return false;
+      const url = new URL(response.url());
+      return url.origin === serviceOrigin && url.pathname === '/vto/generations';
+    }, { timeout: AGENT_CARD_WAIT_MS });
+
+    await card.getByRole('button', { name: 'Allow', exact: true }).click();
+    const allowResponse = await allowResponseWait;
+    expect(allowResponse.status(), 'the rendered Allow records allow_intent on the Agent').toBe(200);
+    const allowReceipt = parseAllowCardReceipt(await allowResponse.json(), 'the browser Allow receipt');
+    expect(allowReceipt.action_id).toBe(actionId);
+    expect(allowReceipt.conversation_id).toBe(conversationId);
+    expect(allowReceipt.state).toBe('allow_intent');
+    expect(allowReceipt.service_request.path).toBe('/vto/generations');
+
+    const serviceResponse = await serviceResponseWait;
+    expect(serviceResponse.status(), 'the Client calls the existing Service endpoint directly').toBe(202);
+    const serviceRequest = serviceResponse.request();
+    const serviceUrlPath = new URL(serviceRequest.url()).pathname;
+    expect(serviceUrlPath, 'the browser Service request uses the frozen path').toBe(allowReceipt.service_request.path);
+    expect(serviceRequest.postDataJSON(), 'the browser Service request sends the exact frozen body')
+      .toEqual(allowReceipt.service_request.body);
+    const sentHeaders = serviceRequest.headers();
+    const frozenHeaderMap = Object.fromEntries(
+      Object.entries(allowReceipt.service_request.headers).map(([name, value]) => [name.toLowerCase(), value]),
+    );
+    expect(sentHeaders['idempotency-key'], 'the browser sends the frozen ordinary Service Idempotency-Key')
+      .toBe(frozenHeaderMap['idempotency-key']);
+    expect(sentHeaders.authorization, 'the browser sends its current in-memory owner bearer directly to Service')
+      .toBe(requireAuthorization());
+
+    const serviceBody = await serviceResponse.json() as { generation_id?: unknown; outfit_id?: unknown };
+    expect(typeof serviceBody.generation_id).toBe('string');
+    const generationId = serviceBody.generation_id as string;
+    expect(serviceBody.outfit_id).toBe(outfit.id);
+    captured.push({ kind: 'outfit_generation', id: generationId });
+    expect(serviceAllowPosts, 'exactly one direct Service Allow request left the page').toBe(1);
+
+    // The Agent verifies the owner-bound Service acceptance and records submitted.
+    await expect.poll(
+      async () => await actionStateIn(page, serviceUrl, conversationId, actionId),
+      { timeout: AGENT_CARD_WAIT_MS, intervals: [500, 1_000, 2_000, 5_000] },
+    ).toBe('submitted');
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+
+    await expect.poll(async () => {
+      const listed = await listGenerations(page, serviceUrl, headers);
+      const generation = listed.generations.find((candidate) => candidate.id === generationId);
+      return generation === undefined ? 'missing' : (generation.status === 'Complete' || generation.status === 'Failed' ? 'terminal' : generation.status);
+    }, { timeout: AGENT_WORKER_WAIT_MS, intervals: [1_000, 2_000, 5_000] }).toBe('terminal');
+    expect((await getGeneration(page, serviceUrl, headers, generationId)).status).toBe('Complete');
+    expect((await listGenerations(page, serviceUrl, headers)).total).toBe(baselineGenerations + 1);
+    expect(await dailyCredits(page, serviceUrl, headers), 'the Allow click charged exactly one credit').toBe(baselineCredits - 1);
+
+    // A reload re-reads the accepted submitted card and never re-sends the direct Service request.
+    await reloadAndOpenStylist(page);
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(card).toContainText('Stopping the chat reply does not cancel this request');
+    await page.waitForTimeout(1_000);
+    expect(serviceAllowPosts, 'reload/reconnect never resends the accepted direct Service request').toBe(1);
+    expect(await dailyCredits(page, serviceUrl, headers), 'no second charge on reload').toBe(baselineCredits - 1);
+    expect((await listGenerations(page, serviceUrl, headers)).total, 'no second generation on reload').toBe(baselineGenerations + 1);
   });
 });

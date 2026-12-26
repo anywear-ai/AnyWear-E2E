@@ -12,6 +12,13 @@
 // validator either returns the normalized observation or throws a named error. The
 // request/DTO parser for the deployed HTTP wire lives in `tests/support/agent-chat.ts`;
 // this file carries no route or DTO shape beyond the capability and migration contract.
+//
+// These helpers are E2E-owned OFFLINE CONTRACT PINS, not implementation evidence. Only
+// the capability and `/chat/health` validators are wired into the deployed candidate
+// scenarios (through the HTTP DTO parser). The saver declaration, readiness, Recovery-A,
+// schema and v7-import validators pin the reviewed cross-repository contract for
+// `pnpm test:core`; the deployed gate downloads no Agent artifact bytes and reads no
+// database row, so no deployed E2E scenario claims to have observed those states.
 
 /** The protocol name the Agent advertises after the #559 cutover. */
 export const CHECKPOINT_MEMORY_PROTOCOL = 'durable-checkpoint-v1';
@@ -242,61 +249,185 @@ export function validateAgentCheckpointHealth(body, where = 'GET /chat/health') 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Agent artifact / migration declaration (settled with the Agent HTTP contract v1).
+// Agent-owned sealed checkpointer declaration.
+//
+// This is the exact `checkpointer` object the Agent ships in its
+// `checkpointer-contract.json` and in the sealed `agent-schema.json`, which Infra
+// validates before any deploy/setup gate. The E2E copy is an OFFLINE contract pin:
+// the deployed gate does not download the Agent artifact bytes, so no deployed
+// E2E scenario claims to have observed this declaration.
 // ---------------------------------------------------------------------------------------------
 
-/** The existing migrate task that owns saver setup; nothing else may call setup(). */
-export const AGENT_MIGRATE_ENTRYPOINT = 'node dist/agent-migrate.js';
-export const AGENT_SAVER_SETUP_DECLARATION = Object.freeze({
-  packageName: SAVER_PACKAGE,
-  packageVersion: SAVER_PACKAGE_VERSION,
-  schema: SAVER_SCHEMA,
-  tables: SAVER_TABLES,
-  migrationRows: SAVER_MIGRATION_ROWS,
-  setup: 'official PostgresSaver.setup() once, inside one serialized migrate one-shot',
-  advisoryLock: 'PostgreSQL session advisory lock spanning official setup and verification',
-  runtimeReplicasCallSetup: false,
-});
-export const AGENT_READINESS_SCHEMA_REASONS = Object.freeze([
+export const CHECKPOINTER_PROTOCOL = CHECKPOINT_MEMORY_PROTOCOL;
+export const CHECKPOINTER_SETUP_ENTRYPOINT = Object.freeze(['node', 'dist/agent-migrate.js']);
+export const CHECKPOINTER_SETUP_LOCK_KIND = 'pg_advisory_lock';
+export const CHECKPOINTER_SETUP_LOCK_KEY = 559005590001;
+export const CHECKPOINTER_READINESS_ROUTES = Object.freeze(['/readyz', '/chat/readyz']);
+export const CHECKPOINTER_READINESS_CHECKS = Object.freeze([
+  'drizzle-journal', 'checkpoint-migrations', 'checkpoint-tables',
+]);
+export const CHECKPOINTER_READINESS_FAILURE_REASONS = Object.freeze([
   'checkpoint-schema-missing', 'checkpoint-schema-incomplete',
 ]);
-export const AGENT_READINESS_ORDER = Object.freeze([
-  'drizzle_journal_at_least_8_and_two_chat_tables',
-  'official_saver_rows_0_through_5_and_four_tables',
-]);
-export const AGENT_DATABASE_ROLES = Object.freeze({
-  runtime: 'USAGE on agent_checkpoints plus SELECT/INSERT/UPDATE/DELETE on its four tables (no DDL)',
-  migrate: 'CREATE on database/schema, DDL on the saver tables, plus the same DML',
-});
 
 /**
- * Validate a deployed Agent readiness declaration for the saver boundary. The two
- * reasons are the closed failure vocabulary the Agent contract states; both must be
- * declared, and the readiness order checks the Drizzle boundary before the saver's.
+ * Approved Option A Beta waiver (AnyWear #559 decision, recorded 2026-12-26): the
+ * single existing `anywear_agent` database-owner login/secret is shared by the
+ * runtime task family and the `agent-migrate` one-shot. There is no second runtime
+ * DB role/secret. `ddl`/`calls_setup` describe the task family and code path only —
+ * runtime false/false, migrate true/true — NOT PostgreSQL grant separation. Runtime
+ * is NOT DML-only at the grant layer; the contract item "runtime role DML-only
+ * tests" is waived as a Beta limitation and is never claimed as satisfied.
  */
-export function validateAgentSaverDeclaration(declaration, where = 'Agent saver declaration') {
-  const value = assertObject(declaration, where);
-  if (value.packageName !== SAVER_PACKAGE || value.version !== SAVER_PACKAGE_VERSION) {
-    throw new Error(
-      `${where}: saver pin is ${JSON.stringify(value.packageName)}@${JSON.stringify(value.version)}, `
-      + `expected ${SAVER_PACKAGE}@${SAVER_PACKAGE_VERSION}`,
-    );
+export const CHECKPOINT_DATABASE_ROLE_WAIVER = Object.freeze({
+  decision: 'anywear-issue-559-option-a-beta-deviation',
+  issue: 'anywear-ai/AnyWear#559',
+  approved: true,
+  waived_verification_item: 'runtime role DML-only tests',
+  limitation: 'one database-owner login anywear_agent is shared by the runtime and agent-migrate task families; only separate ECS task roles and code paths split DDL/setup. Runtime is NOT DML-only at the PostgreSQL grant layer.',
+});
+
+/** The exact honest roles object both repositories ship (login, booleans, strings, notes). */
+export const CHECKPOINTER_ROLES = Object.freeze({
+  runtime: Object.freeze({
+    login: 'anywear_agent',
+    ddl: false,
+    calls_setup: false,
+    schema_privileges: 'single_database_owner_login_runtime_code_dml_only',
+    note: 'existing single database-owner login shared with migrate; runtime ECS task family and code path perform only read-only/DML SQL and never call setup()/DDL',
+  }),
+  migrate: Object.freeze({
+    login: 'anywear_agent',
+    ddl: true,
+    calls_setup: true,
+    schema_privileges: 'single_database_owner_login',
+    note: 'existing single database-owner login; only the agent-migrate one-shot task family performs DDL and calls official setup() once under the advisory lock',
+  }),
+});
+
+/** The exact sealed `checkpointer` declaration shape (10 top-level members). */
+export const CHECKPOINTER_DECLARATION = Object.freeze({
+  protocol: CHECKPOINTER_PROTOCOL,
+  package: SAVER_PACKAGE,
+  version: SAVER_PACKAGE_VERSION,
+  schema: SAVER_SCHEMA,
+  tables: [...SAVER_TABLES],
+  migration_rows: [...SAVER_MIGRATION_ROWS],
+  setup_entrypoint: [...CHECKPOINTER_SETUP_ENTRYPOINT],
+  setup_lock: Object.freeze({ kind: CHECKPOINTER_SETUP_LOCK_KIND, key: CHECKPOINTER_SETUP_LOCK_KEY }),
+  roles: CHECKPOINTER_ROLES,
+  readiness: Object.freeze({
+    routes: [...CHECKPOINTER_READINESS_ROUTES],
+    checks: [...CHECKPOINTER_READINESS_CHECKS],
+    failure_reasons: [...CHECKPOINTER_READINESS_FAILURE_REASONS],
+    fail_closed: true,
+  }),
+});
+
+export const CHECKPOINTER_DECLARATION_FIELDS = Object.freeze([
+  'protocol', 'package', 'version', 'schema', 'tables', 'migration_rows',
+  'setup_entrypoint', 'setup_lock', 'roles', 'readiness',
+]);
+const CHECKPOINTER_ROLE_FIELDS = Object.freeze(['login', 'ddl', 'calls_setup', 'schema_privileges', 'note']);
+const CHECKPOINTER_READINESS_FIELDS = Object.freeze(['routes', 'checks', 'failure_reasons', 'fail_closed']);
+
+function exactKeys(value, expected, where, field) {
+  const keys = Object.keys(value).sort();
+  const wanted = [...expected].sort();
+  if (keys.length !== wanted.length || keys.some((key, index) => key !== wanted[index])) {
+    throw new Error(`${where}: ${field} carries the keys [${keys.join(', ')}], not exactly [${wanted.join(', ')}]`);
   }
-  if (value.setupVia !== AGENT_MIGRATE_ENTRYPOINT || value.runtimeReplicasCallSetup !== false) {
-    throw new Error(`${where}: official setup must run only through ${AGENT_MIGRATE_ENTRYPOINT} in the migrate one-shot`);
-  }
-  if (value.advisoryLockSpansSetupAndVerify !== true) {
-    throw new Error(`${where}: the migrate advisory lock must span official setup and verification`);
-  }
-  if (!Array.isArray(value.readinessReasons)) {
-    throw new Error(`${where}: readinessReasons is not an array`);
-  }
-  for (const reason of AGENT_READINESS_SCHEMA_REASONS) {
-    if (!value.readinessReasons.includes(reason)) {
-      throw new Error(`${where}: readiness reason ${JSON.stringify(reason)} is not declared`);
-    }
+}
+
+function exactStringArray(value, expected, where, field) {
+  if (!Array.isArray(value) || value.length !== expected.length
+    || value.some((entry, index) => entry !== expected[index])) {
+    throw new Error(`${where}: ${field} is ${JSON.stringify(value)}, not exactly ${JSON.stringify([...expected])}`);
   }
   return value;
+}
+
+/**
+ * Validate the exact Agent/Infra checkpointer declaration shape. This mirrors the
+ * values the Agent ships and Infra consumes: same package/version/schema/tables/
+ * rows, the `node dist/agent-migrate.js` setup vector, the exact advisory lock key,
+ * the exact `anywear_agent` shared-login roles (including the honest Option A
+ * `schema_privileges` strings and notes) and the exact readiness routes/checks/
+ * failure reasons with `fail_closed: true`. A distinct runtime login or a
+ * "runtime DML-only" grant claim refuses by name.
+ */
+export function validateCheckpointerDeclaration(declaration, where = 'Agent checkpointer declaration') {
+  const value = assertObject(declaration, where);
+  exactKeys(value, CHECKPOINTER_DECLARATION_FIELDS, where, 'the checkpointer declaration');
+  if (value.protocol !== CHECKPOINTER_PROTOCOL) {
+    throw new Error(`${where}: protocol is ${JSON.stringify(value.protocol)}, expected ${JSON.stringify(CHECKPOINTER_PROTOCOL)}`);
+  }
+  if (value.package !== SAVER_PACKAGE || value.version !== SAVER_PACKAGE_VERSION) {
+    throw new Error(
+      `${where}: saver is ${JSON.stringify(value.package)}@${JSON.stringify(value.version)}, expected `
+      + `${SAVER_PACKAGE}@${SAVER_PACKAGE_VERSION}`,
+    );
+  }
+  if (value.schema !== SAVER_SCHEMA) {
+    throw new Error(`${where}: schema is ${JSON.stringify(value.schema)} instead of ${JSON.stringify(SAVER_SCHEMA)}`);
+  }
+  const tables = sortedUnique(value.tables, where, 'tables');
+  const expectedTables = [...SAVER_TABLES].sort();
+  if (tables.length !== expectedTables.length || tables.some((table, index) => table !== expectedTables[index])) {
+    throw new Error(`${where}: tables are [${tables.join(', ')}], expected exactly [${expectedTables.join(', ')}]`);
+  }
+  exactStringArray(value.migration_rows, SAVER_MIGRATION_ROWS, where, 'migration_rows');
+  exactStringArray(value.setup_entrypoint, CHECKPOINTER_SETUP_ENTRYPOINT, where, 'setup_entrypoint');
+  const lock = assertObject(value.setup_lock, where, 'setup_lock');
+  exactKeys(lock, ['kind', 'key'], where, 'setup_lock');
+  if (lock.kind !== CHECKPOINTER_SETUP_LOCK_KIND) {
+    throw new Error(`${where}: setup_lock.kind is ${JSON.stringify(lock.kind)}, expected ${JSON.stringify(CHECKPOINTER_SETUP_LOCK_KIND)}`);
+  }
+  assertInteger(lock.key, where, 'setup_lock.key', { min: 1 });
+  if (lock.key !== CHECKPOINTER_SETUP_LOCK_KEY) {
+    throw new Error(`${where}: setup_lock.key is ${lock.key}, expected ${CHECKPOINTER_SETUP_LOCK_KEY}`);
+  }
+  const roles = assertObject(value.roles, where, 'roles');
+  exactKeys(roles, ['runtime', 'migrate'], where, 'roles');
+  for (const roleName of ['runtime', 'migrate']) {
+    const role = assertObject(roles[roleName], where, `roles.${roleName}`);
+    exactKeys(role, CHECKPOINTER_ROLE_FIELDS, where, `roles.${roleName}`);
+    const expected = CHECKPOINTER_ROLES[roleName];
+    for (const field of CHECKPOINTER_ROLE_FIELDS) {
+      if (role[field] !== expected[field]) {
+        throw new Error(
+          `${where}: roles.${roleName}.${field} is ${JSON.stringify(role[field])}, expected ${JSON.stringify(expected[field])}; `
+          + `the approved Option A Beta waiver is the single anywear_agent login with honest schema_privileges `
+          + `(${CHECKPOINT_DATABASE_ROLE_WAIVER.decision})`,
+        );
+      }
+    }
+  }
+  if (roles.runtime.login !== roles.migrate.login) {
+    throw new Error(`${where}: roles.runtime.login and roles.migrate.login differ; the approved waiver shares the single anywear_agent login`);
+  }
+  const readiness = assertObject(value.readiness, where, 'readiness');
+  exactKeys(readiness, CHECKPOINTER_READINESS_FIELDS, where, 'readiness');
+  exactStringArray(readiness.routes, CHECKPOINTER_READINESS_ROUTES, where, 'readiness.routes');
+  exactStringArray(readiness.checks, CHECKPOINTER_READINESS_CHECKS, where, 'readiness.checks');
+  exactStringArray(readiness.failure_reasons, CHECKPOINTER_READINESS_FAILURE_REASONS, where, 'readiness.failure_reasons');
+  if (readiness.fail_closed !== true) {
+    throw new Error(`${where}: readiness.fail_closed is ${JSON.stringify(readiness.fail_closed)}, expected true`);
+  }
+  return value;
+}
+
+/** Return the recorded Option A waiver facts after validating the exact declaration. */
+export function validateCheckpointerRoleWaiver(declaration, where = 'Agent checkpointer declaration') {
+  const value = validateCheckpointerDeclaration(declaration, where);
+  return {
+    ...CHECKPOINT_DATABASE_ROLE_WAIVER,
+    runtime_login: value.roles.runtime.login,
+    migrate_login: value.roles.migrate.login,
+    shared_login: true,
+    runtime: { ddl: value.roles.runtime.ddl, calls_setup: value.roles.runtime.calls_setup },
+    migrate: { ddl: value.roles.migrate.ddl, calls_setup: value.roles.migrate.calls_setup },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
