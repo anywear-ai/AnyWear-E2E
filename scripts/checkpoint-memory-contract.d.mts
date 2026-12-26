@@ -1,0 +1,115 @@
+// #559 approved checkpoint-memory qualification contract (pure Node).
+
+export const CHECKPOINT_MEMORY_PROTOCOL: 'durable-checkpoint-v1';
+export const CHECKPOINT_MEMORY_CAPABILITY: 'checkpoint_memory';
+export const DURABLE_CHECKPOINT_CAPABILITY: 'durable_checkpoint';
+export const CHECKPOINT_MEMORY_CAPABILITY_VERSION: 1;
+export const CLIENT_COMPILED_VERSION: 28;
+export const AGENT_CHAT_FLOOR: 28;
+export const SERVICE_GLOBAL_FLOOR: 27;
+export const CHECKPOINT_MEMORY_MIN_CLIENT_VERSION: 28;
+export const AGENT_CHAT_SCHEMA_VERSION: 8;
+export const AGENT_CHAT_TABLES: readonly ['chat.conversations', 'chat.reply_attempts'];
+export const AGENT_RETIRED_CHAT_TABLES: readonly string[];
+export const SERVICE_SCHEMA_VERSION: 34;
+export const SERVICE_JOURNAL_VERSION: 41;
+export const SERVICE_LAST_MIGRATION: '0040_weather_snapshot_cache_leases';
+export const SERVICE_RETIRED_MIGRATION: '0041_service_actions';
+export const SAVER_PACKAGE: '@langchain/langgraph-checkpoint-postgres';
+export const SAVER_PACKAGE_VERSION: '1.2.0';
+export const SAVER_SCHEMA: 'agent_checkpoints';
+export const SAVER_TABLES: readonly string[];
+export const SAVER_MIGRATION_ROWS: readonly number[];
+export const REPLY_ATTEMPT_STATUSES: readonly string[];
+export const REPLY_ATTEMPT_REQUIRED_COLUMNS: readonly string[];
+export const REPLY_ATTEMPT_FORBIDDEN_COLUMNS: readonly string[];
+export const CARD_STATES: readonly ['open', 'declined', 'allow_intent', 'unknown', 'submitted'];
+export const SERVICE_IDEMPOTENCY_WINDOW_MS: number;
+export const NON_TERMINAL_VTO_STATUSES: readonly ['Pending', 'Processing'];
+export const RETIRED_SERVICE_ACTION_PREFIX: '/chat/actions';
+export const CHECKPOINT_CAPABILITY_KEYS: readonly string[];
+export const AGENT_MIGRATE_ENTRYPOINT: 'node dist/agent-migrate.js';
+export const AGENT_SAVER_SETUP_DECLARATION: Readonly<Record<string, unknown>>;
+export const AGENT_READINESS_SCHEMA_REASONS: readonly ['checkpoint-schema-missing', 'checkpoint-schema-incomplete'];
+export const AGENT_READINESS_ORDER: readonly string[];
+export const AGENT_DATABASE_ROLES: Readonly<Record<string, string>>;
+
+export interface CheckpointCapabilityGate {
+  readonly version: number;
+  readonly minClientVersion: number;
+}
+
+export interface CheckpointCapabilities {
+  readonly chatProtocol: 'durable-checkpoint-v1';
+  readonly minClientVersion: number;
+  readonly durableCheckpoint: CheckpointCapabilityGate;
+  readonly checkpointMemory: CheckpointCapabilityGate;
+}
+
+export interface AgentCheckpointHealth {
+  readonly minimumClientVersion: number;
+  readonly chatProtocol: 'durable-checkpoint-v1';
+  readonly schemaVersion: number;
+}
+
+export interface SaverReadiness {
+  readonly schema: string;
+  readonly tables: readonly string[];
+  readonly migrationRows: readonly number[];
+}
+
+export interface ReplyKeyReuseInput {
+  readonly conversationId: string;
+  readonly fingerprint: string;
+}
+
+export type ReplyKeyReuseOutcome =
+  | { readonly outcome: 'admit' }
+  | { readonly outcome: 'replay' }
+  | { readonly outcome: 'conflict'; readonly status: 409; readonly reason: string };
+
+export interface CardTransitionEvidence {
+  readonly verifiedOwnerBoundAcceptance?: boolean;
+  readonly definitePreCommitRefusalZeroEffect?: boolean;
+  readonly noDeliveryOutstanding?: boolean;
+}
+
+export type CardTransitionOutcome =
+  | { readonly allowed: true; readonly reason?: string }
+  | { readonly allowed: false; readonly reason: string };
+
+export type AllowReplayOutcome = 'service_replay_or_conflict_within_window' | 'may_charge_again';
+export type GenerationDeleteOutcome = 'refused_in_progress' | 'allowed_terminal_only' | 'unknown_status';
+
+export function validateCheckpointCapabilities(body: unknown, where?: string): CheckpointCapabilities;
+export function clientMeetsAgentChatFloor(clientVersion: number): boolean;
+export function validateAgentCheckpointHealth(body: unknown, where?: string): AgentCheckpointHealth;
+export function validateAgentSaverDeclaration(declaration: unknown, where?: string): Record<string, unknown>;
+export function validateSaverReadiness(observation: unknown, where?: string): SaverReadiness;
+export function validateSaverPackagePin(observation: unknown, where?: string): { packageName: string; version: string };
+export function validateServiceRecoveryPreconditions(
+  observation: unknown, where?: string,
+): { schemaVersion: 35; journalVersion: 42; actionRowCount: 0; actionLinkCount: 0 };
+export function validateServiceRecoveryTarget(
+  observation: unknown, where?: string,
+): { schemaVersion: 34; journalVersion: 41; lastMigration: '0040_weather_snapshot_cache_leases' };
+export function validateAgentChatSchema(
+  observation: unknown, where?: string,
+): { schemaVersion: 8; chatTables: readonly string[] };
+export function validateNoSaverTablesInAgentSchema(tables: readonly string[], where?: string): readonly string[];
+export function isActiveReplyStatus(status: string): boolean;
+export function isTerminalReplyStatus(status: string): boolean;
+export function assertSingleActiveReply(statuses: readonly string[], where?: string): number;
+export function validateReplyAttemptColumns(columns: readonly string[], where?: string): readonly string[];
+export function classifyReplyKeyReuse(existing: ReplyKeyReuseInput | null | undefined, request: ReplyKeyReuseInput): ReplyKeyReuseOutcome;
+export function classifyCardTransition(from: string, to: string, evidence?: CardTransitionEvidence): CardTransitionOutcome;
+export function classifyAllowReplay(input: { receiptPresent: boolean; ageMs: number }): AllowReplayOutcome;
+export function isOrdinaryServiceIdempotencyKey(key: unknown): boolean;
+export function classifyGenerationDelete(status: unknown): GenerationDeleteOutcome;
+export function isRetiredServiceActionPath(pathname: unknown): boolean;
+export function isFlatNotFound(status: number, body: unknown): boolean;
+export const D1_DELETION_LIMITS: Readonly<Record<string, unknown>>;
+export function migratedV7ReplyStatus(status: string): string;
+export function validateMigratedMemoryMessages(messages: readonly unknown[], where?: string): readonly unknown[];
+export const V7_IMPORT_LIMITS: Readonly<Record<string, unknown>>;
+export const MANIFEST_FORBIDDEN_KEYS: readonly string[];

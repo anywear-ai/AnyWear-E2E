@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  errorCodeOf,
+  isFlatNotFoundBody,
+  parseAdmissionReceipt,
+  parseAgentCapabilities,
+  parseAllowCardReceipt,
+  parseCardActionReceipt,
+  parseDeleteThreadAnswer,
+  parseMessageView,
+  parseReplyStream,
+  parseReplyView,
+  parseThreadSummary,
+} from '../tests/support/agent-chat.ts';
+
+// #559 offline tests for the HTTP DTO/SSE parser. The parser is the one place the
+// deployed candidate scenarios learn the published wire shapes; these cases pin the
+// exact #559 capability JSON, the new MessageView part union, the admission receipt,
+// the ephemeral reply stream and the API-level card receipts. They read no deployed
+// system and make no HTTP request.
+
+const CONVERSATION = '33333333-3333-4333-8333-333333333333';
+const USER_MESSAGE = '11111111-1111-4111-8111-111111111111';
+const ASSISTANT_MESSAGE = '22222222-2222-4222-8222-222222222222';
+
+const CAPABILITIES = {
+  chat_protocol: 'durable-checkpoint-v1',
+  min_client_version: 28,
+  durable_checkpoint: { version: 1, min_client_version: 28 },
+  checkpoint_memory: { version: 1, min_client_version: 28 },
+  conversations: { version: 1, enabled: true },
+  try_on_selection: { version: 1, min_client_version: 28 },
+  image_input: {
+    available: true,
+    types: ['image/jpeg', 'image/png', 'image/webp'],
+    max_bytes: 10_485_760,
+    min_side_px: 64,
+    max_side_px: 8192,
+    max_pixels: 50_000_000,
+    max_images_per_message: 4,
+    vision_model_configured: true,
+  },
+  image_output: { max_images_per_message: 4 },
+};
+
+const ACTION_PART = {
+  type: 'action',
+  action_id: '44444444-4444-4444-8444-444444444444',
+  kind: 'vto.start',
+  state: 'open',
+  disclosed_cost: { credits: 1, label: '1 credit' },
+  summary: 'Try on the saved weekend outfit',
+};
+
+const ASSISTANT = {
+  message_id: ASSISTANT_MESSAGE,
+  parent_id: USER_MESSAGE,
+  role: 'assistant',
+  status: 'complete',
+  parts: [{ type: 'text', text: 'Here is the proposal.' }, ACTION_PART],
+  version: 2,
+  reply_id: ASSISTANT_MESSAGE,
+  created_at: '2026-12-26T00:00:01.000Z',
+  terminal_at: '2026-12-26T00:00:02.000Z',
+  error_code: null,
+};
+
+const USER = {
+  message_id: USER_MESSAGE,
+  parent_id: null,
+  role: 'user',
+  status: 'complete',
+  parts: [{ type: 'text', text: 'Try the saved weekend outfit.' }],
+  version: 1,
+  reply_id: null,
+  created_at: '2026-12-26T00:00:00.000Z',
+  terminal_at: null,
+  error_code: null,
+};
+
+test('#559 parser reads the exact durable-checkpoint capabilities and rejects Option S', () => {
+  const parsed = parseAgentCapabilities(CAPABILITIES, 'fixture');
+  assert.equal(parsed.chatProtocol, 'durable-checkpoint-v1');
+  assert.equal(parsed.minClientVersion, 28);
+  assert.deepEqual(parsed.durableCheckpoint, { version: 1, minClientVersion: 28 });
+  assert.deepEqual(parsed.checkpointMemory, { version: 1, minClientVersion: 28 });
+  assert.equal(parsed.imageInput.maxImagesPerMessage, 4);
+  assert.throws(
+    () => parseAgentCapabilities({ ...CAPABILITIES, durable_messages: { version: 1, min_client_version: 26 } }, 'fixture'),
+    /not exactly/,
+  );
+  assert.throws(() => parseAgentCapabilities({ ...CAPABILITIES, chat_protocol: 'durable-messages-v1' }, 'fixture'), /chat_protocol/);
+  assert.throws(
+    () => parseAgentCapabilities({ ...CAPABILITIES, image_input: { ...CAPABILITIES.image_input, max_bytes: 1 } }, 'fixture'),
+    /image_input bounds/,
+  );
+});
+
+test('#559 MessageView reads the full allowlisted part union and action state, never approval_id', () => {
+  const message = parseMessageView(ASSISTANT, 'fixture');
+  assert.equal(message.parts.length, 2);
+  assert.deepEqual(message.parts[1], ACTION_PART);
+  assert.equal(message.reply_id, ASSISTANT_MESSAGE);
+  const userMessage = parseMessageView(USER, 'fixture');
+  assert.equal(userMessage.role, 'user');
+  assert.equal(userMessage.status, 'complete');
+  assert.equal(userMessage.reply_id, null);
+
+  const rich = parseMessageView({
+    ...ASSISTANT,
+    parts: [
+      { type: 'image', image_id: 'owned-image-id', mime_type: 'image/png', width: 64, height: 64, alt: null },
+      { type: 'selection_choice', kind: 'vto.start', payload: { outfit_id: CONVERSATION } },
+      {
+        type: 'task_card', task_id: 'task-1', title: 'Wardrobe scout', state: 'done',
+        children: [{ role: 'assistant', text: 'Found a linen set.', state: 'done' }],
+      },
+      { type: 'tool_call', tool_call_id: 'call-1', name: 'get_weather', args: { city: 'Paris' } },
+      { type: 'tool_call', tool_call_id: 'call-2', name: 'query_wardrobe', args: null, args_truncated: true },
+      { type: 'tool_result', tool_call_id: 'call-1', name: 'get_weather', text: 'Sunny', state: 'done' },
+      { ...ACTION_PART, state: 'allow_intent', disclosed_cost: null },
+    ],
+  }, 'fixture');
+  assert.deepEqual(rich.parts.map((part) => part.type), [
+    'image', 'selection_choice', 'task_card', 'tool_call', 'tool_call', 'tool_result', 'action',
+  ]);
+  assert.equal(rich.parts[6].state, 'allow_intent');
+  assert.equal(rich.parts[6].disclosed_cost, null);
+
+  for (const state of ['open', 'declined', 'allow_intent', 'unknown', 'submitted']) {
+    assert.equal(parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, state }] }, 'fixture').parts[0].state, state);
+  }
+  assert.throws(() => parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, state: 'proposed' }] }, 'fixture'), /action\.state/);
+  assert.throws(() => parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, approval_id: 'old-approval' }] }, 'fixture'), /approval_id is retired/);
+  assert.throws(() => parseMessageView({ ...ASSISTANT, role: 'user', status: 'pending' }, 'fixture'), /status/);
+  assert.throws(() => parseMessageView({ ...ASSISTANT, parts: [{ type: 'reasoning', text: 'private' }] }, 'fixture'), /unknown message part type/);
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ type: 'tool_call', tool_call_id: 'c', name: 'n', args: null }] }, 'fixture'),
+    /args_truncated/,
+  );
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, kind: 'vto.cancel' }] }, 'fixture'),
+    /action\.kind/,
+  );
+});
+
+test('#559 task_card publishes at most one visible assistant child summary and bounded text', () => {
+  const base = {
+    type: 'task_card', task_id: 'task-1', title: 'Wardrobe scout', state: 'done', children: [],
+  };
+  assert.equal(parseMessageView({ ...ASSISTANT, parts: [base] }, 'fixture').parts.length, 1);
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ ...base, children: [
+      { role: 'assistant', text: 'one', state: 'done' }, { role: 'assistant', text: 'two', state: 'done' },
+    ] }] }, 'fixture'),
+    /at most one/,
+  );
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ ...base, children: [{ role: 'tool', text: 'raw', state: 'done' }] }] }, 'fixture'),
+    /only a visible assistant summary/,
+  );
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ ...base, title: 'x'.repeat(201) }] }, 'fixture'),
+    /200-char/,
+  );
+});
+
+test('#559 admission receipt is the full UUID receipt and reply_id equals assistant_message_id', () => {
+  const receipt = {
+    conversation_id: CONVERSATION,
+    turn_id: 'turn-1',
+    user_message_id: USER_MESSAGE,
+    assistant_message_id: ASSISTANT_MESSAGE,
+    reply_id: ASSISTANT_MESSAGE,
+    duplicate: false,
+  };
+  assert.deepEqual(parseAdmissionReceipt(receipt, 'fixture', CONVERSATION), receipt);
+  assert.throws(() => parseAdmissionReceipt({ ...receipt, reply_id: USER_MESSAGE }, 'fixture'), /reply_id/);
+  assert.throws(() => parseAdmissionReceipt({ ...receipt, duplicate: 'yes' }, 'fixture'), /duplicate/);
+  assert.throws(() => parseAdmissionReceipt(receipt, 'fixture', USER_MESSAGE), /not .*conversation|names conversation/);
+});
+
+test('#559 ReplyView derives terminal from the six-state MessageView and requires the reply id identity', () => {
+  const view = parseReplyView({ reply_id: ASSISTANT_MESSAGE, conversation_id: CONVERSATION, message: ASSISTANT }, 'fixture');
+  assert.equal(view.status, 'complete');
+  assert.equal(view.terminal, true);
+  const pending = parseReplyView({
+    reply_id: ASSISTANT_MESSAGE,
+    conversation_id: CONVERSATION,
+    message: { ...ASSISTANT, status: 'pending', terminal_at: null, parts: [], version: 1 },
+  }, 'fixture');
+  assert.equal(pending.terminal, false);
+  assert.throws(
+    () => parseReplyView({ reply_id: USER_MESSAGE, conversation_id: CONVERSATION, message: ASSISTANT }, 'fixture'),
+    /is not the message's own id/,
+  );
+});
+
+test('#559 reply SSE stream is snapshot/status/delta/tool/done with no id, no [DONE] and no replay', () => {
+  const body = [
+    'event: snapshot',
+    `data: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, conversation_id: CONVERSATION, message: { ...ASSISTANT, status: 'running', terminal_at: null, parts: [{ type: 'text', text: 'Hel' }], version: 1 } })}`,
+    '',
+    'event: status',
+    `data: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, status: 'running', terminal: false })}`,
+    '',
+    'event: delta',
+    `data: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, text: 'lo' })}`,
+    '',
+    'event: tool',
+    `data: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, phase: 'start', tool_call_id: 'call-1', name: 'get_weather', ok: null })}`,
+    '',
+    ': keepalive',
+    '',
+    'event: done',
+    `data: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, conversation_id: CONVERSATION, status: 'complete', terminal: true, view_checkpoint_id: 'v1' })}`,
+    '',
+  ].join('\n');
+  const stream = parseReplyStream(body, 'fixture');
+  assert.deepEqual(stream.events.map((event) => event.event), ['snapshot', 'status', 'delta', 'tool', 'done']);
+  assert.deepEqual(stream.comments, ['keepalive']);
+  assert.equal(stream.events[0].view.terminal, false);
+  assert.equal(stream.events[4].terminal, true);
+  assert.equal(stream.events[4].view_checkpoint_id, 'v1');
+
+  assert.throws(() => parseReplyStream(`id: 7\nevent: snapshot\ndata: {}\n\n`, 'fixture'), /retired SSE field "id"/);
+  assert.throws(() => parseReplyStream('event: done\ndata: [DONE]\n\n', 'fixture'), /retired \[DONE\]/);
+  assert.throws(() => parseReplyStream(`event: update\ndata: {}\n\n`, 'fixture'), /not snapshot\/status\/delta\/tool\/done/);
+  const doneFrame = `event: done\ndata: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, conversation_id: CONVERSATION, status: 'complete', terminal: true, view_checkpoint_id: 'v1' })}\n\n`;
+  assert.throws(() => parseReplyStream(`${doneFrame}${doneFrame}`, 'fixture'), /event after done/);
+  assert.throws(
+    () => parseReplyStream(`event: done\ndata: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, conversation_id: CONVERSATION, status: 'running', terminal: true, view_checkpoint_id: 'v1' })}\n\n`, 'fixture'),
+    /non-terminal status/,
+  );
+  assert.throws(
+    () => parseReplyStream(`event: tool\ndata: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, phase: 'middle', tool_call_id: 'c', name: 'n', ok: null })}\n\n`, 'fixture'),
+    /tool\.phase/,
+  );
+});
+
+test('#559 Allow receipt carries the frozen ordinary Service request and disclosed cost', () => {
+  const allow = {
+    action_id: ACTION_PART.action_id,
+    conversation_id: CONVERSATION,
+    state: 'allow_intent',
+    view_checkpoint_id: 'v2',
+    service_request: {
+      method: 'POST',
+      path: '/vto/generations',
+      headers: { 'idempotency-key': 'ordinary-service-idempotency-key' },
+      body: { outfit_id: CONVERSATION },
+    },
+    disclosed_cost: { credits: 1, label: '1 credit' },
+  };
+  const parsed = parseAllowCardReceipt(allow, 'fixture');
+  assert.equal(parsed.state, 'allow_intent');
+  assert.deepEqual(parsed.service_request, allow.service_request);
+  assert.deepEqual(parsed.disclosed_cost, allow.disclosed_cost);
+  // Delta v1.1: allow on an unresolved allow_intent/unknown state is an idempotent read.
+  assert.equal(parseAllowCardReceipt({ ...allow, state: 'unknown' }, 'fixture').state, 'unknown');
+  assert.throws(() => parseAllowCardReceipt({ ...allow, state: 'submitted' }, 'fixture'), /state/);
+  assert.throws(
+    () => parseAllowCardReceipt({ ...allow, service_request: { ...allow.service_request, path: '/chat/actions' } }, 'fixture'),
+    /service_request\.path/,
+  );
+  assert.throws(
+    () => parseAllowCardReceipt({ ...allow, service_request: { ...allow.service_request, headers: { 'idempotency-key': 'chat-action:v1:abc' } } }, 'fixture'),
+    /ordinary Service Idempotency-Key/,
+  );
+  assert.throws(
+    () => parseAllowCardReceipt({ ...allow, service_request: { ...allow.service_request, headers: {} } }, 'fixture'),
+    /idempotency-key/,
+  );
+});
+
+test('#559 card receipts use the five-state vocabulary and the submitted receipt names the effect', () => {
+  const declined = parseCardActionReceipt({
+    action_id: ACTION_PART.action_id, conversation_id: CONVERSATION, state: 'declined', view_checkpoint_id: 'v3',
+  }, 'fixture');
+  assert.equal(declined.state, 'declined');
+  assert.throws(
+    () => parseCardActionReceipt({ action_id: ACTION_PART.action_id, conversation_id: CONVERSATION, state: 'cancelled', view_checkpoint_id: 'v3' }, 'fixture'),
+    /five published states/,
+  );
+  const submitted = parseMessageView({
+    ...ASSISTANT, parts: [{ ...ACTION_PART, state: 'submitted' }],
+  }, 'fixture');
+  assert.equal(submitted.parts[0].state, 'submitted');
+});
+
+test('#559 delete receipt and flat not-found readers match the published shapes', () => {
+  const answer = parseDeleteThreadAnswer({
+    thread_id: CONVERSATION,
+    deleted: true,
+    deleted_at: '2026-12-26T00:00:02.000Z',
+    outcome: 'deleted',
+    cleanup: { state: 'pending_cleanup', retryable: false, next_retry_at: '2026-12-26T00:00:03.000Z' },
+  }, 'fixture');
+  assert.equal(answer.outcome, 'deleted');
+  assert.equal(answer.cleanup.state, 'pending_cleanup');
+  assert.throws(() => parseDeleteThreadAnswer({ ...answer, deleted: false }, 'fixture'), /deleted\/already_deleted/);
+  assert.equal(errorCodeOf({ error: 'idempotency_conflict' }), 'idempotency_conflict');
+  assert.equal(errorCodeOf({ error: 404 }), undefined);
+  assert.equal(isFlatNotFoundBody({ error: 'not_found' }), true);
+  assert.equal(isFlatNotFoundBody({ error: 'not_found', detail: 'x' }), false);
+  assert.equal(isFlatNotFoundBody({ error: 'Not Found', code: 'ROUTE_NOT_FOUND' }), false);
+});
+
+test('#559 ThreadSummary keeps its directory shape and the accepted default head', () => {
+  const summary = parseThreadSummary({
+    thread_id: CONVERSATION,
+    title: 'A conversation',
+    title_source: 'auto',
+    title_version: 1,
+    created_at: '2026-12-26T00:00:00.000Z',
+    last_activity_at: '2026-12-26T00:00:01.000Z',
+    default_head_id: ASSISTANT_MESSAGE,
+    latest_reply: {
+      reply_id: ASSISTANT_MESSAGE,
+      assistant_message_id: ASSISTANT_MESSAGE,
+      status: 'complete',
+      terminal: true,
+    },
+  }, 'fixture');
+  assert.equal(summary.thread_id, CONVERSATION);
+  assert.equal(summary.default_head_id, ASSISTANT_MESSAGE);
+  assert.equal(summary.latest_reply?.status, 'complete');
+});

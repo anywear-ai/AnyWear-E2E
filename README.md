@@ -303,11 +303,14 @@ The live tuple is:
   `component: 'AnyWear-Client'`, `source_commit`, `client_version` and `built_at`;
 - the Service at `E2E_SERVICE_URL`: `/health` with `status: 'ok'`, `service_commit`,
   `image_digest` and `minimum_client_version`;
-- the agent at `agent_url`: `/chat/health` with `agent_commit`, `agent_image_digest` and
-  `chat_protocol: 'durable-messages-v1'`, when the dispatch named the agent triple. The
-  chat surface is the clean-room Option S one (Agent `chat` schema 7, Service migration
-  `0041` and the Agent/Service chat floor 26); there is no AG-UI, run, event-journal,
-  thread-tree or graph-approval compatibility.
+- the agent at `agent_url`: `/chat/health` with `agent_commit`, `agent_image_digest`,
+  `chat_protocol: 'durable-checkpoint-v1'`, Agent `schema_version: 8` and the chat
+  floor 28, when the dispatch named the agent triple. The chat surface is the #559
+  checkpoint-memory one (ADR-0059: one conversation-scoped LangGraph thread owned by
+  the official `agent_checkpoints` saver, the accepted manifest pointer and the slim
+  R-b reply-attempt table). Service is the Recovery-A target schema 34 / journal 41
+  with no `service_actions`; the global Service floor is 27. There is no AG-UI, run,
+  event-journal, thread-tree, graph-approval or Option S `durable-messages` fallback.
 
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
@@ -322,18 +325,21 @@ without `environment: beta` cannot resolve environment-scoped variables. If a di
 ever recreated, the constants move with it in one reviewed change.
 
 The only committed input on the live path is
-[`minimum-supported-client.json`](minimum-supported-client.json): `{ "version": 26 }`. It
-states the reviewed Client floor version only — the Client commit it used to name was read
-by the deleted oldest-Client leg. The Option S cutover raises the Agent and Service chat
-floor from 25/21 to one version, 26. Its `version` must equal the live Service's
-`minimum_client_version`, and a disagreement is refused — never resolved by picking the
-oldest version — with a message that says to sync the file. Every direct Service request in
-the deployed suite presents that version in the `X-AnyWear-Client-Version` header, because
-at a floor above 0 the Service refuses a headerless request; the
-`tests/rejection-contract.spec.ts` scenarios prove the Service floor and its
-`/chat/actions/**` gates while preserving the bearer-only `GET /chat/deletions` exemption,
-and the first `tests/agent-chat.spec.ts` scenario proves the Agent's stateful chat floor
-with a valid owner bearer.
+[`minimum-supported-client.json`](minimum-supported-client.json): `{ "version": 27 }`. It
+states the reviewed Service global compiled floor — the Client commit it used to name was
+read by the deleted oldest-Client leg. The #559 tuple is Client compiled 28 / Agent chat
+floor 28 / Service global compiled floor 27, with `durable-checkpoint-v1`,
+`durable_checkpoint` v1 and `checkpoint_memory` v1 all at `min_client_version` 28. The
+file's `version` must equal the live Service's `minimum_client_version`, and a
+disagreement is refused — never resolved by picking the oldest version — with a message
+that says to sync the file. Every direct Service request in the deployed suite presents
+that Service floor (27) in the `X-AnyWear-Client-Version` header; direct Agent requests
+present the chat floor 28 resolved from the capability. The
+`tests/rejection-contract.spec.ts` scenarios prove the Service floor 27 and the Agent
+`/chat/health` declaration (protocol, schema 8, floor 28) while preserving the bearer-only
+`GET /chat/deletions` exemption, and the first `tests/agent-chat.spec.ts` scenario proves
+the Agent's stateful chat floor with a valid owner bearer plus the removed
+`/chat/actions/**` and retired Agent surfaces.
 
 `AnyWear-Service`'s deploy chain verifies its own sealed artifact before deploying it; E2E
 independently verifies that the live Service commit resolves to an immutable
