@@ -1156,6 +1156,131 @@ export async function streamReply(
   return stream;
 }
 
+/**
+ * One open reply SSE subscription observed live as frames arrive.
+ *
+ * `streamReply` only reads a stream that already ended (the terminal `done` shape).
+ * This reader opens the stream while the attempt is in flight and exposes the
+ * committed full snapshots as they arrive: first `snapshot`, then an `update`
+ * whose version changed and the final `done` when the reply terminalises.
+ */
+export interface LiveReplyStream {
+  readonly events: readonly ReplyStreamEvent[];
+  waitFor(
+    predicate: (events: readonly ReplyStreamEvent[]) => boolean,
+    timeoutMs: number,
+    description: string,
+  ): Promise<void>;
+  close(): Promise<void>;
+}
+
+export async function openLiveReplyStream(
+  headers: Record<string, string>,
+  serviceUrl: string,
+  replyId: string,
+  description: string,
+): Promise<LiveReplyStream> {
+  const url = agentURLOf(serviceUrl, `/replies/${encodeURIComponent(replyId)}/stream`);
+  const controller = new AbortController();
+  let response: globalThis.Response;
+  try {
+    response = await fetch(url, {
+      headers: { ...withAgentClientVersion(headers), Accept: 'text/event-stream' },
+      signal: controller.signal,
+    });
+  } catch (error) {
+    throw new Error(`${description}: could not open GET ${url} (${messageOf(error)})`, { cause: error });
+  }
+  if (response.status !== 200) {
+    controller.abort();
+    throw new Error(`${description}: GET ${url} answered HTTP ${response.status} instead of an SSE stream`);
+  }
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!contentType.includes('text/event-stream')) {
+    controller.abort();
+    throw new Error(`${description}: GET ${url} answered content-type ${contentType} instead of text/event-stream`);
+  }
+  const body = response.body;
+  if (body === null) {
+    controller.abort();
+    throw new Error(`${description}: GET ${url} answered 200 with no body`);
+  }
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const events: ReplyStreamEvent[] = [];
+  let buffer = '';
+  let ended = false;
+
+  const drain = (): void => {
+    for (;;) {
+      const match = /\r?\n\r?\n/.exec(buffer);
+      if (match === null || match.index === undefined) return;
+      const frame = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      if (frame.trim().length === 0) continue;
+      const parsed = parseReplyStream(`${frame}\n\n`, description);
+      for (const event of parsed.events) events.push(event);
+    }
+  };
+
+  const waitFor = async (
+    predicate: (current: readonly ReplyStreamEvent[]) => boolean,
+    timeoutMs: number,
+    waitDescription: string,
+  ): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      drain();
+      if (predicate(events)) return;
+      if (ended) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const read = reader.read();
+      // The timeout may win the race; its abandoned read is settled by close().
+      read.catch(() => undefined);
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), remaining);
+      });
+      let outcome: Awaited<typeof read> | 'timeout';
+      try {
+        outcome = await Promise.race([read, timeout]);
+      } catch (error) {
+        if (timer !== undefined) clearTimeout(timer);
+        throw new Error(`${description}: the live reply stream read failed (${messageOf(error)})`, { cause: error });
+      }
+      if (timer !== undefined) clearTimeout(timer);
+      if (outcome === 'timeout') break;
+      if (outcome.done === true) {
+        ended = true;
+        buffer += decoder.decode();
+        drain();
+        break;
+      }
+      buffer += decoder.decode(outcome.value, { stream: true });
+    }
+    if (!predicate(events)) {
+      throw new AgentWaitFailure(
+        `${waitDescription}: the live reply stream did not reach the expected state within ${timeoutMs} ms `
+        + `(observed [${events.map((entry) => `${entry.event}@v${entry.view.message.version}`).join(', ')}])`,
+      );
+    }
+  };
+
+  return {
+    events,
+    waitFor,
+    close: async () => {
+      controller.abort();
+      try {
+        await reader.cancel();
+      } catch {
+        // The abort already released the socket; a cancelled reader is expected.
+      }
+    },
+  };
+}
+
 export interface StopAnswer {
   readonly status: number;
   readonly view: ReplyView | undefined;

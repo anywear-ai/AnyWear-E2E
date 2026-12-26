@@ -39,6 +39,7 @@ import {
   listDeletions,
   messageTextOf,
   openActionSummaries,
+  openLiveReplyStream,
   parseActionView,
   parseAdmissionReceipt,
   parseDeleteThreadAnswer,
@@ -275,7 +276,12 @@ async function stageAndSelect(page: Page, label: string): Promise<void> {
   const selectTile = toTryOnArea(page).getByRole('button', { name: `Select ${label}`, exact: true });
   await expect(selectTile).toHaveCount(1, { timeout: 15_000 });
   await selectTile.click();
-  await expect(selectTile).toHaveAttribute('aria-pressed', 'true');
+  // Selecting changes the accessible name from `Select <label>` to `Selected <label>`
+  // (ToTryOnList's aria-label is driven by the same isSelected flag as aria-pressed).
+  // Re-locate the selected tile rather than reusing the pre-click locator.
+  const selectedTile = toTryOnArea(page).getByRole('button', { name: `Selected ${label}`, exact: true });
+  await expect(selectedTile).toHaveCount(1, { timeout: 15_000 });
+  await expect(selectedTile).toHaveAttribute('aria-pressed', 'true');
 }
 
 async function saveOneOutfit(page: Page, serviceJson: ServiceJson, garment: TaggedGarment): Promise<Outfit> {
@@ -809,8 +815,51 @@ test.describe('Durable messages branch, stop and retry over REST and SSE @regres
       page, agentOrigin, 'Write a long paragraph about cotton care.', 'The stop candidate turn',
     );
     expect(stopping.receipt.conversation_id).toBe(threadId);
-    const stopped = await stopReply(page.request, serviceUrl, headers, stopping.receipt.reply_id);
-    expect(stopped.status).toBe(200);
+    // Observe the reply's SSE stream while the attempt is live: each event is a full
+    // ReplyView; a live attempt first sends a nonterminal snapshot, Stop's version bump
+    // arrives as an update, and the stream ends with a terminal done. (A reply that has
+    // already terminalised before connect is the single-done shape.) The parser rejects
+    // event ids and replay sentinels, so no cursor exists to replay from.
+    const live = await openLiveReplyStream(
+      headers, serviceUrl, stopping.receipt.reply_id, 'The stop candidate reply stream',
+    );
+    try {
+      await live.waitFor(
+        (events) => events.length > 0,
+        30_000,
+        'The live reply stream must send its first committed view',
+      );
+      const firstEvent = live.events[0];
+      expect(['snapshot', 'done']).toContain(firstEvent.event);
+      const sawLiveSnapshot = firstEvent.event === 'snapshot';
+      if (sawLiveSnapshot) {
+        expect(['pending', 'running'], 'a snapshot taken while the reply is live is nonterminal')
+          .toContain(firstEvent.view.message.status);
+      }
+      const stopped = await stopReply(page.request, serviceUrl, headers, stopping.receipt.reply_id);
+      expect(stopped.status).toBe(200);
+      await live.waitFor(
+        (events) => events.some((entry) => entry.event === 'done'),
+        60_000,
+        'The reply stream must end with done after Stop',
+      );
+      const names = live.events.map((entry) => entry.event);
+      expect(names[names.length - 1]).toBe('done');
+      if (sawLiveSnapshot) {
+        expect(names, 'Stop writes a newer terminal snapshot before done').toContain('update');
+      }
+      for (const [index, entry] of live.events.entries()) {
+        expect(entry.view.reply_id).toBe(stopping.receipt.reply_id);
+        expect(entry.view.message.message_id).toBe(stopping.receipt.assistant_message_id);
+        if (index > 0) {
+          expect(entry.view.message.version, 'full snapshots never go backwards')
+            .toBeGreaterThanOrEqual(live.events[index - 1].view.message.version);
+        }
+      }
+      expect(live.events[live.events.length - 1].view.terminal).toBe(true);
+    } finally {
+      await live.close();
+    }
     const settledStop = await waitForReplyTerminal(
       page.request, serviceUrl, headers, stopping.receipt.reply_id,
       { timeout: AGENT_REPLY_WAIT_MS, description: 'The stopped reply must settle' },
@@ -1006,10 +1055,12 @@ test.describe('Service-owned action Deny and Change selection replace the curren
       // Change selection is the #529 chooser sending a NEW user message with a
       // selection_choice part; it never revises the existing Service action.
       await page.getByRole('button', { name: CHANGE_SELECTION_LABEL, exact: true }).click();
-      const dialog = page.getByRole('dialog', { name: CHANGE_SELECTION_DIALOG_NAME, exact: true });
-      await expect(dialog, 'Change selection opens the app-owned accessible picker dialog').toBeVisible();
-      await dialog.getByRole('tab', { name: 'Garments', exact: true }).click();
-      const choice = dialog.locator(`[data-testid="vto-garment-option-${garment.id}"]`).getByRole('checkbox');
+      // StartVtoSelectionDialog is a focusable `role="group"` labelled by its heading,
+      // not a role="dialog".
+      const picker = page.getByRole('group', { name: CHANGE_SELECTION_DIALOG_NAME, exact: true });
+      await expect(picker, 'Change selection opens the app-owned accessible picker group').toBeVisible();
+      await picker.getByRole('tab', { name: 'Garments', exact: true }).click();
+      const choice = picker.locator(`[data-testid="vto-garment-option-${garment.id}"]`).getByRole('checkbox');
       await expect(choice, 'the picker lists the attempt\'s garment').toBeEnabled({ timeout: AGENT_CARD_WAIT_MS });
       await choice.click();
       const selectionWait = page.waitForResponse((response) => {
@@ -1017,7 +1068,7 @@ test.describe('Service-owned action Deny and Change selection replace the curren
         const url = new URL(response.url());
         return url.origin === agentOrigin && /^\/chat\/threads\/[^/]+\/messages$/.test(url.pathname);
       }, { timeout: AGENT_CARD_WAIT_MS });
-      await dialog.getByRole('button', { name: UPDATE_SELECTION_LABEL, exact: true }).click();
+      await picker.getByRole('button', { name: UPDATE_SELECTION_LABEL, exact: true }).click();
       const selectionResponse = await selectionWait;
       expect(selectionResponse.status(), 'the chooser sends a new user message admission').toBe(201);
       const selectionReceipt = parseAdmissionReceipt(await selectionResponse.json(), 'The selection_choice admission');
@@ -1276,7 +1327,11 @@ test.describe('Conversation delete retires the open proposal and preserves effec
         await page.request.get(agentURLOf(serviceUrl, `/threads/${threadId}/messages`), { headers: floorHeaders }),
         'cleanup never restores the conversation',
       );
-      await expect(chats).not.toContainText(title);
+      // Opening Cleanup issues replaces (unmounts) the `Chats` directory list, so the list
+      // absence asserted above comes from the authoritative owner list read, never from a
+      // text assertion on an unmounted locator. The footer container stays mounted.
+      await expect(page.locator('[data-slot="cleanup-issues-footer"]'), 'the cleanup footer stays mounted')
+        .toBeVisible();
       productResult = 'passed';
     } finally {
       await captureAllServiceEffectsBestEffort(page, serviceUrl, headers);
