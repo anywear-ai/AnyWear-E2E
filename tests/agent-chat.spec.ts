@@ -412,18 +412,27 @@ async function expectFlatNotFound(response: APIResponse, description: string): P
   expect(await response.json(), `${description}: flat not_found`).toEqual({ error: 'not_found' });
 }
 
-/** Wait for a committed action reference and for its Service activation to be proposed. */
+/** The rendered Service card for one exact action, never another card in the same conversation. */
+function serviceActionCard(page: Page, actionId: string): Locator {
+  return page.locator(`[data-slot="stylist-service-action"][data-action-id="${actionId}"]`);
+}
+
+/** Wait for the new admission's assistant message to commit an action reference and for that Service action to be proposed. */
 async function proposedActionFor(
   page: Page,
   serviceUrl: string,
   headers: Record<string, string>,
   threadId: string,
+  assistantMessageId: string,
   description: string,
 ): Promise<{ readonly action: ActionView; readonly part: ActionPart; readonly message: MessageView }> {
-  const found = await waitForActionPart(page.request, serviceUrl, headers, threadId, {
+  const found = await waitForActionPart(page.request, serviceUrl, headers, threadId, assistantMessageId, {
     timeout: AGENT_REPLY_WAIT_MS,
     description: `${description}: the reply must commit a Service action reference`,
   });
+  expect(found.message.message_id, `${description}: the action part is on the new admission's assistant message`)
+    .toBe(assistantMessageId);
+  expect(found.message.role, `${description}: the action part belongs to an assistant message`).toBe('assistant');
   if (found.part.kind !== 'vto.start' && found.part.kind !== 'wardrobe.add_item') {
     throw new Error(`${description}: the action part carries an unpublished kind ${String(found.part.kind)}`);
   }
@@ -446,6 +455,7 @@ async function proposedActionFor(
     (candidate) => candidate.status === 'proposed',
     { timeout: AGENT_ACTION_WAIT_MS, description: `${description}: the Service action must be activated to proposed` },
   );
+  expect(action.action_id, `${description}: the Service row matches the committed action reference`).toBe(found.part.action_id);
   expect(action.approval_id, `${description}: the message reference and Service row name one approval`).toBe(found.part.approval_id);
   return { action, part: found.part, message: found.message };
 }
@@ -461,7 +471,10 @@ async function decideThroughCard(
   actionId: string,
   description: string,
 ): Promise<DecisionResponse> {
-  const button = page.getByRole('button', { name: buttonName, exact: true });
+  // Resolve the control inside the exact action card. Earlier cards remain in the
+  // thread as terminal history, and one can still show its last proposed view while
+  // the new card is becoming actionable.
+  const button = serviceActionCard(page, actionId).getByRole('button', { name: buttonName, exact: true });
   await expect(button, `${description}: the activated card exposes ${buttonName}`).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
   const responseWait = page.waitForResponse((response) => {
     if (response.request().method() !== 'POST') return false;
@@ -923,7 +936,9 @@ test.describe('Service-owned action Allow executes one try-on effect through the
       await openStylist(page);
       const sent = await sendBrowserMessage(page, agentOrigin, tryOnOutfitSentence(outfit), 'The approval turn');
       const threadId = sent.receipt.conversation_id;
-      const committed = await proposedActionFor(page, serviceUrl, headers, threadId, 'The approval action');
+      const committed = await proposedActionFor(
+        page, serviceUrl, headers, threadId, sent.receipt.assistant_message_id, 'The approval action',
+      );
       const actionId = committed.action.action_id;
       expect(committed.action.kind).toBe('vto.start');
       expect(committed.action.status).toBe('proposed');
@@ -1027,7 +1042,9 @@ test.describe('Service-owned action Deny and Change selection replace the curren
       await openStylist(page);
       const first = await sendBrowserMessage(page, agentOrigin, tryOnOutfitSentence(outfit), 'The Deny turn');
       const threadId = first.receipt.conversation_id;
-      const firstGate = await proposedActionFor(page, serviceUrl, headers, threadId, 'The Deny action');
+      const firstGate = await proposedActionFor(
+        page, serviceUrl, headers, threadId, first.receipt.assistant_message_id, 'The Deny action',
+      );
 
       const denied = await decideThroughCard(page, 'Deny', firstGate.action.action_id, 'The Deny card');
       expect(denied.status).toBe(200);
@@ -1045,7 +1062,9 @@ test.describe('Service-owned action Deny and Change selection replace the curren
       // A new try-on turn registers a new proposed action with its own identity and sequence.
       const second = await sendBrowserMessage(page, agentOrigin, tryOnOutfitSentence(outfit), 'The change-selection turn');
       expect(second.receipt.conversation_id).toBe(threadId);
-      const secondGate = await proposedActionFor(page, serviceUrl, headers, threadId, 'The second action');
+      const secondGate = await proposedActionFor(
+        page, serviceUrl, headers, threadId, second.receipt.assistant_message_id, 'The second action',
+      );
       expect(secondGate.action.action_id).not.toBe(firstGate.action.action_id);
       expect(secondGate.action.approval_id).not.toBe(firstGate.action.approval_id);
       expect(secondGate.action.gate_seq).toBeGreaterThan(firstGate.action.gate_seq);
@@ -1054,7 +1073,8 @@ test.describe('Service-owned action Deny and Change selection replace the curren
 
       // Change selection is the #529 chooser sending a NEW user message with a
       // selection_choice part; it never revises the existing Service action.
-      await page.getByRole('button', { name: CHANGE_SELECTION_LABEL, exact: true }).click();
+      await serviceActionCard(page, secondGate.action.action_id)
+        .getByRole('button', { name: CHANGE_SELECTION_LABEL, exact: true }).click();
       // StartVtoSelectionDialog is a focusable `role="group"` labelled by its heading,
       // not a role="dialog".
       const picker = page.getByRole('group', { name: CHANGE_SELECTION_DIALOG_NAME, exact: true });
@@ -1103,7 +1123,9 @@ test.describe('Service-owned action Deny and Change selection replace the curren
       expect(staleAllow.status, 'the superseded card cannot be allowed').toBe(409);
       expect(errorCodeOf(staleAllow.body)).toBe('action_closed');
 
-      const newGate = await proposedActionFor(page, serviceUrl, headers, threadId, 'The changed-selection action');
+      const newGate = await proposedActionFor(
+        page, serviceUrl, headers, threadId, selectionReceipt.assistant_message_id, 'The changed-selection action',
+      );
       expect(newGate.action.action_id).not.toBe(secondGate.action.action_id);
       expect(newGate.action.approval_id).not.toBe(secondGate.action.approval_id);
       expect(newGate.action.gate_seq).toBeGreaterThan(secondGate.action.gate_seq);
@@ -1112,6 +1134,9 @@ test.describe('Service-owned action Deny and Change selection replace the curren
       expect(await dailyCredits(page, serviceUrl, headers)).toBe(baselineCredits);
 
       // Only the new gate is actionable; Allow drives the Service effect with the new selection.
+      const newCard = serviceActionCard(page, newGate.action.action_id);
+      await expect(newCard.getByRole('button', { name: 'Allow', exact: true }),
+        'the new action card exposes Allow').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
       await expect(page.getByRole('button', { name: 'Allow', exact: true }),
         'only the new action card exposes Allow').toHaveCount(1, { timeout: AGENT_CARD_WAIT_MS });
       const allowed = await decideThroughCard(page, 'Allow', newGate.action.action_id, 'The new gate card');
@@ -1161,7 +1186,9 @@ test.describe('Conversation delete retires the open proposal and preserves effec
       await openStylist(page);
       const sent = await sendBrowserMessage(page, agentOrigin, tryOnOutfitSentence(outfit), 'The delete-turn proposal');
       const threadId = sent.receipt.conversation_id;
-      const gate = await proposedActionFor(page, serviceUrl, headers, threadId, 'The open action gate');
+      const gate = await proposedActionFor(
+        page, serviceUrl, headers, threadId, sent.receipt.assistant_message_id, 'The open action gate',
+      );
       const thread: ThreadSummary = await getThread(page.request, serviceUrl, headers, threadId);
       expect(thread.latest_reply?.status, 'the completed reply alone would show no badge').toBe('complete');
 
@@ -1366,7 +1393,9 @@ test.describe('Service-owned action cancel after Allow refunds at most once @reg
       await openStylist(page);
       const sent = await sendBrowserMessage(page, agentOrigin, tryOnOutfitSentence(outfit), 'The cancellable turn');
       const threadId = sent.receipt.conversation_id;
-      const gate = await proposedActionFor(page, serviceUrl, headers, threadId, 'The cancellable action');
+      const gate = await proposedActionFor(
+        page, serviceUrl, headers, threadId, sent.receipt.assistant_message_id, 'The cancellable action',
+      );
 
       const allowed = await decideAction(page.request, serviceUrl, headers, gate.action.action_id, {
         approval_id: gate.action.approval_id,
