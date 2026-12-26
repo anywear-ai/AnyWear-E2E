@@ -80,8 +80,8 @@ scenario must satisfy.
 
 | Command | Owner and trigger | Actual effects and evidence |
 | --- | --- | --- |
-| `check` / `test:core` | E2E maintainers; the automatic Check entry (PR/main) and the gate preflight source preparation | Offline fixtures, temporary files/Git repositories, lint, typecheck and discovery; no credentials, cloud calls or deployed result |
-| `test:tool-regressions` | E2E operational-tool maintainers; the automatic Check entry's `tool-regressions` job on every PR/main | The retained SSE replica-attribution contract: mocked AWS/fetch and temporary files; no AWS/App credentials or live diagnostic proof |
+| `check` / `test:core` | E2E maintainers; the automatic Check entry (`pull_request` and `merge_group`) and the gate preflight source preparation | Offline fixtures, temporary files/Git repositories, lint, typecheck and discovery; no credentials, cloud calls or deployed result |
+| `test:tool-regressions` | E2E operational-tool maintainers; the automatic Check entry's `tool-regressions` job on every `pull_request` and `merge_group` event | The retained SSE replica-attribution contract: mocked AWS/fetch and temporary files; no AWS/App credentials or live diagnostic proof |
 | `test:deferred-sqs` | Repository maintainer under [#58](https://github.com/git-malu/AnyWear/issues/58); manual future-protocol review only | Two offline ARM/ACK/FIRE prototype files; no live transport, trusted AWS identity or receipt proof, and no #54 acceptance claim |
 | `test:smoke` | E2E maintainers; the `smoke` operation of the protected gate entry | Real login/dashboard/wardrobe navigation using a bounded worker identity and existing cleanup contract; diagnostic only |
 | `test:regression` / `test` | E2E maintainers; the `full` operation's protected Beta gate suite step, or explicit local investigation | The release-gating business scenarios, including identity creation and cleanup and external VLM/provider work; only this operation carries the release gate |
