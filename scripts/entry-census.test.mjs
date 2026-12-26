@@ -151,11 +151,12 @@ test('[c2] the deployable unit exposes exactly two entries: one automatic check 
   // check; the cost is recorded in the PR body for #163.
   //
   // #369: the trigger declaration is read as a mapping, not as a line layout. The entry declares
-  // exactly three automatic triggers, and the merge queue's serial re-test (#220) is one of them;
-  // each branch-gated trigger still filters on `main`.
-  assert.deepEqual(Object.keys(checkWorkflow.triggers).sort(), ['merge_group', 'pull_request', 'push'],
+  // exactly two automatic triggers, and the merge queue's serial re-test (#220) is one of them;
+  // each branch-gated trigger still filters on `main`. #541 removed the duplicate post-merge
+  // `push` trigger: the queue already tests the commit that lands.
+  assert.deepEqual(Object.keys(checkWorkflow.triggers).sort(), ['merge_group', 'pull_request'],
     'check.yml must declare exactly its automatic triggers');
-  for (const automaticTrigger of ['push', 'pull_request']) {
+  for (const automaticTrigger of ['pull_request', 'merge_group']) {
     assert.deepEqual(checkWorkflow.triggers[automaticTrigger].branches, ['main'],
       `${automaticTrigger} must still filter on main`);
   }
