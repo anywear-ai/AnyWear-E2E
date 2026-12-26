@@ -514,7 +514,7 @@ function useCheckpointChatAttempt(): void {
     const health = await assertAgentHealthy(page.request, serviceUrl);
     expect(health.chatProtocol, 'the Agent advertises durable-checkpoint-v1').toBe(CHAT_PROTOCOL);
     expect(health.schemaVersion, 'the Agent chat schema is v8').toBe(AGENT_SCHEMA_VERSION);
-    expect(health.minimumClientVersion, 'the Agent chat floor is the approved 28').toBe(CHAT_CLIENT_FLOOR);
+    expect(health.minimumClientVersion, 'health keeps the Service global compiled floor 27; chat floor 28 is the capabilities gate').toBe(SERVICE_FLOOR);
     await assertAgentReady(page.request, serviceUrl);
     const deployment = await readServiceDeployment(page.request, serviceUrl);
     expect(deployment.minimumClientVersion, 'the Service global compiled floor is the approved 27').toBe(SERVICE_FLOOR);
@@ -526,12 +526,13 @@ function useCheckpointChatAttempt(): void {
     if (!authorization) throw new Error('Sign-in did not capture the bearer session the agent reads require');
     if (!workerAccount.subject) throw new Error('Login did not capture the confirmed Cognito subject');
     await teardown.bindOwner(workerAccount.subject);
-    await resolveAndAdoptAgentClientVersionFloor(
+    const chatFloor = await resolveAndAdoptAgentClientVersionFloor(
       page.request,
       serviceUrl,
       authorization,
       requireEnvironment('E2E_CLIENT_URL'),
     );
+    expect(chatFloor, 'the enrolled capabilities advertise the Agent chat floor 28').toBe(CHAT_CLIENT_FLOOR);
   });
 
   test.afterEach(async ({ page }, testInfo) => {
@@ -635,8 +636,11 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
     expect(CLIENT_VERSION, 'the deployed Client compiled version is the approved 28').toBe(28);
 
     // `/chat/health` stays a public read without a Client-version floor and states the
-    // protocol, Agent schema 8 and the chat floor 28.
+    // protocol, Agent schema 8 and the existing health field `minimum_client_version`
+    // = Service global compiled floor 27. The Agent chat floor 28 is the capabilities
+    // gate read above (`/chat/capabilities`), never the health field.
     const health = await assertAgentHealthy(page.request, serviceUrl);
+    expect(health.minimumClientVersion, 'health minimum_client_version is the Service global floor 27').toBe(SERVICE_FLOOR);
 
     // The Agent authenticates before its handlers, so the floor refusal is proved with
     // this valid owner bearer. Both old Client 26 and pre-floor 27 are refused; 28 is admitted.
@@ -689,7 +693,8 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
     const chatHealthBody = await chatHealthAt26.json() as Record<string, unknown>;
     expect(chatHealthBody.chat_protocol).toBe(CHAT_PROTOCOL);
     expect(chatHealthBody.schema_version).toBe(AGENT_SCHEMA_VERSION);
-    expect(chatHealthBody.minimum_client_version).toBe(CHAT_CLIENT_FLOOR);
+    expect(chatHealthBody.minimum_client_version, 'chat health reports the Service floor 27, not the chat floor 28')
+      .toBe(SERVICE_FLOOR);
     expect(health.agentCommit).toMatch(/^[0-9a-f]{40}$/);
 
     // The sole bearer-only cleanup-receipt exemption: no Client-version header needed.
@@ -722,31 +727,11 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
       await expectFlatNotFound(response, `${method} ${path} is retired after #559`);
     }
 
-    // Recovery-A removes the Service `service_actions` surface; the old /chat/actions/**
-    // paths answer 404 at Client 28 (accepted by both the 27 Service and 28 Agent floors).
-    const retiredServiceActionPaths: readonly [string, string][] = [
-      ['POST', '/chat/actions'],
-      ['GET', `/chat/actions/${randomUUID()}`],
-      ['POST', `/chat/actions/${randomUUID()}/activate`],
-      ['POST', `/chat/actions/${randomUUID()}/decision`],
-      ['POST', `/chat/actions/${randomUUID()}/cancel`],
-      ['POST', '/chat/actions/retire-conversation'],
-      ['POST', '/chat/actions/open-summaries'],
-    ];
-    for (const [method, path] of retiredServiceActionPaths) {
-      const response = await page.request.fetch(`${agentOrigin}${path}`, {
-        method,
-        headers: {
-          Authorization: auth,
-          [CLIENT_VERSION_HEADER]: String(CHAT_CLIENT_FLOOR),
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        data: method === 'POST' ? '{}' : undefined,
-        timeout: AGENT_READ_TIMEOUT_MS,
-      });
-      expect(response.status(), `Service ${method} ${path} is removed after Recovery-A`).toBe(404);
-    }
+    // Service-side Recovery-A surface removal is NOT probed from E2E: the shared
+    // edge sends `/chat/*` to the Agent, so a `/chat/actions/**` answer here cannot
+    // prove the Service route is gone. The Service `service_actions` table / route
+    // removal and the zero-row Recovery-A evidence stay Service-owned tests.
+    productResult = 'passed';
   });
 });
 
@@ -888,6 +873,7 @@ test.describe('Checkpoint memory conversation history qualification @regression 
     });
     expect(foreignParent.status, 'a foreign accepted parent message is not found and never joins another thread').toBe(404);
     expect(foreignParent.body).toEqual({ error: 'not_found' });
+    productResult = 'passed';
   });
 });
 
@@ -1016,6 +1002,7 @@ test.describe('Checkpoint memory branch edit and reload qualification @regressio
     expect(readAgain.viewCheckpointId).toBe(final.viewCheckpointId);
     expect(readAgain.defaultHeadId).toBe(final.defaultHeadId);
     expect(readAgain.messages).toEqual(final.messages);
+    productResult = 'passed';
   });
 });
 
@@ -1147,6 +1134,7 @@ test.describe('Checkpoint memory reply request key qualification @regression @fu
     expect(originalAfterBranches.status).toBe(200);
     expect(originalAfterBranches.receipt.duplicate).toBe(true);
     expect(originalAfterBranches.receipt.reply_id).toBe(admitted.receipt.reply_id);
+    productResult = 'passed';
   });
 });
 
@@ -1247,6 +1235,7 @@ test.describe('Checkpoint memory Stop and retry qualification @regression @full-
     ));
     expect(siblings.map((message) => message.message_id).sort()).toEqual([replyId, retried.receipt.assistant_message_id].sort());
     expect(afterRetry.defaultHeadId).toBe(retried.receipt.assistant_message_id);
+    productResult = 'passed';
   });
 });
 
@@ -1351,6 +1340,7 @@ test.describe('Checkpoint memory conversation deletion qualification @regression
       agentURLOf(serviceUrl, `/threads/${conversationId}/history?limit=100`), { headers },
     );
     await expectFlatNotFound(historyAgain, 'history after a repeated delete');
+    productResult = 'passed';
   });
 });
 
@@ -1438,6 +1428,7 @@ test.describe('Checkpoint memory action Deny and concurrency qualification @regr
       const unknown = await markActionUnknown(page.request, serviceUrl, bearerHeaders(), racingConversation, racing.part.action_id, 'race_loser_was_allow');
       expect(unknown.state).toBe('unknown');
     }
+    productResult = 'passed';
   });
 });
 
@@ -1507,8 +1498,9 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     expect(allowFromUnknown.service_request).toEqual(allowed.service_request);
     expect((await listGenerations(page, serviceUrl, headers)).total, 'reload/branch/reconnect never auto-resend').toBe(baselineGenerations);
 
-    // The Client now makes the direct Service Allow call with its current in-memory
-    // bearer and the frozen body + ordinary Service key.
+    // The E2E executes the frozen direct Service request with the attempt's owner
+    // bearer (API-level Allow; the real Client Allow click is a separate candidate
+    // scenario) and the frozen body + ordinary Service key.
     const executed = await executeFrozenServiceRequest(page.request, serviceUrl, requireAuthorization(), allowed.service_request);
     expect(executed.status(), 'the existing Service endpoint accepts the frozen try-on request').toBe(202);
     const executedBody = await executed.json() as { generation_id?: unknown; outfit_id?: unknown };
@@ -1517,13 +1509,17 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     expect(executedBody.outfit_id).toBe(outfit.id);
     captured.push({ kind: 'outfit_generation', id: generationId });
 
-    // While Pending/Processing the existing DELETE stays terminal-only (409); there is
-    // no post-Allow cancel or status route on the Agent side.
+    // It is explicitly in flight right after acceptance, so the later active-Stop
+    // step observes a Pending/Processing effect across Stop (never a completed one).
     const generationNow = await getGeneration(page, serviceUrl, headers, generationId);
-    if (generationNow.status === 'Pending' || generationNow.status === 'Processing') {
-      const refusedDelete = await page.request.delete(`${serviceUrl}/vto/generations/${generationId}`, { headers });
-      expect(refusedDelete.status(), 'DELETE /vto/generations refuses a Pending/Processing generation').toBe(409);
-    }
+    expect(['Pending', 'Processing'], 'the accepted generation is in flight after the direct Service call')
+      .toContain(generationNow.status);
+
+    // While Pending/Processing the existing DELETE stays terminal-only (409). The
+    // retired `/chat/actions/**` caller paths answer 404 at the deployed edge; the
+    // Service's own route removal is Service-owned evidence, not claimed here.
+    const refusedDelete = await page.request.delete(`${serviceUrl}/vto/generations/${generationId}`, { headers });
+    expect(refusedDelete.status(), 'DELETE /vto/generations refuses a Pending/Processing generation').toBe(409);
     for (const retired of [
       `${serviceUrl}/chat/actions/${actionId}/cancel`,
       `${serviceUrl}/chat/actions/${actionId}/decision`,
@@ -1535,14 +1531,35 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
         data: retired.endsWith(`/${actionId}`) ? undefined : '{}',
         timeout: AGENT_READ_TIMEOUT_MS,
       });
-      expect(response.status(), `no post-Allow cancel/status route exists: ${retired}`).toBe(404);
+      expect(response.status(), `no post-Allow cancel/status caller path exists at the deployed edge: ${retired}`).toBe(404);
     }
 
-    // A reply Stop while a new reply is in flight does not cancel the accepted effect.
-    // The Allow reply itself is already terminal; this fresh root reply is stopped
-    // while active, and the Pending/Processing generation still completes below.
+    // Verified owner-bound acceptance records submitted with the effect id. This
+    // happens while the Allow card is still on the default branch: a new root or a
+    // fresh reply would change default_head and make the old card historical/read-only.
+    const submitted = await markActionSubmitted(
+      page.request, serviceUrl, bearerHeaders(), conversationId, actionId, generationId,
+    );
+    expect(submitted.state).toBe('submitted');
+    expect(submitted.effect_id).toBe(generationId);
+    expect(await actionStateIn(page, serviceUrl, conversationId, actionId)).toBe('submitted');
+
+    // submitted is terminal: allow/deny never reopen it (the card is still the default branch).
+    const allowAfterSubmit = await postCardTransition(page.request, serviceUrl, bearerHeaders(), conversationId, actionId, 'allow');
+    expect(allowAfterSubmit.status).toBe(409);
+    expect(allowAfterSubmit.error).toBe('action_conflict');
+    expect(allowAfterSubmit.conflictState).toBe('submitted');
+    const denyAfterSubmit = await postCardTransition(page.request, serviceUrl, bearerHeaders(), conversationId, actionId, 'deny');
+    expect(denyAfterSubmit.status).toBe(409);
+
+    // A reply Stop while a fresh reply is in flight does not cancel the accepted
+    // effect. The Allow reply itself is already terminal; the fresh root reply is
+    // stopped while active, and the Pending/Processing generation still completes.
     let stoppedActiveReply = false;
     for (let attempt = 0; attempt < 4 && !stoppedActiveReply; attempt += 1) {
+      const inFlightAtStop = await getGeneration(page, serviceUrl, headers, generationId);
+      expect(['Pending', 'Processing'], 'the accepted generation is still in flight at the active Stop attempt')
+        .toContain(inFlightAtStop.status);
       const afterAllowRoot = await postUserMessage(page.request, serviceUrl, bearerHeaders(), conversationId, {
         idempotencyKey: randomUUID(),
         parentId: null,
@@ -1563,23 +1580,7 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     }
     expect(stoppedActiveReply, 'an active reply was stopped while the accepted effect was in progress').toBe(true);
     const generationAfterStop = await getGeneration(page, serviceUrl, headers, generationId);
-    expect(generationAfterStop.id).toBe(generationId);
-
-    // Verified owner-bound acceptance records submitted with the effect id.
-    const submitted = await markActionSubmitted(
-      page.request, serviceUrl, bearerHeaders(), conversationId, actionId, generationId,
-    );
-    expect(submitted.state).toBe('submitted');
-    expect(submitted.effect_id).toBe(generationId);
-    expect(await actionStateIn(page, serviceUrl, conversationId, actionId)).toBe('submitted');
-
-    // submitted is terminal: allow/deny never reopen it.
-    const allowAfterSubmit = await postCardTransition(page.request, serviceUrl, bearerHeaders(), conversationId, actionId, 'allow');
-    expect(allowAfterSubmit.status).toBe(409);
-    expect(allowAfterSubmit.error).toBe('action_conflict');
-    expect(allowAfterSubmit.conflictState).toBe('submitted');
-    const denyAfterSubmit = await postCardTransition(page.request, serviceUrl, bearerHeaders(), conversationId, actionId, 'deny');
-    expect(denyAfterSubmit.status).toBe(409);
+    expect(generationAfterStop.id, 'the accepted generation is still present after the active-reply Stop').toBe(generationId);
 
     // The real worker completes the effect exactly once; one credit is spent and stands.
     await expect.poll(async () => {
@@ -1615,6 +1616,7 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     expect((await listGenerations(page, serviceUrl, headers)).total).toBe(baselineGenerations + 1);
     expect(await dailyCredits(page, serviceUrl, headers), 'the completed effect and its charge survive chat deletion')
       .toBe(baselineCredits - 1);
+    productResult = 'passed';
   });
 });
 
@@ -1684,6 +1686,7 @@ test.describe('Checkpoint memory Client runtime qualification @regression @full-
     const historyAtPhone = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), sent.receipt.conversation_id);
     expect(historyAtPhone.messages).toEqual(historyBeforeReload.messages);
     expect(historyAtPhone.viewCheckpointId).toBe(historyBeforeReload.viewCheckpointId);
+    productResult = 'passed';
   });
 });
 
@@ -1766,6 +1769,10 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     expect(allowReceipt.conversation_id).toBe(conversationId);
     expect(allowReceipt.state).toBe('allow_intent');
     expect(allowReceipt.service_request.path).toBe('/vto/generations');
+    // Capture the browser's CURRENT session bearer from its own Allow request
+    // (not the login-time token, which may have refreshed).
+    const browserBearer = allowResponse.request().headers().authorization;
+    expect(browserBearer, 'the browser Allow request carries its current in-memory owner bearer').toBeTruthy();
 
     const serviceResponse = await serviceResponseWait;
     expect(serviceResponse.status(), 'the Client calls the existing Service endpoint directly').toBe(202);
@@ -1780,8 +1787,8 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     );
     expect(sentHeaders['idempotency-key'], 'the browser sends the frozen ordinary Service Idempotency-Key')
       .toBe(frozenHeaderMap['idempotency-key']);
-    expect(sentHeaders.authorization, 'the browser sends its current in-memory owner bearer directly to Service')
-      .toBe(requireAuthorization());
+    expect(sentHeaders.authorization, 'the browser sends the same current in-memory owner bearer on its direct Service call as on its Agent Allow request')
+      .toBe(browserBearer);
 
     const serviceBody = await serviceResponse.json() as { generation_id?: unknown; outfit_id?: unknown };
     expect(typeof serviceBody.generation_id).toBe('string');
@@ -1814,5 +1821,6 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     expect(serviceAllowPosts, 'reload/reconnect never resends the accepted direct Service request').toBe(1);
     expect(await dailyCredits(page, serviceUrl, headers), 'no second charge on reload').toBe(baselineCredits - 1);
     expect((await listGenerations(page, serviceUrl, headers)).total, 'no second generation on reload').toBe(baselineGenerations + 1);
+    productResult = 'passed';
   });
 });

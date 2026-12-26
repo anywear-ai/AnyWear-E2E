@@ -181,8 +181,11 @@ export interface AgentHealth {
 }
 
 /**
- * Read the public `GET /chat/health` and require the checkpoint-memory tuple: the
- * protocol `durable-checkpoint-v1`, Agent schema 8 and the chat floor 28. The read
+ * Read the public `GET /chat/health` and require the checkpoint-memory declaration:
+ * the protocol `durable-checkpoint-v1`, Agent schema 8 and `minimum_client_version`
+ * equal to the existing Service global compiled floor 27 (the health field keeps the
+ * sealed `service_contract.client_version`, not the Agent chat floor). The Agent chat
+ * floor 28 is read from `GET /chat/capabilities` by the capabilities gate. The read
  * is an exempt infrastructure probe with no Client-version floor.
  */
 export async function assertAgentHealthy(

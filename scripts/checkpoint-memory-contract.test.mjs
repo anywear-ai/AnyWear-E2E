@@ -48,6 +48,7 @@ import {
   validateAgentChatSchema,
   validateAgentCheckpointHealth,
   validateCheckpointCapabilities,
+  validateCheckpointTupleDeclaration,
   validateCheckpointerDeclaration,
   validateCheckpointerRoleWaiver,
   validateMigratedMemoryMessages,
@@ -147,22 +148,65 @@ test('#559 capability JSON rejects the retired Option S members and any changed 
   );
 });
 
-test('#559 chat health and floor refuse old callers', () => {
-  const health = validateAgentCheckpointHealth({
-    minimum_client_version: 28, chat_protocol: 'durable-checkpoint-v1', schema_version: 8,
-  }, 'fixture');
-  assert.deepEqual(health, { minimumClientVersion: 28, chatProtocol: 'durable-checkpoint-v1', schemaVersion: 8 });
+test('#559 /chat/health keeps the Service floor 27 while /chat/capabilities gates the chat floor 28', () => {
+  // The existing health contract field is the sealed Service contract client_version
+  // (Service global compiled floor 27); it is NOT the Agent chat floor.
+  const healthBody = { minimum_client_version: 27, chat_protocol: 'durable-checkpoint-v1', schema_version: 8 };
+  const health = validateAgentCheckpointHealth(healthBody, 'fixture');
+  assert.deepEqual(health, { minimumClientVersion: 27, chatProtocol: 'durable-checkpoint-v1', schemaVersion: 8 });
+  assert.equal(health.minimumClientVersion, SERVICE_GLOBAL_FLOOR);
   assert.throws(
-    () => validateAgentCheckpointHealth({ minimum_client_version: 26, chat_protocol: 'durable-checkpoint-v1', schema_version: 8 }, 'fixture'),
+    () => validateAgentCheckpointHealth({ ...healthBody, minimum_client_version: 28 }, 'fixture'),
+    /Service global compiled floor 27.*chat floor 28 is advertised by \/chat\/capabilities/,
+  );
+  assert.throws(
+    () => validateAgentCheckpointHealth({ ...healthBody, minimum_client_version: 26 }, 'fixture'),
     /minimum_client_version/,
   );
   assert.throws(
-    () => validateAgentCheckpointHealth({ minimum_client_version: 28, chat_protocol: 'durable-messages-v1', schema_version: 8 }, 'fixture'),
+    () => validateAgentCheckpointHealth({ ...healthBody, chat_protocol: 'durable-messages-v1' }, 'fixture'),
     /chat_protocol/,
   );
   assert.throws(
-    () => validateAgentCheckpointHealth({ minimum_client_version: 28, chat_protocol: 'durable-checkpoint-v1', schema_version: 7 }, 'fixture'),
+    () => validateAgentCheckpointHealth({ ...healthBody, schema_version: 7 }, 'fixture'),
     /schema_version/,
+  );
+
+  // Pairing: health floor 27 + capabilities chat floor 28 is accepted; the chat
+  // floor is read from the capabilities gate, never from /chat/health.
+  assert.deepEqual(validateCheckpointTupleDeclaration(healthBody, CAPABILITIES, 'fixture'), {
+    serviceFloor: 27,
+    chatFloor: 28,
+    chatProtocol: 'durable-checkpoint-v1',
+    schemaVersion: 8,
+  });
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, { ...CAPABILITIES, min_client_version: 27 }, 'fixture'),
+    /min_client_version/,
+  );
+  const missingCheckpointMemory = { ...CAPABILITIES };
+  delete missingCheckpointMemory.checkpoint_memory;
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, missingCheckpointMemory, 'fixture'),
+    /not exactly/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, {
+      ...CAPABILITIES, checkpoint_memory: { version: 1, min_client_version: 27 },
+    }, 'fixture'),
+    /checkpoint_memory\.min_client_version/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration(healthBody, { ...CAPABILITIES, chat_protocol: 'durable-messages-v1' }, 'fixture'),
+    /chat_protocol/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration({ ...healthBody, schema_version: 7 }, CAPABILITIES, 'fixture'),
+    /schema_version/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration({ ...healthBody, minimum_client_version: 28 }, CAPABILITIES, 'fixture'),
+    /Service global compiled floor 27/,
   );
   assert.equal(clientMeetsAgentChatFloor(28), true);
   assert.equal(clientMeetsAgentChatFloor(27), false);

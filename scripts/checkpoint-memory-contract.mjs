@@ -220,17 +220,24 @@ export function clientMeetsAgentChatFloor(clientVersion) {
 export { AGENT_CHAT_FLOOR as CHECKPOINT_CHAT_FLOOR };
 
 /**
- * Validate the Agent's public `/chat/health` declaration: the chat floor 28, the
- * `durable-checkpoint-v1` protocol and Agent schema 8. The identity fields (`status`,
- * `agent_commit`, `agent_image_digest`, `service_contract`) are read by the deployed
- * wire parser.
+ * Validate the Agent's public `/chat/health` declaration.
+ *
+ * The existing health contract keeps `minimum_client_version` as the Service global
+ * compiled floor — the identity's sealed `service_contract.client_version`, 27 —
+ * NOT the Agent chat floor. The Agent chat floor 28 is advertised only through
+ * `GET /chat/capabilities` (`min_client_version: 28` and the `durable_checkpoint` /
+ * `checkpoint_memory` v1 gates at 28) and enforced on stateful `/chat/**` requests.
+ * `/chat/health` still adds `chat_protocol: durable-checkpoint-v1` and Agent
+ * `schema_version: 8`; the identity fields (`status`, `agent_commit`,
+ * `agent_image_digest`, `service_contract`) are read by the deployed wire parser.
  */
 export function validateAgentCheckpointHealth(body, where = 'GET /chat/health') {
   const value = assertObject(body, where);
   assertInteger(value.minimum_client_version, where, 'minimum_client_version', { min: 1 });
-  if (value.minimum_client_version !== AGENT_CHAT_FLOOR) {
+  if (value.minimum_client_version !== SERVICE_GLOBAL_FLOOR) {
     throw new Error(
-      `${where}: minimum_client_version is ${value.minimum_client_version}, expected the Agent chat floor ${AGENT_CHAT_FLOOR}`,
+      `${where}: minimum_client_version is ${value.minimum_client_version}, expected the Service global compiled floor `
+      + `${SERVICE_GLOBAL_FLOOR} (the existing health contract field; the Agent chat floor ${AGENT_CHAT_FLOOR} is advertised by /chat/capabilities, not here)`,
     );
   }
   if (value.chat_protocol !== CHECKPOINT_MEMORY_PROTOCOL) {
@@ -245,6 +252,24 @@ export function validateAgentCheckpointHealth(body, where = 'GET /chat/health') 
     minimumClientVersion: value.minimum_client_version,
     chatProtocol: CHECKPOINT_MEMORY_PROTOCOL,
     schemaVersion: value.schema_version,
+  };
+}
+
+/**
+ * The paired gating check: `/chat/health.minimum_client_version` is the Service
+ * global floor 27 while the Agent chat floor 28 comes from the enrolled
+ * `/chat/capabilities` JSON (protocol + both v1 capability gates at 28). A health
+ * value of 28 or a capability floor below 28, a missing capability member or the
+ * retired protocol refuses by name.
+ */
+export function validateCheckpointTupleDeclaration(health, capabilities, where = 'Agent checkpoint tuple declaration') {
+  const healthValue = validateAgentCheckpointHealth(health, `${where} /chat/health`);
+  const capabilityValue = validateCheckpointCapabilities(capabilities, `${where} /chat/capabilities`);
+  return {
+    serviceFloor: healthValue.minimumClientVersion,
+    chatFloor: capabilityValue.minClientVersion,
+    chatProtocol: capabilityValue.chatProtocol,
+    schemaVersion: healthValue.schemaVersion,
   };
 }
 

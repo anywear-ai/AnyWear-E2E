@@ -304,8 +304,12 @@ The live tuple is:
 - the Service at `E2E_SERVICE_URL`: `/health` with `status: 'ok'`, `service_commit`,
   `image_digest` and `minimum_client_version`;
 - the agent at `agent_url`: `/chat/health` with `agent_commit`, `agent_image_digest`,
-  `chat_protocol: 'durable-checkpoint-v1'`, Agent `schema_version: 8` and the chat
-  floor 28, when the dispatch named the agent triple. The chat surface is the #559
+  `chat_protocol: 'durable-checkpoint-v1'`, Agent `schema_version: 8` and the **existing**
+  health field `minimum_client_version` = the Service global compiled floor **27** (not the
+  Agent chat floor), when the dispatch named the agent triple. The Agent chat floor **28**
+  is advertised only by `GET /chat/capabilities` (`min_client_version: 28`;
+  `durable_checkpoint` v1 and `checkpoint_memory` v1 both at `min_client_version: 28`) and
+  enforced on stateful `/chat/**` requests. The chat surface is the #559
   checkpoint-memory one (ADR-0059: one conversation-scoped LangGraph thread owned by
   the official `agent_checkpoints` saver, the accepted manifest pointer and the slim
   R-b reply-attempt table). Service is the Recovery-A target schema 34 / journal 41
@@ -364,10 +368,13 @@ that says to sync the file. Every direct Service request in the deployed suite p
 that Service floor (27) in the `X-AnyWear-Client-Version` header; direct Agent requests
 present the chat floor 28 resolved from the capability. The
 `tests/rejection-contract.spec.ts` scenarios prove the Service floor 27 and the Agent
-`/chat/health` declaration (protocol, schema 8, floor 28) while preserving the bearer-only
-`GET /chat/deletions` exemption, and the first `tests/agent-chat.spec.ts` scenario proves
-the Agent's stateful chat floor with a valid owner bearer plus the removed
-`/chat/actions/**` and retired Agent surfaces.
+`/chat/health` declaration (protocol, schema 8, existing `minimum_client_version` 27)
+while preserving the bearer-only `GET /chat/deletions` exemption; the first
+`tests/agent-chat.spec.ts` scenario reads the Agent chat floor 28 from
+`/chat/capabilities`, proves the Agent's stateful chat floor with a valid owner bearer,
+and checks the retired AG-UI/run/tree Agent route paths answer 404 at the deployed edge.
+Service `/chat/actions/**` route removal is Service-owned evidence: the shared edge sends
+`/chat/*` to the Agent, so E2E does not claim a Service-direct route-removal probe.
 
 `AnyWear-Service`'s deploy chain verifies its own sealed artifact before deploying it; E2E
 independently verifies that the live Service commit resolves to an immutable

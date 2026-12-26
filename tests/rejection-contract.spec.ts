@@ -30,7 +30,6 @@ const CHAT_HEALTH_ROUTE = '/chat/health';
 const DELETION_RECEIPT_ROUTE = '/chat/deletions';
 
 const SERVICE_GLOBAL_FLOOR = 27;
-const AGENT_CHAT_FLOOR = 28;
 
 interface ServiceHealth {
   minimum_client_version?: unknown;
@@ -122,7 +121,7 @@ test.describe('Client version rejection contract @regression', () => {
     expect((await exempt.json() as ServiceHealth).minimum_client_version).toBe(floor);
   });
 
-  test('keeps Agent chat health public at the 28 chat floor while the deletion receipt read stays bearer-only', async ({ request }) => {
+  test('keeps Agent chat health public at the Service floor 27 while the deletion receipt read stays bearer-only', async ({ request }) => {
     const origin = requireServiceOrigin();
     const health = await request.get(serviceUrl(origin, EXEMPT_HEALTH_ROUTE));
     expect(health.status()).toBe(200);
@@ -134,7 +133,11 @@ test.describe('Client version rejection contract @regression', () => {
     expect(CLIENT_VERSION_HEADERS[CLIENT_VERSION_HEADER]).toBe(String(floor));
 
     // Agent /chat/health is a public infrastructure read without a version floor. It
-    // states the checkpoint-memory protocol, Agent schema 8 and the distinct chat floor 28.
+    // states the checkpoint-memory protocol, Agent schema 8 and the EXISTING health
+    // contract field minimum_client_version = the Service global compiled floor 27.
+    // The Agent chat floor 28 is advertised by the authenticated /chat/capabilities
+    // gate, never by this health field (proved with a valid owner bearer in
+    // tests/agent-chat.spec.ts).
     const healthHeaders: readonly Record<string, string>[] = [
       {}, { [CLIENT_VERSION_HEADER]: '26' }, { [CLIENT_VERSION_HEADER]: '28' },
     ];
@@ -144,7 +147,8 @@ test.describe('Client version rejection contract @regression', () => {
       const body = await chatHealth.json() as Record<string, unknown>;
       expect(body.chat_protocol).toBe('durable-checkpoint-v1');
       expect(body.schema_version).toBe(8);
-      expect(body.minimum_client_version).toBe(AGENT_CHAT_FLOOR);
+      expect(body.minimum_client_version, 'chat health keeps the Service global floor 27, not the chat floor 28')
+        .toBe(SERVICE_GLOBAL_FLOOR);
     }
 
     // The sole exemption: `GET /chat/deletions` is an owner-scoped, bearer-only cleanup

@@ -93,6 +93,9 @@ export type GenerationDeleteOutcome = 'refused_in_progress' | 'allowed_terminal_
 export function validateCheckpointCapabilities(body: unknown, where?: string): CheckpointCapabilities;
 export function clientMeetsAgentChatFloor(clientVersion: number): boolean;
 export function validateAgentCheckpointHealth(body: unknown, where?: string): AgentCheckpointHealth;
+export function validateCheckpointTupleDeclaration(
+  health: unknown, capabilities: unknown, where?: string,
+): { serviceFloor: number; chatFloor: number; chatProtocol: 'durable-checkpoint-v1'; schemaVersion: number };
 export function validateCheckpointerDeclaration(declaration: unknown, where?: string): Record<string, unknown>;
 export function validateCheckpointerRoleWaiver(declaration: unknown, where?: string): Record<string, unknown>;
 export function validateSaverReadiness(observation: unknown, where?: string): SaverReadiness;
