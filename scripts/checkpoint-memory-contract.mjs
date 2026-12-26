@@ -848,6 +848,13 @@ export const VTO_OUTCOME_POLL_INTERVAL_MS = 10_000;
 export const VTO_OUTCOME_STATUSES = Object.freeze(['Pending', 'Processing', 'Complete', 'Failed']);
 export const VTO_OUTCOME_TERMINAL_STATUSES = Object.freeze(['Complete', 'Failed']);
 
+/** Client projection phases; only complete/failed/not_found stop the ~10s visible poll. */
+export const VTO_OUTCOME_PHASES = Object.freeze([
+  'loading', 'pending', 'processing', 'complete', 'failed', 'unavailable', 'not_found',
+]);
+export const VTO_OUTCOME_TERMINAL_PHASES = Object.freeze(['complete', 'failed', 'not_found']);
+export const VTO_OUTCOME_RETRYABLE_PHASES = Object.freeze(['loading', 'pending', 'processing', 'unavailable']);
+
 /** Classify the existing Service generation GET status; an unknown value is never a terminal outcome. */
 export function classifyVtoOutcomeStatus(status) {
   if (status === 'Pending' || status === 'Processing') return 'in_progress';
@@ -861,17 +868,33 @@ export function isTerminalVtoOutcomeStatus(status) {
 }
 
 /**
- * The approved polling gate: a submitted VTO action with a non-null UUID effect_id
- * polls only while the document is visible and Service reports Pending/Processing.
- * Terminal, 404, unknown, hidden or unmounted states stop the loop.
+ * Map a Service status (or an unknown status) to the Client projection phase.
+ * An unknown status is temporary-unavailable and stays retryable — never Failed
+ * and never terminal. 404/deleted/foreign maps to the separate `not_found` stop.
  */
-export function shouldPollVtoOutcome({ kind, agentState, effectId, status, documentVisible }) {
+export function vtoOutcomePhaseForStatus(status) {
+  if (status === 'Pending') return 'pending';
+  if (status === 'Processing') return 'processing';
+  if (status === 'Complete') return 'complete';
+  if (status === 'Failed') return 'failed';
+  return 'unavailable';
+}
+
+/**
+ * The approved polling gate: a submitted VTO action with a non-null UUID effect_id
+ * polls about every 10s only while the document is visible and the projection phase
+ * is nonterminal. Terminal is only complete/failed; a 404/deleted/foreign read is
+ * `not_found` and stops; unknown status, timeout and 5xx are `unavailable` and are
+ * retried while visible. Hidden/unmounted states stop the loop.
+ */
+export function shouldPollVtoOutcome({ kind, agentState, effectId, phase, documentVisible }) {
   return kind === VTO_OUTCOME_ACTION_KIND
     && agentState === 'submitted'
     && typeof effectId === 'string'
     && UUID_PATTERN.test(effectId)
     && documentVisible === true
-    && (status === 'Pending' || status === 'Processing');
+    && VTO_OUTCOME_PHASES.includes(phase)
+    && !VTO_OUTCOME_TERMINAL_PHASES.includes(phase);
 }
 
 /**
@@ -920,6 +943,9 @@ export const VTO_OUTCOME_PROJECTION_RULES = Object.freeze({
   readTriggers: Object.freeze(['mount', 'reload', 'new_device', 'focus', 'reconnect']),
   pollIntervalMs: VTO_OUTCOME_POLL_INTERVAL_MS,
   pollOnlyWhileVisibleAndNonterminal: true,
+  terminalPhases: VTO_OUTCOME_TERMINAL_PHASES,
+  retryablePhases: VTO_OUTCOME_RETRYABLE_PHASES,
+  unknownStatusPhase: 'unavailable',
   stopOn: Object.freeze(['Complete', 'Failed', '404_deleted_foreign', 'hidden', 'unmounted']),
   complete: 'result_image_in_same_existing_card_memory_only_signed_url',
   failed: 'bounded_safe_error_no_refund_badge',

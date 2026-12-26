@@ -33,15 +33,19 @@ import {
   SERVICE_LAST_MIGRATION,
   SERVICE_SCHEMA_VERSION,
   V7_IMPORT_LIMITS,
+  VTO_OUTCOME_PHASES,
   VTO_OUTCOME_POLL_INTERVAL_MS,
   VTO_OUTCOME_PROJECTION_RULES,
+  VTO_OUTCOME_RETRYABLE_PHASES,
   VTO_OUTCOME_STATUSES,
+  VTO_OUTCOME_TERMINAL_PHASES,
   VTO_OUTCOME_TERMINAL_STATUSES,
   assertSingleActiveReply,
   classifyVtoOutcomeStatus,
   isTerminalVtoOutcomeStatus,
   shouldPollVtoOutcome,
   validatePublicActionEffectId,
+  vtoOutcomePhaseForStatus,
   classifyAllowReplay,
   classifyCardTransition,
   classifyGenerationDelete,
@@ -583,10 +587,15 @@ test('#559 VTO outcome-projection amendment: public action effect_id is UUID|nul
   );
 });
 
-test('#559 VTO outcome polling gate: visible + nonterminal only, shared read is Service-owned', () => {
+test('#559 VTO outcome polling gate: terminal is complete/failed only; 404 stops; unknown/timeout/5xx retry while visible', () => {
   assert.equal(VTO_OUTCOME_POLL_INTERVAL_MS, 10_000);
   assert.deepEqual([...VTO_OUTCOME_STATUSES], ['Pending', 'Processing', 'Complete', 'Failed']);
   assert.deepEqual([...VTO_OUTCOME_TERMINAL_STATUSES], ['Complete', 'Failed']);
+  assert.deepEqual([...VTO_OUTCOME_PHASES], [
+    'loading', 'pending', 'processing', 'complete', 'failed', 'unavailable', 'not_found',
+  ]);
+  assert.deepEqual([...VTO_OUTCOME_TERMINAL_PHASES], ['complete', 'failed', 'not_found']);
+  assert.deepEqual([...VTO_OUTCOME_RETRYABLE_PHASES], ['loading', 'pending', 'processing', 'unavailable']);
   assert.equal(classifyVtoOutcomeStatus('Pending'), 'in_progress');
   assert.equal(classifyVtoOutcomeStatus('Processing'), 'in_progress');
   assert.equal(classifyVtoOutcomeStatus('Complete'), 'complete');
@@ -596,14 +605,24 @@ test('#559 VTO outcome polling gate: visible + nonterminal only, shared read is 
   assert.equal(isTerminalVtoOutcomeStatus('Failed'), true);
   assert.equal(isTerminalVtoOutcomeStatus('Pending'), false);
   assert.equal(isTerminalVtoOutcomeStatus('Unknown'), false);
+  // Unknown status is temporary-unavailable (retryable), never Failed/terminal.
+  assert.equal(classifyVtoOutcomeStatus('Unknown'), 'unknown');
+  assert.equal(vtoOutcomePhaseForStatus('Pending'), 'pending');
+  assert.equal(vtoOutcomePhaseForStatus('Processing'), 'processing');
+  assert.equal(vtoOutcomePhaseForStatus('Complete'), 'complete');
+  assert.equal(vtoOutcomePhaseForStatus('Failed'), 'failed');
+  assert.equal(vtoOutcomePhaseForStatus('Unknown'), 'unavailable');
+  assert.equal(vtoOutcomePhaseForStatus('not-a-status'), 'unavailable');
+  assert.equal(vtoOutcomePhaseForStatus(undefined), 'unavailable');
 
   const submitted = {
-    kind: 'vto.start', agentState: 'submitted', effectId: GENERATION_ID, status: 'Processing', documentVisible: true,
+    kind: 'vto.start', agentState: 'submitted', effectId: GENERATION_ID, phase: 'processing', documentVisible: true,
   };
-  assert.equal(shouldPollVtoOutcome(submitted), true);
-  assert.equal(shouldPollVtoOutcome({ ...submitted, status: 'Pending' }), true);
-  for (const status of ['Complete', 'Failed', 'Unknown', 'not-a-status']) {
-    assert.equal(shouldPollVtoOutcome({ ...submitted, status }), false, status);
+  for (const phase of ['loading', 'pending', 'processing', 'unavailable']) {
+    assert.equal(shouldPollVtoOutcome({ ...submitted, phase }), true, phase);
+  }
+  for (const phase of ['complete', 'failed', 'not_found', 'unknown-phase', undefined]) {
+    assert.equal(shouldPollVtoOutcome({ ...submitted, phase }), false, String(phase));
   }
   assert.equal(shouldPollVtoOutcome({ ...submitted, documentVisible: false }), false);
   for (const agentState of ['open', 'declined', 'allow_intent', 'unknown']) {
@@ -618,6 +637,9 @@ test('#559 VTO outcome projection is read-time only: no outcome in Agent state, 
   assert.equal(VTO_OUTCOME_PROJECTION_RULES.readPath, '/vto/generations/{generation_id}');
   assert.equal(VTO_OUTCOME_PROJECTION_RULES.pollIntervalMs, 10_000);
   assert.equal(VTO_OUTCOME_PROJECTION_RULES.pollOnlyWhileVisibleAndNonterminal, true);
+  assert.deepEqual([...VTO_OUTCOME_PROJECTION_RULES.terminalPhases], ['complete', 'failed', 'not_found']);
+  assert.deepEqual([...VTO_OUTCOME_PROJECTION_RULES.retryablePhases], ['loading', 'pending', 'processing', 'unavailable']);
+  assert.equal(VTO_OUTCOME_PROJECTION_RULES.unknownStatusPhase, 'unavailable');
   assert.deepEqual([...VTO_OUTCOME_PROJECTION_RULES.readTriggers], ['mount', 'reload', 'new_device', 'focus', 'reconnect']);
   assert.equal(VTO_OUTCOME_PROJECTION_RULES.refundBadge, false);
   assert.equal(VTO_OUTCOME_PROJECTION_RULES.newAssistantMessage, false);

@@ -58,6 +58,7 @@ import {
   retryDeletion,
   stopReply,
   streamReply,
+  vtoOutcomeImageUrlOf,
   waitForActionPart,
   waitForReplyTerminal,
   withAgentClientVersion,
@@ -1862,10 +1863,19 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     expect(outcomeResponse.status()).toBe(200);
     const outcomeRead = parseVtoOutcomeRead(await outcomeResponse.json(), 'the existing VTO generation GET');
     expect(outcomeRead.status).toBe('Complete');
-    const expectedImageUrl = outcomeRead.urls?.display ?? outcomeRead.urls?.original ?? outcomeRead.url;
+    const expectedImageUrl = vtoOutcomeImageUrlOf(outcomeRead);
     expect(expectedImageUrl, 'Complete carries a fresh signed image URL').toBeTruthy();
-    expect(await resultImage.getAttribute('src'), 'the result image is painted from the fresh signed URL inside the same card')
-      .toBe(expectedImageUrl);
+    const renderedSrc = await resultImage.getAttribute('src');
+    expect(renderedSrc, 'the result image is painted from a fresh signed URL inside the same card').toBeTruthy();
+    // Service re-signs on every GET, so never compare signed query strings across
+    // two independent reads. Compare the stable image identity and object path;
+    // the counted page GETs and data-image-id below are the freshness evidence.
+    const renderedImageUrl = new URL(renderedSrc as string);
+    const oracleImageUrl = new URL(expectedImageUrl as string);
+    expect(renderedImageUrl.origin).toBe(oracleImageUrl.origin);
+    expect(renderedImageUrl.pathname, 'the result image uses the stable object path, not the signed query string')
+      .toBe(oracleImageUrl.pathname);
+    expect(renderedImageUrl.search.length, 'the rendered image URL is a signed URL').toBeGreaterThan(0);
     expect(await resultImage.getAttribute('data-image-id')).toBe(outcomeRead.imageId);
     expect(outcomeRead.imageId).toBe(finalGeneration.imageId);
     expect(await card.innerText(), 'the completed card shows no refund badge or claim').not.toMatch(/\brefund/i);

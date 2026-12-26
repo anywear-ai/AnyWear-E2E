@@ -131,10 +131,14 @@ export const VTO_OUTCOME_ACTION_KIND: 'vto.start';
 export const VTO_OUTCOME_POLL_INTERVAL_MS: 10000;
 export const VTO_OUTCOME_STATUSES: readonly ['Pending', 'Processing', 'Complete', 'Failed'];
 export const VTO_OUTCOME_TERMINAL_STATUSES: readonly ['Complete', 'Failed'];
+export const VTO_OUTCOME_PHASES: readonly ['loading', 'pending', 'processing', 'complete', 'failed', 'unavailable', 'not_found'];
+export const VTO_OUTCOME_TERMINAL_PHASES: readonly ['complete', 'failed', 'not_found'];
+export const VTO_OUTCOME_RETRYABLE_PHASES: readonly ['loading', 'pending', 'processing', 'unavailable'];
 export function classifyVtoOutcomeStatus(status: unknown): 'in_progress' | 'complete' | 'failed' | 'unknown';
 export function isTerminalVtoOutcomeStatus(status: unknown): boolean;
+export function vtoOutcomePhaseForStatus(status: unknown): 'pending' | 'processing' | 'complete' | 'failed' | 'unavailable';
 export function shouldPollVtoOutcome(input: {
-  kind: unknown; agentState: unknown; effectId: unknown; status: unknown; documentVisible: unknown;
+  kind: unknown; agentState: unknown; effectId: unknown; phase: unknown; documentVisible: unknown;
 }): boolean;
 export function validatePublicActionEffectId(action: unknown, where?: string): string | null;
 export const VTO_OUTCOME_PROJECTION_RULES: Readonly<Record<string, unknown>>;

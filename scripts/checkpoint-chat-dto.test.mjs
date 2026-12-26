@@ -13,6 +13,7 @@ import {
   parseReplyView,
   parseThreadSummary,
   parseVtoOutcomeRead,
+  vtoOutcomeImageUrlOf,
 } from '../tests/support/agent-chat.ts';
 
 // #559 offline tests for the HTTP DTO/SSE parser. The parser is the one place the
@@ -386,6 +387,23 @@ test('#559 VTO outcome read parses the existing owner-scoped Service GET shape',
   assert.throws(() => parseVtoOutcomeRead({ ...complete, imageId: 'not-a-uuid' }, 'fixture'), /imageId/);
   assert.throws(() => parseVtoOutcomeRead({ ...complete, rating: 9 }, 'fixture'), /rating/);
   assert.throws(() => parseVtoOutcomeRead({ ...complete, urls: { original: 7 } }, 'fixture'), /urls\.original/);
+
+  // Service allows nullable rendition entries; mirror the Client's
+  // `urls.display ?? urls.original ?? url` fallback with null/empty treated as absent.
+  const nullableUrls = parseVtoOutcomeRead({
+    ...complete, urls: { display: null, original: 'https://signed.example/result.png?signature=1', thumb: null },
+  }, 'fixture');
+  assert.deepEqual(nullableUrls.urls, { display: null, original: 'https://signed.example/result.png?signature=1', thumb: null });
+  assert.equal(vtoOutcomeImageUrlOf(nullableUrls), 'https://signed.example/result.png?signature=1');
+  assert.equal(vtoOutcomeImageUrlOf(parsed), 'https://signed.example/display.png');
+  const urlOnly = parseVtoOutcomeRead({
+    ...complete, urls: { display: null, original: null }, url: 'https://signed.example/download.png',
+  }, 'fixture');
+  assert.equal(vtoOutcomeImageUrlOf(urlOnly), 'https://signed.example/download.png');
+  const noImage = parseVtoOutcomeRead({
+    ...complete, urls: { display: '', original: null }, url: null,
+  }, 'fixture');
+  assert.equal(vtoOutcomeImageUrlOf(noImage), null);
 });
 
 test('#559 delete receipt and flat not-found readers match the published shapes', () => {

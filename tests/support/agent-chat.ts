@@ -890,11 +890,25 @@ export interface VtoOutcomeRead {
   readonly stateVersion: number;
   readonly imageId: string | null;
   readonly url: string | null;
-  readonly urls: Readonly<Record<string, string>> | null;
+  /** Service allows nullable rendition entries; the Client treats null/empty as absent. */
+  readonly urls: Readonly<Record<string, string | null>> | null;
   readonly errorMessage: string | null;
   readonly createdAt: string;
   readonly promptUsed: string | null;
   readonly rating: number | null;
+}
+
+/**
+ * Mirrors the Client's image-choice fallback (`urls.display ?? urls.original ?? url`),
+ * treating null and empty values as absent. The URL is memory-only; callers compare
+ * stable identity (image id / URL path) rather than signed query strings.
+ */
+export function vtoOutcomeImageUrlOf(outcome: VtoOutcomeRead): string | null {
+  const display = outcome.urls?.display;
+  if (typeof display === 'string' && display.length > 0) return display;
+  const original = outcome.urls?.original;
+  if (typeof original === 'string' && original.length > 0) return original;
+  return outcome.url !== null && outcome.url.length > 0 ? outcome.url : null;
 }
 
 export function parseVtoOutcomeRead(value: unknown, where: string): VtoOutcomeRead {
@@ -903,13 +917,18 @@ export function parseVtoOutcomeRead(value: unknown, where: string): VtoOutcomeRe
   if (status !== 'Pending' && status !== 'Processing' && status !== 'Complete' && status !== 'Failed') {
     throw new Error(`${where}: status is ${JSON.stringify(status)}; not one of the four Service VTO outcomes`);
   }
-  let urls: Readonly<Record<string, string>> | null = null;
+  let urls: Readonly<Record<string, string | null>> | null = null;
   if (raw.urls !== null) {
     const rawUrls = assertRecord(raw.urls, where, 'urls');
     for (const [name, url] of Object.entries(rawUrls)) {
-      if (typeof url !== 'string') throw new Error(`${where}: urls.${name} is not a string`);
+      if (url !== null && typeof url !== 'string') {
+        throw new Error(`${where}: urls.${name} is neither a string nor null`);
+      }
     }
-    urls = rawUrls as Record<string, string>;
+    urls = rawUrls as Record<string, string | null>;
+  }
+  if (raw.url !== null && typeof raw.url !== 'string') {
+    throw new Error(`${where}: url is neither a string nor null (${JSON.stringify(raw.url)})`);
   }
   const rating = raw.rating;
   if (rating !== null && (typeof rating !== 'number' || !Number.isInteger(rating) || rating < 0 || rating > 5)) {
@@ -920,7 +939,7 @@ export function parseVtoOutcomeRead(value: unknown, where: string): VtoOutcomeRe
     status,
     stateVersion: assertInteger(raw.state_version, where, 'state_version', 1),
     imageId: raw.imageId === null ? null : assertUuid(raw.imageId, where, 'imageId'),
-    url: raw.url === null ? null : assertString(raw.url, where, 'url'),
+    url: raw.url as string | null,
     urls,
     errorMessage: raw.error_message === null || raw.error_message === undefined
       ? null : assertString(raw.error_message, where, 'error_message'),
