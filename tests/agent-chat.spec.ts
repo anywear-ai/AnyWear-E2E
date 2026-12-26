@@ -145,8 +145,21 @@ interface Generation {
 }
 
 interface GenerationList {
+  /** GET /vto/generations list/history items carry their own `id` member. */
   generations: Generation[];
   total: number;
+}
+
+/**
+ * `GET /vto/generations/{generation_id}` answers the Service
+ * `VtoStatusResponseSchema`: its identity field is `generation_id`, NOT the list
+ * item's `id`. Keep this separate from the list `Generation` type.
+ */
+interface GenerationDetail {
+  generation_id: string;
+  status: string;
+  state_version: number;
+  imageId: string | null;
 }
 
 type ServiceJson = (criteria: { method: string; path?: string }) => ReturnType<typeof serviceResponseMatcher>;
@@ -202,10 +215,12 @@ async function getGeneration(
   serviceUrl: string,
   headers: Record<string, string>,
   generationId: string,
-): Promise<Generation> {
+): Promise<GenerationDetail> {
   const response = await page.request.get(`${serviceUrl}/vto/generations/${generationId}`, { headers });
   expect(response.status()).toBe(200);
-  return readServiceJson<Generation>(response);
+  const detail = await readServiceJson<GenerationDetail>(response);
+  expect(detail.generation_id, 'the generation detail read names the requested generation').toBe(generationId);
+  return detail;
 }
 
 interface TaggedGarment {
@@ -1580,7 +1595,9 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     }
     expect(stoppedActiveReply, 'an active reply was stopped while the accepted effect was in progress').toBe(true);
     const generationAfterStop = await getGeneration(page, serviceUrl, headers, generationId);
-    expect(generationAfterStop.id, 'the accepted generation is still present after the active-reply Stop').toBe(generationId);
+    expect(generationAfterStop.generation_id, 'the accepted generation is still present after the active-reply Stop').toBe(generationId);
+    expect(['Pending', 'Processing', 'Complete', 'Failed'], 'the post-Stop generation read is a known Service outcome')
+      .toContain(generationAfterStop.status);
 
     // The real worker completes the effect exactly once; one credit is spent and stands.
     await expect.poll(async () => {
