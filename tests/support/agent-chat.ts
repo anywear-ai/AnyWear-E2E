@@ -1573,23 +1573,62 @@ export async function waitForAction(
   return last;
 }
 
-/** Poll the thread's message tree until an assistant message carries an `action` part. */
+export interface CommittedActionPart {
+  readonly message: MessageView;
+  readonly part: ActionPart;
+}
+
+/**
+ * Select the first committed `action` part on exactly the expected assistant
+ * message. An action referenced by any older message is not a match: a new
+ * admission's assistant placeholder can be visible before its action part commits.
+ */
+export function committedActionPartForMessage(
+  messages: readonly MessageView[],
+  assistantMessageId: string,
+): CommittedActionPart | undefined {
+  const message = messages.find((candidate) => candidate.message_id === assistantMessageId);
+  if (message === undefined || message.role !== 'assistant') return undefined;
+  const part = actionPartsOf(message.parts)[0];
+  return part === undefined ? undefined : { message, part };
+}
+
+/**
+ * Poll the thread's message tree until exactly `assistantMessageId` carries a
+ * committed `action` part. Actions on other messages never satisfy the wait.
+ */
 export async function waitForActionPart(
   request: APIRequestContext,
   serviceUrl: string,
   headers: Record<string, string>,
   threadId: string,
+  assistantMessageId: string,
   wait: AgentWait,
-): Promise<{ readonly message: MessageView; readonly part: ActionPart }> {
+): Promise<CommittedActionPart> {
   let lastCount = 0;
+  let lastExpected = 'not read';
+  let lastActions: string[] = [];
   let lastError: string | undefined;
+  let found: CommittedActionPart | undefined;
   try {
     await expect.poll(async () => {
       try {
         const history = await readThreadMessages(request, serviceUrl, headers, threadId);
         lastCount = history.messages.length;
+        const expected = history.messages.find((message) => message.message_id === assistantMessageId);
+        if (expected === undefined) {
+          lastExpected = 'message not present yet';
+        } else {
+          const partTypes = expected.parts.map((part) => part.type);
+          lastExpected = `${expected.role} status ${expected.status} version ${expected.version} `
+            + `parts [${partTypes.length === 0 ? 'none' : partTypes.join(', ')}]`;
+        }
+        lastActions = history.messages.flatMap((message) => (
+          actionPartsOf(message.parts).map((part) => `${part.action_id} in ${message.message_id}`)
+        ));
+        found = committedActionPartForMessage(history.messages, assistantMessageId);
         lastError = undefined;
-        return history.messages.some((message) => actionPartsOf(message.parts).length > 0);
+        return found !== undefined;
       } catch (error) {
         lastError = messageOf(error);
         return false;
@@ -1597,17 +1636,18 @@ export async function waitForActionPart(
     }, { timeout: wait.timeout, intervals: wait.intervals ?? [500, 1_000, 2_000, 5_000] }).toBe(true);
   } catch {
     throw new AgentWaitFailure(
-      `${wait.description}: thread ${threadId} produced no committed action part within ${wait.timeout} ms `
-      + `(last observed ${lastCount} message(s)${lastError === undefined ? '' : `; last read failed: ${lastError}`})`,
+      `${wait.description}: thread ${threadId} expected assistant message ${assistantMessageId} did not commit `
+      + `an action part within ${wait.timeout} ms (last observed ${lastCount} message(s); expected message: ${lastExpected}; `
+      + `all committed action parts: ${lastActions.length === 0 ? 'none' : `[${lastActions.join(', ')}]`}`
+      + `${lastError === undefined ? '' : `; last read failed: ${lastError}`})`,
     );
   }
-  const history = await readThreadMessages(request, serviceUrl, headers, threadId);
-  for (let index = history.messages.length - 1; index >= 0; index -= 1) {
-    const message = history.messages[index];
-    const part = actionPartsOf(message.parts)[0];
-    if (part !== undefined) return { message, part };
+  if (found === undefined) {
+    throw new AgentWaitFailure(
+      `${wait.description}: thread ${threadId} expected assistant message ${assistantMessageId} exposed no action part after the wait`,
+    );
   }
-  throw new AgentWaitFailure(`${wait.description}: the action part disappeared after the wait`);
+  return found;
 }
 
 export function actionPartsOf(parts: readonly MessagePart[]): readonly ActionPart[] {

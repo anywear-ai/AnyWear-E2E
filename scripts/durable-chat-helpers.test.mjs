@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  actionPartsOf,
+  adoptAgentClientVersionFloorForOfflineTest,
+  committedActionPartForMessage,
   parseActionView,
   parseAgentCapabilities,
   parseDeleteThreadAnswer,
   parseReplyStream,
   parseThreadSummary,
+  waitForActionPart,
 } from '../tests/support/agent-chat.ts';
 
 // #554: the clean-room Option S chat helpers are structural readers of the published
@@ -170,4 +174,142 @@ test('ThreadSummary and the deletion receipt read their exact published shapes',
     ...deletion,
     cleanup: { state: 'waiting_retention', retryable: false, next_retry_at: null },
   }, 'fixture'), /cleanup.state/);
+});
+
+const THREAD_ID = 'thread-554-action-wait';
+const OLD_ASSISTANT_ID = 'old-declined-assistant';
+const NEW_ASSISTANT_ID = 'new-expected-assistant';
+const OLD_ACTION_PART = {
+  type: 'action',
+  action_id: 'old-declined-action',
+  approval_id: 'old-approval',
+  kind: 'vto.start',
+};
+const NEW_ACTION_PART = {
+  type: 'action',
+  action_id: 'new-proposed-action',
+  approval_id: 'new-approval',
+  kind: 'vto.start',
+};
+const OLD_USER_MESSAGE = {
+  message_id: 'old-user',
+  parent_id: null,
+  role: 'user',
+  status: 'complete',
+  parts: [{ type: 'text', text: 'Try the first outfit.' }],
+  version: 1,
+  reply_id: null,
+  created_at: '2026-12-26T00:00:00.000Z',
+  terminal_at: null,
+  error_code: null,
+};
+const OLD_ASSISTANT_MESSAGE = {
+  message_id: OLD_ASSISTANT_ID,
+  parent_id: OLD_USER_MESSAGE.message_id,
+  role: 'assistant',
+  status: 'complete',
+  parts: [{ type: 'text', text: 'Here is the first proposal.' }, OLD_ACTION_PART],
+  version: 2,
+  reply_id: 'old-reply',
+  created_at: '2026-12-26T00:00:01.000Z',
+  terminal_at: '2026-12-26T00:00:02.000Z',
+  error_code: null,
+};
+const NEW_USER_MESSAGE = {
+  message_id: 'new-user',
+  parent_id: OLD_ASSISTANT_ID,
+  role: 'user',
+  status: 'complete',
+  parts: [{ type: 'text', text: 'Try another outfit.' }],
+  version: 1,
+  reply_id: null,
+  created_at: '2026-12-26T00:00:03.000Z',
+  terminal_at: null,
+  error_code: null,
+};
+const NEW_ASSISTANT_WITHOUT_ACTION = {
+  message_id: NEW_ASSISTANT_ID,
+  parent_id: NEW_USER_MESSAGE.message_id,
+  role: 'assistant',
+  status: 'running',
+  parts: [{ type: 'text', text: 'Preparing the second proposal.' }],
+  version: 1,
+  reply_id: 'new-reply',
+  created_at: '2026-12-26T00:00:04.000Z',
+  terminal_at: null,
+  error_code: null,
+};
+const NEW_ASSISTANT_WITH_ACTION = {
+  ...NEW_ASSISTANT_WITHOUT_ACTION,
+  status: 'complete',
+  parts: [...NEW_ASSISTANT_WITHOUT_ACTION.parts, NEW_ACTION_PART],
+  version: 2,
+  terminal_at: '2026-12-26T00:00:05.000Z',
+};
+
+function historyBeforeExpectedAction() {
+  return [OLD_USER_MESSAGE, OLD_ASSISTANT_MESSAGE, NEW_USER_MESSAGE, NEW_ASSISTANT_WITHOUT_ACTION];
+}
+
+function historyWithExpectedAction() {
+  return [OLD_USER_MESSAGE, OLD_ASSISTANT_MESSAGE, NEW_USER_MESSAGE, NEW_ASSISTANT_WITH_ACTION];
+}
+
+test('#554 action-part selection is scoped to the expected assistant message, never a stale action', () => {
+  const before = historyBeforeExpectedAction();
+  assert.equal(actionPartsOf(before.find((message) => message.message_id === OLD_ASSISTANT_ID).parts).length, 1);
+  assert.equal(
+    before.some((message) => actionPartsOf(message.parts).length > 0),
+    true,
+    'the retired any-action predicate is already true from the old declined action',
+  );
+  assert.equal(
+    committedActionPartForMessage(before, NEW_ASSISTANT_ID),
+    undefined,
+    'the new assistant message exists without its action part yet, so the wait must remain pending',
+  );
+
+  const selected = committedActionPartForMessage(historyWithExpectedAction(), NEW_ASSISTANT_ID);
+  assert.equal(selected?.message.message_id, NEW_ASSISTANT_ID);
+  assert.equal(selected?.part.action_id, NEW_ACTION_PART.action_id);
+  assert.equal(selected?.part.approval_id, NEW_ACTION_PART.approval_id);
+  assert.notEqual(selected?.part.action_id, OLD_ACTION_PART.action_id);
+});
+
+test('#554 waitForActionPart polls past a stale action until the expected message commits its own', async () => {
+  adoptAgentClientVersionFloorForOfflineTest(26);
+  let reads = 0;
+  const request = {
+    async get() {
+      reads += 1;
+      // The first two histories contain only the old declined action. The new
+      // assistant placeholder is visible, but its action part arrives on read 3.
+      const messages = reads < 3 ? historyBeforeExpectedAction() : historyWithExpectedAction();
+      return {
+        status: () => 200,
+        async json() {
+          return {
+            thread_id: THREAD_ID,
+            snapshot_seq: String(reads),
+            default_head_id: NEW_ASSISTANT_ID,
+            messages,
+            next_cursor: null,
+          };
+        },
+      };
+    },
+  };
+
+  const found = await waitForActionPart(
+    request,
+    'https://service.anywear.test',
+    {},
+    THREAD_ID,
+    NEW_ASSISTANT_ID,
+    { timeout: 5_000, description: 'The #554 action-part race fixture', intervals: [1] },
+  );
+  assert.equal(found.message.message_id, NEW_ASSISTANT_ID);
+  assert.equal(found.part.action_id, NEW_ACTION_PART.action_id);
+  assert.equal(found.part.approval_id, NEW_ACTION_PART.approval_id);
+  assert.ok(reads >= 3, 'the waiter polled past the histories that had only the stale action');
 });
