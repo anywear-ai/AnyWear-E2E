@@ -7,8 +7,6 @@ name: Check
 # former path set. That cost is recorded in the PR body for #163.
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
   # The merge queue's serial re-test: the same checks run on the queue's temporary
