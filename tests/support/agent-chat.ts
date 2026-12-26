@@ -1,16 +1,19 @@
 import { expect } from '@playwright/test';
 import type { APIRequestContext, APIResponse } from '@playwright/test';
+import { createHash } from 'node:crypto';
 import { CLIENT_VERSION_HEADER } from './client-version.ts';
 
 /**
- * The deployed Stylist chat's durable-message and Service-action surface (ADR-0057,
- * Stylist Chat Clean-Room Option S contract).
+ * The deployed Stylist chat's durable-message and Agent-owned card surface
+ * (ADR-0058, Agent-Owned Action Cards Contract).
  *
- * The Agent owns one parent-linked message history and a bounded reply attempt per
- * admission. The Service owns every mutation as an owner-bound `service_actions` row;
- * the model only proposes one and the Client decides it with a direct Service call.
- * Nothing in this module imports Client, Service or Agent code: every helper reads the
- * published HTTP/SSE shapes structurally, exactly as the deployed Client does.
+ * The Agent owns one parent-linked message history, the bounded reply on the assistant
+ * message itself, and each immutable version-1 `action` part plus the chat-local
+ * `action_state` part beside it. There is no Service action row, route or approval ID.
+ * Allow calls the existing Service execution endpoint directly with a deterministic
+ * `chat-action:v1:` key; Deny only writes the Agent action-state route. Nothing in this
+ * module imports Client, Service or Agent code: every helper reads the published
+ * HTTP/SSE shapes structurally, exactly as the deployed Client does.
  *
  * The wire has no AG-UI events, run ids, event ids, replay cursor, event journal,
  * checkpointer, thread tree, approvals read or selection-revision route. Retired
@@ -19,17 +22,23 @@ import { CLIENT_VERSION_HEADER } from './client-version.ts';
 
 export const AGENT_CHAT_PREFIX = '/chat';
 
-/** The protocol string `GET /chat/health` reports after the Option S cutover. */
-export const DURABLE_CHAT_PROTOCOL = 'durable-messages-v1';
+/** The protocol string `GET /chat/health` reports after the v8 cutover. */
+export const DURABLE_CHAT_PROTOCOL = 'durable-messages-v2';
 
-/** The reviewed Client version and Agent/Service chat floor (contract: 25 -> 26). */
-export const CHAT_CLIENT_FLOOR = 26;
+/** The reviewed Client version and Agent/Service chat floor (contract: 26 -> 27). */
+export const CHAT_CLIENT_FLOOR = 27;
 
-/** The `chat` schema version the Option S cutover commits. */
-export const AGENT_CHAT_SCHEMA_VERSION = 7;
+/** The `chat` schema version the v8 cutover commits: exactly two chat tables. */
+export const AGENT_CHAT_SCHEMA_VERSION = 8;
 
-/** The Service migration that adds `service_actions` and the effect links. */
-export const SERVICE_ACTION_MIGRATION = '0041';
+/** The Service schema the no-DDL tuple targets (journal ends at 0040). */
+export const SERVICE_SCHEMA_VERSION = 34;
+
+/** The stable confirmation-key prefix; the key is this plus 64 lowercase hex. */
+export const CHAT_ACTION_KEY_PREFIX = 'chat-action:v1:';
+
+/** A chat-action key is 79 ASCII characters; every retry of one card reuses it. */
+export const CHAT_ACTION_KEY_LENGTH = 79;
 
 /** The closed assistant statuses of the durable-message contract. */
 export const ASSISTANT_STATUSES = [
@@ -40,15 +49,11 @@ export type AssistantStatus = (typeof ASSISTANT_STATUSES)[number];
 /** Assistant statuses that end a reply for good. */
 export const TERMINAL_REPLY_STATUSES = ['complete', 'failed', 'cancelled', 'expired'] as const;
 
-/** The closed Service action statuses. */
-export const ACTION_STATUSES = [
-  'registered', 'proposed', 'confirmed', 'processing', 'succeeded', 'failed',
-  'declined', 'expired', 'cancelled',
-] as const;
-export type ActionStatus = (typeof ACTION_STATUSES)[number];
-
-export const TERMINAL_ACTION_STATUSES = ['succeeded', 'failed', 'declined', 'expired', 'cancelled'] as const;
-export const OPEN_ACTION_STATUSES = ['registered', 'proposed'] as const;
+/** The two action kinds and the two chat-local decision states of the v1 card. */
+export const ACTION_KINDS = ['vto.start', 'wardrobe.add_item'] as const;
+export type ActionKind = (typeof ACTION_KINDS)[number];
+export const ACTION_STATES = ['declined', 'submitted'] as const;
+export type ActionState = (typeof ACTION_STATES)[number];
 
 // Bounds. Every wait is a convergence ceiling on platform behaviour, never a latency assertion.
 export const AGENT_HEALTH_TIMEOUT_MS = 15_000;
@@ -252,11 +257,13 @@ const CAPABILITY_KEYS = [
 ] as const;
 
 /**
- * Validate the exact Option S capability JSON.
+ * Validate the exact protocol-v2 capability JSON (contract §6).
  *
- * The retired Option A/B members (`native_thread_tree` and the old #528 edit/retry/
- * revision flags) must be absent, never merely false. Any extra member is a named
- * failure because the contract publishes one exact object.
+ * The retired v1 members (`native_thread_tree` and the old #528 edit/retry/revision
+ * flags) must be absent, never merely false. Any extra member is a named failure
+ * because the contract publishes one exact object. Version 1 is not accepted: the
+ * new Client treats a v1-only capability response as unavailable, never as the old
+ * protocol.
  */
 export function parseAgentCapabilities(body: unknown, where: string): AgentCapabilities {
   if (!isRecord(body)) throw new Error(`${where}: the capabilities body is not a JSON object`);
@@ -279,19 +286,38 @@ export function parseAgentCapabilities(body: unknown, where: string): AgentCapab
     version: assertInteger(durable.version, where, 'durable_messages.version', 1),
     minClientVersion: assertInteger(durable.min_client_version, where, 'durable_messages.min_client_version', 1),
   };
-  if (durableMessages.version !== 1) {
-    throw new Error(`${where}: durable_messages.version is ${durableMessages.version}, expected 1`);
+  if (durableMessages.version !== 2 || durableMessages.minClientVersion !== CHAT_CLIENT_FLOOR) {
+    throw new Error(
+      `${where}: durable_messages is ${JSON.stringify({ version: durableMessages.version, min_client_version: durableMessages.minClientVersion })}, `
+      + `expected the v2 member with min_client_version ${CHAT_CLIENT_FLOOR}`,
+    );
   }
   const conversationsRaw = assertRecord(body.conversations, where, 'conversations');
   const conversations = {
     version: assertInteger(conversationsRaw.version, where, 'conversations.version', 1),
     enabled: conversationsRaw.enabled === true,
   };
+  if (conversations.version !== 2 || conversations.enabled !== true) {
+    throw new Error(
+      `${where}: conversations is ${JSON.stringify(conversationsRaw)}, expected the enabled v2 member`,
+    );
+  }
   const selectionRaw = assertRecord(body.try_on_selection, where, 'try_on_selection');
   const tryOnSelection = {
     version: assertInteger(selectionRaw.version, where, 'try_on_selection.version', 1),
     minClientVersion: assertInteger(selectionRaw.min_client_version, where, 'try_on_selection.min_client_version', 1),
   };
+  if (tryOnSelection.version !== 2 || tryOnSelection.minClientVersion !== CHAT_CLIENT_FLOOR) {
+    throw new Error(
+      `${where}: try_on_selection is ${JSON.stringify({ version: tryOnSelection.version, min_client_version: tryOnSelection.minClientVersion })}, `
+      + `expected the v2 member with min_client_version ${CHAT_CLIENT_FLOOR}`,
+    );
+  }
+  if (minClientVersion !== CHAT_CLIENT_FLOOR) {
+    throw new Error(
+      `${where}: min_client_version is ${minClientVersion}, expected the exact reviewed floor ${CHAT_CLIENT_FLOOR}`,
+    );
+  }
   const imageInputRaw = assertRecord(body.image_input, where, 'image_input');
   if (typeof imageInputRaw.available !== 'boolean' || typeof imageInputRaw.vision_model_configured !== 'boolean'
     || !Array.isArray(imageInputRaw.types) || !imageInputRaw.types.every((type) => typeof type === 'string')) {
@@ -482,14 +508,64 @@ export interface TaskCardPart {
   readonly children: readonly unknown[];
 }
 
-export interface ActionPart {
-  readonly type: 'action';
-  readonly action_id: string;
-  readonly approval_id: string;
-  readonly kind: 'vto.start' | 'wardrobe.add_item';
+/** An owned wardrobe garment's frozen VTO display row. */
+export interface VtoSelectionItem {
+  readonly wearable_item_id: string;
+  readonly name: string;
+  readonly image_id: string | null;
 }
 
-export type MessagePart = TextPart | ImagePart | SelectionChoicePart | TaskCardPart | ActionPart;
+/** The frozen display snapshot of one v1 action part (contract §4). */
+export type ActionSelection =
+  | { readonly mode: 'outfit'; readonly outfit_id: string; readonly outfit_name: string }
+  | { readonly mode: 'items'; readonly items: readonly VtoSelectionItem[]; readonly count: number }
+  | { readonly source_image_id: string; readonly content_type: string; readonly byte_size: number };
+
+/** The immutable request body an Allow sends to the existing Service endpoint. */
+export type ActionRequest =
+  | { readonly outfit_id: string }
+  | { readonly wearable_item_ids: readonly string[] }
+  | { readonly source_image_id: string };
+
+/**
+ * The Agent-owned, immutable version-1 action part. There is no approval_id, no
+ * expiry, no countdown and no Service action status in it.
+ */
+export interface ActionPart {
+  readonly type: 'action';
+  readonly version: 1;
+  readonly action_id: string;
+  readonly kind: ActionKind;
+  readonly request: ActionRequest;
+  readonly selection: ActionSelection;
+  readonly credit_cost: number;
+  readonly created_at: string;
+}
+
+/**
+ * A delivered v7 `action` part has no `version`; it referenced a removed Service
+ * `service_actions` row. It is historical content only: never actionable, never
+ * sent to any endpoint and never eligible for an action-state write.
+ */
+export interface LegacyActionPart {
+  readonly type: 'action';
+  readonly legacy: true;
+  readonly action_id: string;
+  readonly kind: string;
+  readonly approval_id: string | null;
+}
+
+/** The chat-local decision part beside the immutable action part. */
+export interface ActionStatePart {
+  readonly type: 'action_state';
+  readonly version: 1;
+  readonly action_id: string;
+  readonly state: ActionState;
+  readonly effect_id: string | null;
+}
+
+export type MessagePart =
+  | TextPart | ImagePart | SelectionChoicePart | TaskCardPart | ActionPart | LegacyActionPart | ActionStatePart;
 export type UserMessagePart = TextPart | ImagePart | SelectionChoicePart;
 
 export interface MessageView {
@@ -499,14 +575,12 @@ export interface MessageView {
   readonly status: string;
   readonly parts: readonly MessagePart[];
   readonly version: number;
-  readonly reply_id: string | null;
   readonly created_at: string;
   readonly terminal_at: string | null;
   readonly error_code: string | null;
 }
 
 export interface ReplySummary {
-  readonly reply_id: string;
   readonly assistant_message_id: string;
   readonly status: string;
   readonly terminal: boolean;
@@ -524,17 +598,13 @@ export interface ThreadSummary {
 }
 
 export interface ReplyView {
-  readonly reply_id: string;
   readonly conversation_id: string;
   readonly message: MessageView;
-  readonly status: string;
-  readonly terminal: boolean;
 }
 
 export interface AdmissionReceipt {
   readonly conversation_id: string;
   readonly user_message_id: string | null;
-  readonly reply_id: string;
   readonly assistant_message_id: string;
   readonly duplicate: boolean;
 }
@@ -559,34 +629,196 @@ export interface DeleteThreadAnswer {
   readonly cleanup: DeletionCleanup;
 }
 
-export interface ActionRefund {
-  readonly amount: number;
-  readonly refunded_at: string;
+const LOWER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function assertLowerUuid(value: unknown, where: string, field: string): string {
+  if (typeof value !== 'string' || !LOWER_UUID.test(value)) {
+    throw new Error(`${where}: ${field} is not a lowercase UUID (${JSON.stringify(value)})`);
+  }
+  return value;
 }
 
-export interface ActionView {
-  readonly action_id: string;
-  readonly approval_id: string;
-  readonly kind: 'vto.start' | 'wardrobe.add_item';
-  readonly status: ActionStatus;
-  readonly gate_seq: number;
-  readonly selection: Record<string, unknown>;
-  readonly credit_cost: number;
-  readonly created_at: string;
-  readonly expires_at: string;
-  readonly decided_at: string | null;
-  readonly terminal_at: string | null;
-  readonly receipt: Record<string, unknown> | null;
-  readonly refund: ActionRefund | null;
-  readonly error_code: string | null;
+function assertExactKeys(record: Record<string, unknown>, expected: readonly string[], where: string, what: string): void {
+  const keys = Object.keys(record).sort();
+  const wanted = [...expected].sort();
+  if (keys.length !== wanted.length || keys.some((key, index) => key !== wanted[index])) {
+    throw new Error(
+      `${where}: ${what} carries the keys [${keys.join(', ')}], not exactly [${wanted.join(', ')}]`,
+    );
+  }
 }
 
-export interface ActionOpenSummary {
-  readonly conversation_id: string;
-  readonly action_id: string;
-  readonly approval_id: string;
-  readonly kind: string;
-  readonly expires_at: string;
+function parseActionRequest(value: unknown, kind: ActionKind, where: string): ActionRequest {
+  const raw = assertRecord(value, where, 'action.request');
+  if (kind === 'vto.start') {
+    if (Object.keys(raw).length === 1 && 'outfit_id' in raw) {
+      return { outfit_id: assertLowerUuid(raw.outfit_id, where, 'action.request.outfit_id') };
+    }
+    if (Object.keys(raw).length === 1 && 'wearable_item_ids' in raw) {
+      if (!Array.isArray(raw.wearable_item_ids)) {
+        throw new Error(`${where}: action.request.wearable_item_ids is not an array`);
+      }
+      if (raw.wearable_item_ids.length < 1 || raw.wearable_item_ids.length > 5) {
+        throw new Error(`${where}: action.request.wearable_item_ids has ${raw.wearable_item_ids.length} entries, expected 1-5`);
+      }
+      const ids = raw.wearable_item_ids.map((id, index) => (
+        assertLowerUuid(id, where, `action.request.wearable_item_ids[${index}]`)
+      ));
+      if (new Set(ids).size !== ids.length) {
+        throw new Error(`${where}: action.request.wearable_item_ids repeats a garment id`);
+      }
+      return { wearable_item_ids: ids };
+    }
+    throw new Error(
+      `${where}: a vto.start request must be exactly {"outfit_id"} or {"wearable_item_ids"} (got ${JSON.stringify(raw)})`,
+    );
+  }
+  assertExactKeys(raw, ['source_image_id'], where, 'a wardrobe.add_item request');
+  return { source_image_id: assertLowerUuid(raw.source_image_id, where, 'action.request.source_image_id') };
+}
+
+function parseActionSelection(
+  value: unknown,
+  kind: ActionKind,
+  request: ActionRequest,
+  where: string,
+): ActionSelection {
+  const raw = assertRecord(value, where, 'action.selection');
+  if (kind === 'vto.start') {
+    if (raw.mode === 'outfit') {
+      assertExactKeys(raw, ['mode', 'outfit_id', 'outfit_name'], where, 'a vto outfit selection');
+      const selection = {
+        mode: 'outfit' as const,
+        outfit_id: assertLowerUuid(raw.outfit_id, where, 'action.selection.outfit_id'),
+        outfit_name: assertString(raw.outfit_name, where, 'action.selection.outfit_name'),
+      };
+      if (!('outfit_id' in request) || request.outfit_id !== selection.outfit_id) {
+        throw new Error(`${where}: the vto outfit selection and request name different outfits`);
+      }
+      return selection;
+    }
+    if (raw.mode === 'items') {
+      assertExactKeys(raw, ['mode', 'items', 'count'], where, 'a vto items selection');
+      if (!Array.isArray(raw.items) || raw.items.length < 1 || raw.items.length > 5) {
+        throw new Error(`${where}: action.selection.items is not a 1-5 garment list`);
+      }
+      const items = raw.items.map((entry, index) => {
+        const item = assertRecord(entry, where, `action.selection.items[${index}]`);
+        assertExactKeys(item, ['wearable_item_id', 'name', 'image_id'], where, 'a vto selection item');
+        const imageId = item.image_id === null ? null : assertLowerUuid(item.image_id, where, `action.selection.items[${index}].image_id`);
+        return {
+          wearable_item_id: assertLowerUuid(item.wearable_item_id, where, `action.selection.items[${index}].wearable_item_id`),
+          name: assertString(item.name, where, `action.selection.items[${index}].name`),
+          image_id: imageId,
+        };
+      });
+      const count = assertInteger(raw.count, where, 'action.selection.count', 1);
+      if (count !== items.length) {
+        throw new Error(`${where}: action.selection.count is ${count} but ${items.length} items are frozen`);
+      }
+      if (!('wearable_item_ids' in request)) {
+        throw new Error(`${where}: an items selection has no matching wearable_item_ids request`);
+      }
+      const requested = request.wearable_item_ids;
+      if (requested.length !== items.length || requested.some((id, index) => id !== items[index].wearable_item_id)) {
+        throw new Error(`${where}: the vto items selection and request name different ordered garment ids`);
+      }
+      return { mode: 'items', items, count };
+    }
+    throw new Error(`${where}: action.selection.mode is ${JSON.stringify(raw.mode)}, expected outfit or items`);
+  }
+  assertExactKeys(raw, ['source_image_id', 'content_type', 'byte_size'], where, 'a wardrobe selection');
+  const selection = {
+    source_image_id: assertLowerUuid(raw.source_image_id, where, 'action.selection.source_image_id'),
+    content_type: assertString(raw.content_type, where, 'action.selection.content_type'),
+    byte_size: assertInteger(raw.byte_size, where, 'action.selection.byte_size', 1),
+  };
+  if (!('source_image_id' in request) || request.source_image_id !== selection.source_image_id) {
+    throw new Error(`${where}: the wardrobe selection and request name different source images`);
+  }
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(selection.content_type)) {
+    throw new Error(`${where}: action.selection.content_type is ${JSON.stringify(selection.content_type)}`);
+  }
+  return selection;
+}
+
+/**
+ * Parse one version-1 Agent action part. The exact field set is asserted: a stray
+ * `approval_id`, `expires_at` or other old Service-action member is a contract
+ * failure, not a tolerated extra.
+ */
+export function parseActionPart(value: unknown, where: string): ActionPart {
+  const raw = assertRecord(value, where, 'action part');
+  assertExactKeys(
+    raw,
+    ['type', 'version', 'action_id', 'kind', 'request', 'selection', 'credit_cost', 'created_at'],
+    where,
+    'a v1 action part',
+  );
+  if (raw.version !== 1) throw new Error(`${where}: action.version is ${JSON.stringify(raw.version)}, expected 1`);
+  if (!(ACTION_KINDS as readonly string[]).includes(String(raw.kind))) {
+    throw new Error(`${where}: action.kind is ${JSON.stringify(raw.kind)}`);
+  }
+  const kind = raw.kind as ActionKind;
+  const request = parseActionRequest(raw.request, kind, where);
+  const selection = parseActionSelection(raw.selection, kind, request, where);
+  const creditCost = assertInteger(raw.credit_cost, where, 'action.credit_cost', 0);
+  const expectedCost = kind === 'vto.start' ? 1 : 0;
+  if (creditCost !== expectedCost) {
+    throw new Error(`${where}: action.credit_cost is ${creditCost} for ${kind}, expected ${expectedCost}`);
+  }
+  return {
+    type: 'action',
+    version: 1,
+    action_id: assertLowerUuid(raw.action_id, where, 'action.action_id'),
+    kind,
+    request,
+    selection,
+    credit_cost: creditCost,
+    created_at: assertString(raw.created_at, where, 'action.created_at'),
+  };
+}
+
+/** Parse one chat-local action_state part; declined always has a null effect_id. */
+export function parseActionStatePart(value: unknown, where: string): ActionStatePart {
+  const raw = assertRecord(value, where, 'action_state part');
+  assertExactKeys(
+    raw,
+    ['type', 'version', 'action_id', 'state', 'effect_id'],
+    where,
+    'an action_state part',
+  );
+  if (raw.version !== 1) throw new Error(`${where}: action_state.version is ${JSON.stringify(raw.version)}, expected 1`);
+  if (!(ACTION_STATES as readonly string[]).includes(String(raw.state))) {
+    throw new Error(`${where}: action_state.state is ${JSON.stringify(raw.state)}`);
+  }
+  const state = raw.state as ActionState;
+  let effectId: string | null;
+  if (state === 'declined') {
+    if (raw.effect_id !== null) {
+      throw new Error(`${where}: a declined action_state must carry effect_id null (${JSON.stringify(raw.effect_id)})`);
+    }
+    effectId = null;
+  } else {
+    effectId = assertLowerUuid(raw.effect_id, where, 'action_state.effect_id');
+  }
+  return {
+    type: 'action_state',
+    version: 1,
+    action_id: assertLowerUuid(raw.action_id, where, 'action_state.action_id'),
+    state,
+    effect_id: effectId,
+  };
+}
+
+function parseLegacyActionPart(raw: Record<string, unknown>, where: string): LegacyActionPart {
+  return {
+    type: 'action',
+    legacy: true,
+    action_id: assertString(raw.action_id, where, 'legacy action.action_id'),
+    kind: typeof raw.kind === 'string' ? raw.kind : 'unknown',
+    approval_id: typeof raw.approval_id === 'string' ? raw.approval_id : null,
+  };
 }
 
 function parsePart(value: unknown, where: string): MessagePart {
@@ -625,15 +857,16 @@ function parsePart(value: unknown, where: string): MessagePart {
         children: Array.isArray(value.children) ? value.children : [],
       };
     case 'action':
-      if (value.kind !== 'vto.start' && value.kind !== 'wardrobe.add_item') {
-        throw new Error(`${where}: action.kind is ${JSON.stringify(value.kind)}`);
+      // A part without `version` is the delivered v7 reference to a removed
+      // Service-owned action row. It stays historical/unavailable and is never
+      // actionable or written through the v1 action-state route.
+      if (value.version === undefined) return parseLegacyActionPart(value, where);
+      if (value.version !== 1) {
+        throw new Error(`${where}: action.version is ${JSON.stringify(value.version)}, expected 1 or absent (legacy v7)`);
       }
-      return {
-        type: 'action',
-        action_id: assertString(value.action_id, where, 'action.action_id'),
-        approval_id: assertString(value.approval_id, where, 'action.approval_id'),
-        kind: value.kind,
-      };
+      return parseActionPart(value, `${where} action`);
+    case 'action_state':
+      return parseActionStatePart(value, `${where} action_state`);
     default:
       throw new Error(`${where}: unknown message part type ${JSON.stringify(value.type)}`);
   }
@@ -654,6 +887,9 @@ export function parseMessageView(value: unknown, where: string): MessageView {
   }
   const partsRaw = raw.parts;
   if (!Array.isArray(partsRaw)) throw new Error(`${where}: message.parts is not an array`);
+  if ('reply_id' in raw) {
+    throw new Error(`${where}: MessageView still carries the removed reply_id (the reply id is the assistant message_id)`);
+  }
   return {
     message_id: assertString(raw.message_id, where, 'message.message_id'),
     parent_id: assertNullableString(raw.parent_id, where, 'message.parent_id'),
@@ -661,7 +897,6 @@ export function parseMessageView(value: unknown, where: string): MessageView {
     status,
     parts: partsRaw.map((part, index) => parsePart(part, `${where} part ${index}`)),
     version: assertInteger(raw.version, where, 'message.version', 1),
-    reply_id: assertNullableString(raw.reply_id, where, 'message.reply_id'),
     created_at: assertString(raw.created_at, where, 'message.created_at'),
     terminal_at: assertNullableString(raw.terminal_at, where, 'message.terminal_at'),
     error_code: assertNullableString(raw.error_code, where, 'message.error_code'),
@@ -670,13 +905,13 @@ export function parseMessageView(value: unknown, where: string): MessageView {
 
 export function parseReplyView(value: unknown, where: string): ReplyView {
   const raw = assertRecord(value, where, 'ReplyView');
+  if ('reply_id' in raw || 'status' in raw || 'terminal' in raw) {
+    throw new Error(`${where}: ReplyView is exactly {conversation_id,message}; the duplicate reply/status members are removed`);
+  }
   const message = parseMessageView(raw.message, `${where} message`);
   return {
-    reply_id: assertString(raw.reply_id, where, 'reply_id'),
     conversation_id: assertString(raw.conversation_id, where, 'conversation_id'),
     message,
-    status: message.status,
-    terminal: isReplyTerminal(message.status),
   };
 }
 
@@ -686,10 +921,10 @@ export function isReplyTerminal(status: string): boolean {
 
 export function parseAdmissionReceipt(value: unknown, where: string): AdmissionReceipt {
   const raw = assertRecord(value, where, 'AdmissionReceipt');
+  if ('reply_id' in raw) throw new Error(`${where}: AdmissionReceipt still carries the removed reply_id`);
   return {
     conversation_id: assertString(raw.conversation_id, where, 'conversation_id'),
     user_message_id: assertNullableString(raw.user_message_id, where, 'user_message_id'),
-    reply_id: assertString(raw.reply_id, where, 'reply_id'),
     assistant_message_id: assertString(raw.assistant_message_id, where, 'assistant_message_id'),
     duplicate: raw.duplicate === true,
   };
@@ -700,8 +935,8 @@ export function parseThreadSummary(value: unknown, where: string): ThreadSummary
   let latestReply: ReplySummary | null = null;
   if (raw.latest_reply !== null && raw.latest_reply !== undefined) {
     const reply = assertRecord(raw.latest_reply, where, 'latest_reply');
+    if ('reply_id' in reply) throw new Error(`${where}: latest_reply still carries the removed reply_id`);
     latestReply = {
-      reply_id: assertString(reply.reply_id, where, 'latest_reply.reply_id'),
       assistant_message_id: assertString(reply.assistant_message_id, where, 'latest_reply.assistant_message_id'),
       status: assertString(reply.status, where, 'latest_reply.status'),
       terminal: reply.terminal === true,
@@ -753,43 +988,6 @@ export function parseDeleteThreadAnswer(value: unknown, where: string): DeleteTh
     deleted_at: assertString(raw.deleted_at, where, 'deleted_at'),
     outcome: raw.outcome,
     cleanup: parseDeletionCleanup(raw.cleanup, `${where} cleanup`),
-  };
-}
-
-export function parseActionView(value: unknown, where: string): ActionView {
-  const raw = assertRecord(value, where, 'ActionView');
-  if (!(ACTION_STATUSES as readonly string[]).includes(String(raw.status))) {
-    throw new Error(`${where}: action status ${JSON.stringify(raw.status)} is not published`);
-  }
-  if (raw.kind !== 'vto.start' && raw.kind !== 'wardrobe.add_item') {
-    throw new Error(`${where}: action kind ${JSON.stringify(raw.kind)} is not published`);
-  }
-  let refund: ActionRefund | null = null;
-  if (raw.refund !== null && raw.refund !== undefined) {
-    const refundRaw = assertRecord(raw.refund, where, 'refund');
-    refund = {
-      amount: assertInteger(refundRaw.amount, where, 'refund.amount', 0),
-      refunded_at: assertString(refundRaw.refunded_at, where, 'refund.refunded_at'),
-    };
-  }
-  if (raw.receipt !== null && raw.receipt !== undefined && !isRecord(raw.receipt)) {
-    throw new Error(`${where}: receipt is neither null nor an object`);
-  }
-  return {
-    action_id: assertString(raw.action_id, where, 'action_id'),
-    approval_id: assertString(raw.approval_id, where, 'approval_id'),
-    kind: raw.kind,
-    status: raw.status as ActionStatus,
-    gate_seq: assertInteger(raw.gate_seq, where, 'gate_seq', 1),
-    selection: assertRecord(raw.selection, where, 'selection'),
-    credit_cost: assertInteger(raw.credit_cost, where, 'credit_cost', 0),
-    created_at: assertString(raw.created_at, where, 'created_at'),
-    expires_at: assertString(raw.expires_at, where, 'expires_at'),
-    decided_at: assertNullableString(raw.decided_at, where, 'decided_at'),
-    terminal_at: assertNullableString(raw.terminal_at, where, 'terminal_at'),
-    receipt: (raw.receipt ?? null) as Record<string, unknown> | null,
-    refund,
-    error_code: assertNullableString(raw.error_code, where, 'error_code'),
   };
 }
 
@@ -1059,7 +1257,8 @@ export async function getReply(
 /** One parsed `event:`/`data:` frame of the reply SSE stream. */
 export interface ReplyStreamEvent {
   readonly event: string;
-  readonly view: ReplyView;
+  /** v8 SSE `data:` is the bare MessageView (contract §3); there is no ReplyView wrapper. */
+  readonly view: MessageView;
 }
 
 export interface ReplyStream {
@@ -1070,9 +1269,10 @@ export interface ReplyStream {
 /**
  * Parse a `GET /chat/replies/{replyId}/stream` body.
  *
- * The contract's stream is full snapshots: `snapshot` at connect, `update` for a
- * newer version and `done` as the terminal snapshot; a reply that is already terminal
- * sends one `done`. There is no `id`/`retry` field and no `[DONE]` sentinel.
+ * The contract's stream is full MessageView snapshots: `snapshot` at connect,
+ * `update` for a newer version and `done` as the terminal snapshot; a reply that is
+ * already terminal sends one `done`. There is no `id`/`retry` field, no ReplyView
+ * wrapper and no `[DONE]` sentinel.
  */
 export function parseReplyStream(body: string, where: string): ReplyStream {
   const events: ReplyStreamEvent[] = [];
@@ -1097,7 +1297,7 @@ export function parseReplyStream(body: string, where: string): ReplyStream {
     } catch (error) {
       throw new Error(`${where}: the ${frameEvent} event data is not JSON (${messageOf(error)})`, { cause: error });
     }
-    events.push({ event: frameEvent, view: parseReplyView(parsed, `${where} ${frameEvent} event`) });
+    events.push({ event: frameEvent, view: parseMessageView(parsed, `${where} ${frameEvent} event`) });
     frameEvent = undefined;
     dataLines = [];
   };
@@ -1152,7 +1352,7 @@ export async function streamReply(
   if (stream.events.length === 0) throw new Error(`GET ${url} sent no snapshot/update/done event`);
   const last = stream.events[stream.events.length - 1];
   if (last.event !== 'done') throw new Error(`GET ${url} did not end with a done event (last was ${last.event})`);
-  if (last.view.terminal !== true) throw new Error(`GET ${url} done event carries a non-terminal ReplyView`);
+  if (!isReplyTerminal(last.view.status)) throw new Error(`GET ${url} done event carries a non-terminal MessageView`);
   return stream;
 }
 
@@ -1262,7 +1462,7 @@ export async function openLiveReplyStream(
     if (!predicate(events)) {
       throw new AgentWaitFailure(
         `${waitDescription}: the live reply stream did not reach the expected state within ${timeoutMs} ms `
-        + `(observed [${events.map((entry) => `${entry.event}@v${entry.view.message.version}`).join(', ')}])`,
+        + `(observed [${events.map((entry) => `${entry.event}@v${entry.view.version}`).join(', ')}])`,
       );
     }
   };
@@ -1355,138 +1555,267 @@ export async function retryDeletion(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Service-owned actions.
+// Chat-local action state, the deterministic stable key and the existing Service endpoints.
 // ---------------------------------------------------------------------------------------------
 
-export interface ActionAnswer {
+export interface ChatActionIdentity {
+  readonly conversationId: string;
+  readonly assistantMessageId: string;
+  readonly actionId: string;
+  readonly kind: ActionKind;
+}
+
+/**
+ * Derive the one stable confirmation key of a version-1 card (contract §4):
+ * `"chat-action:v1:" + lowercase_hex(SHA-256(UTF8(conversation_id + "\n" +
+ * assistant_message_id + "\n" + action_id + "\n" + kind)))`. It is 79 ASCII
+ * characters and is recomputed after reload from the durable IDs; every retry of
+ * that card uses the same key and never a random retry key or an expiry token.
+ */
+export function chatActionConfirmationKey(identity: ChatActionIdentity): string {
+  for (const [field, value] of [
+    ['conversationId', identity.conversationId],
+    ['assistantMessageId', identity.assistantMessageId],
+    ['actionId', identity.actionId],
+  ] as const) {
+    if (typeof value !== 'string' || value.length === 0 || value.includes('\n')) {
+      throw new Error(`The stable confirmation key needs a non-empty single-line ${field} (${JSON.stringify(value)})`);
+    }
+  }
+  if (!(ACTION_KINDS as readonly string[]).includes(identity.kind)) {
+    throw new Error(`The stable confirmation key needs a published action kind (${JSON.stringify(identity.kind)})`);
+  }
+  const digest = createHash('sha256')
+    .update(`${identity.conversationId}\n${identity.assistantMessageId}\n${identity.actionId}\n${identity.kind}`, 'utf8')
+    .digest('hex');
+  const key = `${CHAT_ACTION_KEY_PREFIX}${digest}`;
+  if (key.length !== CHAT_ACTION_KEY_LENGTH) {
+    throw new Error(`The stable confirmation key is ${key.length} characters, expected ${CHAT_ACTION_KEY_LENGTH}`);
+  }
+  return key;
+}
+
+/** The confirmation key of one committed v1 action part on its assistant message. */
+export function chatActionConfirmationKeyOf(
+  conversationId: string,
+  message: MessageView,
+  part: ActionPart,
+): string {
+  return chatActionConfirmationKey({
+    conversationId,
+    assistantMessageId: message.message_id,
+    actionId: part.action_id,
+    kind: part.kind,
+  });
+}
+
+const CHAT_ACTION_KEY = /^chat-action:v1:[0-9a-f]{64}$/;
+
+export function isChatActionConfirmationKey(value: string): boolean {
+  return CHAT_ACTION_KEY.test(value);
+}
+
+export interface ActionStateAnswer {
   readonly status: number;
   readonly body: unknown;
+  readonly message: MessageView | undefined;
 }
 
-function serviceHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, Accept: 'application/json' };
-}
-
-export async function getAction(
+/**
+ * POST `.../action-state` on the Agent: body `{action_id,state,effect_id}`. It is
+ * chat-local only and never starts a model reply or calls Service. A 200 returns
+ * the updated MessageView; a conflicting transition is 409 action_state_conflict.
+ */
+export async function postActionState(
   request: APIRequestContext,
   serviceUrl: string,
   headers: Record<string, string>,
-  actionId: string,
-): Promise<ActionView> {
-  const url = `${serviceUrl}/chat/actions/${encodeURIComponent(actionId)}`;
-  const response = await request.get(url, { headers: serviceHeaders(headers), timeout: AGENT_READ_TIMEOUT_MS });
-  if (response.status() !== 200) throw new Error(`GET ${url} answered HTTP ${response.status()}`);
-  return parseActionView(await jsonBody(response), `GET ${url}`);
-}
-
-export async function postChatAction(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  body: Record<string, unknown>,
-): Promise<ActionAnswer> {
-  const response = await request.post(`${serviceUrl}/chat/actions`, {
-    headers: { ...serviceHeaders(headers), 'Content-Type': 'application/json' },
-    data: JSON.stringify(body),
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  return { status: response.status(), body: await jsonBody(response) };
-}
-
-export async function activateChatAction(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  actionId: string,
-  body: { readonly approval_id: string; readonly source_message_id: string },
-): Promise<ActionAnswer> {
-  const response = await request.post(`${serviceUrl}/chat/actions/${encodeURIComponent(actionId)}/activate`, {
-    headers: { ...serviceHeaders(headers), 'Content-Type': 'application/json' },
-    data: JSON.stringify(body),
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  return { status: response.status(), body: await jsonBody(response) };
-}
-
-export async function retireConversation(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  conversationId: string,
-  reason: 'conversation_deleted' | 'selection_change' = 'conversation_deleted',
-): Promise<ActionAnswer> {
-  const response = await request.post(`${serviceUrl}/chat/actions/retire-conversation`, {
-    headers: { ...serviceHeaders(headers), 'Content-Type': 'application/json' },
-    data: JSON.stringify({ conversation_id: conversationId, reason }),
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  return { status: response.status(), body: await jsonBody(response) };
-}
-
-export async function decideAction(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  actionId: string,
-  body: { readonly approval_id: string; readonly decision: 'allow' | 'deny' },
-): Promise<ActionAnswer> {
-  const response = await request.post(`${serviceUrl}/chat/actions/${encodeURIComponent(actionId)}/decision`, {
-    headers: { ...serviceHeaders(headers), 'Content-Type': 'application/json' },
-    data: JSON.stringify(body),
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  return { status: response.status(), body: await jsonBody(response) };
-}
-
-export async function cancelAction(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  actionId: string,
-): Promise<ActionAnswer> {
-  const response = await request.post(`${serviceUrl}/chat/actions/${encodeURIComponent(actionId)}/cancel`, {
-    headers: serviceHeaders(headers),
-    data: '',
-    timeout: AGENT_READ_TIMEOUT_MS,
-  });
-  return { status: response.status(), body: await jsonBody(response) };
-}
-
-export interface OpenSummaries {
-  readonly status: number;
-  readonly open: readonly ActionOpenSummary[];
-}
-
-/** Read the owner-scoped list approval indicator (`POST /chat/actions/open-summaries`). */
-export async function openActionSummaries(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  conversationIds: readonly string[],
-): Promise<OpenSummaries> {
-  const response = await request.post(`${serviceUrl}/chat/actions/open-summaries`, {
-    headers: { ...serviceHeaders(headers), 'Content-Type': 'application/json' },
-    data: JSON.stringify({ conversation_ids: [...conversationIds] }),
+  threadId: string,
+  assistantMessageId: string,
+  input: { readonly action_id: string; readonly state: ActionState; readonly effect_id: string | null },
+): Promise<ActionStateAnswer> {
+  const url = agentURLOf(
+    serviceUrl,
+    `/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(assistantMessageId)}/action-state`,
+  );
+  const response = await request.post(url, {
+    headers: { ...agentHeaders(headers), 'Content-Type': 'application/json' },
+    data: JSON.stringify(input),
     timeout: AGENT_READ_TIMEOUT_MS,
   });
   const status = response.status();
   const body = await jsonBody(response);
-  if (status !== 200 || !isRecord(body) || !Array.isArray(body.open)) {
-    return { status, open: [] };
+  if (status === 200) return { status, body, message: parseMessageView(body, `POST ${url}`) };
+  return { status, body, message: undefined };
+}
+
+export interface ServiceCallAnswer {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+function serviceRequestHeaders(
+  headers: Record<string, string>,
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  return { ...headers, Accept: 'application/json', ...extra };
+}
+
+/** Allow a `vto.start` card: the existing `POST /vto/generations` with the frozen request and stable key. */
+export async function allowVtoCard(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  input: { readonly body: ActionRequest; readonly idempotencyKey: string },
+): Promise<ServiceCallAnswer> {
+  const response = await request.post(`${serviceUrl}/vto/generations`, {
+    headers: serviceRequestHeaders(headers, {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': input.idempotencyKey,
+    }),
+    data: JSON.stringify(input.body),
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  return { status: response.status(), body: await jsonBody(response) };
+}
+
+/** Allow a `wardrobe.add_item` card: the existing `POST /wardrobe/upload` source branch with the stable key. */
+export async function allowWardrobeCard(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  input: { readonly body: ActionRequest; readonly idempotencyKey: string },
+): Promise<ServiceCallAnswer> {
+  const response = await request.post(`${serviceUrl}/wardrobe/upload`, {
+    headers: serviceRequestHeaders(headers, {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': input.idempotencyKey,
+    }),
+    data: JSON.stringify(input.body),
+    timeout: AGENT_READ_TIMEOUT_MS,
+  });
+  return { status: response.status(), body: await jsonBody(response) };
+}
+
+export interface VtoAccepted {
+  readonly generation_id: string;
+  readonly outfit_id: string;
+}
+
+/** Parse the existing VTO accept answer `{generation_id,outfit_id}` (202). */
+export function parseVtoAccepted(value: unknown, where: string): VtoAccepted {
+  const raw = assertRecord(value, where, 'VTO accept');
+  assertExactKeys(raw, ['generation_id', 'outfit_id'], where, 'a VTO accept answer');
+  return {
+    generation_id: assertLowerUuid(raw.generation_id, where, 'generation_id'),
+    outfit_id: assertLowerUuid(raw.outfit_id, where, 'outfit_id'),
+  };
+}
+
+export interface VtoGenerationStatus {
+  readonly generation_id: string;
+  readonly status: string;
+  readonly imageId: string | null;
+  readonly state_version: number;
+  readonly error_message: string | null;
+}
+
+/** Parse the existing owner-scoped generation status read (not the v7 action view). */
+export function parseVtoGenerationStatus(value: unknown, where: string): VtoGenerationStatus {
+  const raw = assertRecord(value, where, 'VTO generation status');
+  return {
+    generation_id: assertString(raw.generation_id, where, 'generation_id'),
+    status: assertString(raw.status, where, 'status'),
+    imageId: raw.imageId === null || raw.imageId === undefined ? null : assertString(raw.imageId, where, 'imageId'),
+    state_version: assertInteger(raw.state_version, where, 'state_version', 0),
+    error_message: raw.error_message === null || raw.error_message === undefined
+      ? null : assertString(raw.error_message, where, 'error_message'),
+  };
+}
+
+export async function getVtoGeneration(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  generationId: string,
+): Promise<VtoGenerationStatus> {
+  const url = `${serviceUrl}/vto/generations/${encodeURIComponent(generationId)}`;
+  const response = await request.get(url, { headers: serviceRequestHeaders(headers), timeout: AGENT_READ_TIMEOUT_MS });
+  if (response.status() !== 200) throw new Error(`GET ${url} answered HTTP ${response.status()}`);
+  return parseVtoGenerationStatus(await jsonBody(response), `GET ${url}`);
+}
+
+/** Existing terminal-only generation delete; it leaves the retained VTO task row/key. */
+export async function deleteVtoGeneration(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  generationId: string,
+): Promise<ServiceCallAnswer> {
+  const url = `${serviceUrl}/vto/generations/${encodeURIComponent(generationId)}`;
+  const response = await request.delete(url, { headers: serviceRequestHeaders(headers), timeout: AGENT_READ_TIMEOUT_MS });
+  return { status: response.status(), body: await jsonBody(response) };
+}
+
+/** New no-DDL owner cancel: 200 cancelled/refund flag, 409 effect_terminal, 404 foreign/missing. */
+export async function cancelVtoGeneration(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  generationId: string,
+): Promise<ServiceCallAnswer> {
+  const url = `${serviceUrl}/vto/generations/${encodeURIComponent(generationId)}/cancel`;
+  const response = await request.post(url, { headers: serviceRequestHeaders(headers), data: '', timeout: AGENT_READ_TIMEOUT_MS });
+  return { status: response.status(), body: await jsonBody(response) };
+}
+
+export const WARDROBE_ADD_STATES = ['pending', 'processing', 'succeeded', 'failed', 'cancelled'] as const;
+export type WardrobeAddState = (typeof WARDROBE_ADD_STATES)[number];
+
+/** The new owner-scoped `WardrobeAddView` of the source-upload execution task. */
+export interface WardrobeAddView {
+  readonly add_id: string;
+  readonly state: WardrobeAddState;
+  readonly item_id: string | null;
+  readonly error_code: string | null;
+}
+
+export function parseWardrobeAddView(value: unknown, where: string): WardrobeAddView {
+  const raw = assertRecord(value, where, 'WardrobeAddView');
+  assertExactKeys(raw, ['add_id', 'state', 'item_id', 'error_code'], where, 'a WardrobeAddView');
+  if (!(WARDROBE_ADD_STATES as readonly string[]).includes(String(raw.state))) {
+    throw new Error(`${where}: WardrobeAddView.state is ${JSON.stringify(raw.state)}`);
   }
   return {
-    status,
-    open: body.open.map((value, index) => {
-      const raw = assertRecord(value, `POST /chat/actions/open-summaries open[${index}]`, 'summary');
-      return {
-        conversation_id: assertString(raw.conversation_id, 'open summary', 'conversation_id'),
-        action_id: assertString(raw.action_id, 'open summary', 'action_id'),
-        approval_id: assertString(raw.approval_id, 'open summary', 'approval_id'),
-        kind: assertString(raw.kind, 'open summary', 'kind'),
-        expires_at: assertString(raw.expires_at, 'open summary', 'expires_at'),
-      };
-    }),
+    add_id: assertLowerUuid(raw.add_id, where, 'add_id'),
+    state: raw.state as WardrobeAddState,
+    item_id: raw.item_id === null ? null : assertLowerUuid(raw.item_id, where, 'item_id'),
+    error_code: raw.error_code === null ? null : assertString(raw.error_code, where, 'error_code'),
   };
+}
+
+export async function getWardrobeAdd(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  addId: string,
+): Promise<WardrobeAddView> {
+  const url = `${serviceUrl}/wardrobe/adds/${encodeURIComponent(addId)}`;
+  const response = await request.get(url, { headers: serviceRequestHeaders(headers), timeout: AGENT_READ_TIMEOUT_MS });
+  if (response.status() !== 200) throw new Error(`GET ${url} answered HTTP ${response.status()}`);
+  return parseWardrobeAddView(await jsonBody(response), `GET ${url}`);
+}
+
+/** New no-DDL owner cancel of a pending/processing wardrobe add; completed items stand. */
+export async function cancelWardrobeAdd(
+  request: APIRequestContext,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  addId: string,
+): Promise<ServiceCallAnswer> {
+  const url = `${serviceUrl}/wardrobe/adds/${encodeURIComponent(addId)}/cancel`;
+  const response = await request.post(url, { headers: serviceRequestHeaders(headers), data: '', timeout: AGENT_READ_TIMEOUT_MS });
+  return { status: response.status(), body: await jsonBody(response) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1536,40 +1865,6 @@ export async function waitForReplyTerminal(
     );
   }
   if (last === undefined) throw new AgentWaitFailure(`${wait.description}: the reply was never read`);
-  return last;
-}
-
-/** Poll `GET /chat/actions/{id}` until a caller-supplied predicate holds. */
-export async function waitForAction(
-  request: APIRequestContext,
-  serviceUrl: string,
-  headers: Record<string, string>,
-  actionId: string,
-  predicate: (action: ActionView) => boolean,
-  wait: AgentWait,
-): Promise<ActionView> {
-  let last: ActionView | undefined;
-  let lastError: string | undefined;
-  try {
-    await expect.poll(async () => {
-      try {
-        const action = await getAction(request, serviceUrl, headers, actionId);
-        last = action;
-        lastError = undefined;
-        return predicate(action);
-      } catch (error) {
-        lastError = messageOf(error);
-        return false;
-      }
-    }, { timeout: wait.timeout, intervals: wait.intervals ?? [500, 1_000, 2_000, 5_000] }).toBe(true);
-  } catch {
-    throw new AgentWaitFailure(
-      `${wait.description}: action ${actionId} did not reach the expected state within ${wait.timeout} ms `
-      + `(last observed ${last === undefined ? 'nothing' : `status ${last.status} gate_seq ${last.gate_seq}`}`
-      + `${lastError === undefined ? '' : `; last read failed: ${lastError}`})`,
-    );
-  }
-  if (last === undefined) throw new AgentWaitFailure(`${wait.description}: the action was never read`);
   return last;
 }
 
@@ -1651,7 +1946,27 @@ export async function waitForActionPart(
 }
 
 export function actionPartsOf(parts: readonly MessagePart[]): readonly ActionPart[] {
-  return parts.filter((part): part is ActionPart => part.type === 'action');
+  return parts.filter((part): part is ActionPart => part.type === 'action' && !('legacy' in part));
+}
+
+/** The delivered v7 `action` parts without a `version`; they are inert historical content. */
+export function legacyActionPartsOf(parts: readonly MessagePart[]): readonly LegacyActionPart[] {
+  return parts.filter((part): part is LegacyActionPart => part.type === 'action' && 'legacy' in part);
+}
+
+export function isLegacyActionPart(part: MessagePart): part is LegacyActionPart {
+  return part.type === 'action' && 'legacy' in part;
+}
+
+export function actionStatePartsOf(parts: readonly MessagePart[]): readonly ActionStatePart[] {
+  return parts.filter((part): part is ActionStatePart => part.type === 'action_state');
+}
+
+/** The one local state part of an action id on this message, if the owner decided it. */
+export function actionStateOf(parts: readonly MessagePart[], actionId: string): ActionStatePart | undefined {
+  const states = actionStatePartsOf(parts).filter((part) => part.action_id === actionId);
+  if (states.length > 1) throw new Error(`Message carries ${states.length} action_state parts for ${actionId}`);
+  return states[0];
 }
 
 export function selectionChoicePartsOf(parts: readonly MessagePart[]): readonly SelectionChoicePart[] {
@@ -1662,13 +1977,37 @@ export function messageTextOf(message: MessageView): string {
   return message.parts.filter((part): part is TextPart => part.type === 'text').map((part) => part.text).join('');
 }
 
-export function messagesWithReply(messages: readonly MessageView[], replyId: string): readonly MessageView[] {
-  return messages.filter((message) => message.reply_id === replyId);
-}
-
 /** Find the newest assistant message of a thread whose reply is still pending/running. */
 export function activeReplyOf(messages: readonly MessageView[]): MessageView | undefined {
   return [...messages].reverse().find((message) => (
-    message.role === 'assistant' && (message.status === 'pending' || message.status === 'running') && message.reply_id !== null
+    message.role === 'assistant' && (message.status === 'pending' || message.status === 'running')
   ));
+}
+
+export interface OpenActionEntry {
+  readonly message: MessageView;
+  readonly part: ActionPart;
+}
+
+/**
+ * Every version-1 action part present in loaded live history whose own message has
+ * no `action_state` for it. Messages arrive in conversation `order_seq` order, so
+ * the last entry is the derived current card: the newest open action part by
+ * conversation order. Older entries stay visible and usable; there is no expiry,
+ * no countdown, no gate and no Service current/latest state.
+ */
+export function openActionEntries(messages: readonly MessageView[]): readonly OpenActionEntry[] {
+  const open: OpenActionEntry[] = [];
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue;
+    for (const part of actionPartsOf(message.parts)) {
+      if (actionStateOf(message.parts, part.action_id) === undefined) open.push({ message, part });
+    }
+  }
+  return open;
+}
+
+export function currentOpenAction(messages: readonly MessageView[]): OpenActionEntry | undefined {
+  const entries = openActionEntries(messages);
+  return entries[entries.length - 1];
 }
