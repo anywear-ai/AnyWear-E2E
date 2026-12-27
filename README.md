@@ -304,7 +304,7 @@ The live tuple is:
 - the Service at `E2E_SERVICE_URL`: `/health` with `status: 'ok'`, `service_commit`,
   `image_digest` and `minimum_client_version`;
 - the agent at `agent_url`: `/chat/health` with `agent_commit`, `agent_image_digest`,
-  `chat_protocol: 'durable-checkpoint-v1'`, Agent `schema_version: 8` and the **existing**
+  `chat_protocol: 'durable-checkpoint-v1'`, Agent `schema_version: 9` and the **existing**
   health field `minimum_client_version` = the Service global compiled floor **27** (not the
   Agent chat floor), when the dispatch named the agent triple. The Agent chat floor **28**
   is advertised only by `GET /chat/capabilities` (`min_client_version: 28`;
@@ -316,6 +316,16 @@ The live tuple is:
   R-b reply-attempt table). Service is the Recovery-A target schema 34 / journal 41
   with no `service_actions`; the global Service floor is 27. There is no AG-UI, run,
   event-journal, thread-tree, graph-approval or Option S `durable-messages` fallback.
+
+Agent schema **9** is the A2 amendment's additive step over schema 8: `chat.reply_attempts`
+gains the two nullable text columns `claim_checkpoint_id` and `candidate_checkpoint_id`
+(no default, no backfill; candidate only with claim). The sealed Agent schema asset is
+pinned offline at `current_version 9` / `minimum_version 9` /
+`minimum_migration_count 9`; E2E does not download the artifact. Old schema-8 Agent
+health/tuple declarations are refused by exact equality. Service stays at schema 34 /
+journal 41 and the saver boundary is unchanged. The candidate readiness precondition
+requires HTTP 200 with `status: ok`, `chat_protocol: durable-checkpoint-v1` and
+`schema_version: 9`; old schema-8 readiness fails that exact tuple check.
 
 **Approved Beta waiver (Option A, #559).** The single existing `anywear_agent`
 database-owner login and secret is shared by the Agent runtime task family and the
@@ -339,8 +349,9 @@ admission/history/reply/card/deletion flows. They do not read the database, the
 sealed Agent artifact bytes or internal checkpoint state: saver setup/readiness
 (four tables, migration rows 0..5), forced summarization/compaction/truncation,
 the official empty-baseline checkpoint, two-connection token/deadline/sweeper/crash
-races, Recovery-A journal 41 / zero-action-row / removed-column evidence and the
-rich v7→v8 import are Agent, Service and Infra qualification, not E2E evidence.
+races, Recovery-A journal 41 / zero-action-row / removed-column evidence, the
+rich v7→v8 import, the schema 8→9 pointer-column migration and old-writer drain are
+Agent, Service and Infra qualification, not E2E evidence.
 `scripts/checkpoint-memory-contract.mjs` and `scripts/checkpoint-chat-dto.test.mjs`
 are offline contract pins for `pnpm test:core`, not proof that a deployed
 implementation behaves that way.
@@ -449,14 +460,39 @@ read-only scout tools, so no candidate assertion or live proof is added; absent
 `tool_activity` remains the valid summary-only fallback. Full child transcript
 restoration remains out of scope and pending an Analysis/Meta amendment.
 
-**A2 Stop semantics.** The approved companion semantics allow the cancelled snapshot
-to preserve only the latest durably checkpointed visible partial; a displayed but
-uncheckpointed tail (including an entire in-flight first response) may be lost on
-Stop or reload. Stop adds no new public status, error or dedicated field; existing
-`cancelled`/`stopped` remain. The E2E Stop scenario asserts the terminal cancelled
-reply, terminal timestamp and stable accepted history, but deliberately asserts no
-partial-text completeness. The pinned semantics are offline documentation/tests,
-not deployed E2E evidence.
+**A2 cross-replica Stop with two checkpoint pointers (Meta PR #429, Meta main
+`e465264bd08ec19fe106bbf52a057307b95e4892`, contract §9.5/§12.1).** The approved
+replacement for the failed metadata/tag-child proposal moves Agent schema 8→9:
+`chat.reply_attempts` gains exactly two nullable text columns, `claim_checkpoint_id`
+(immutable exact claim checkpoint Q) and `candidate_checkpoint_id` (latest guarded
+monotonic registered official root R; starts null; candidate only with claim). Both
+are nullable with no default and no backfill; existing columns and indexes remain
+and there is no new index, foreign key, table, saver change or Service change
+(Service stays schema 34 / journal 41). The Agent health `schema_version` is 9; the
+sealed schema asset is pinned offline at current/minimum 9 and minimum migration
+count 9, and old schema-8 health/asset/tuple declarations are refused.
+
+Claim stores Q in the same control transaction and never changes it. After an
+official root R is durable, guarded candidate registration requires running + E +
+unexpired DB-clock deadline + unchanged Q + official root/lineage from Q + the
+expected previous-candidate CAS (`R != P`). The pointer is monotonic and an
+unregistered root is never eligible. Any-replica Stop takes the existing
+conversation/reply lock, captures `C = candidate_checkpoint_id` and
+`Q = claim_checkpoint_id`, and in the same R-b transaction writes
+`cancelled`/`E+1`/`terminal_at T` retaining both. Promotion precedence is
+deterministic: non-null C → exactly C; else non-null Q → exactly Q as an empty
+claimed cancelled view; else pending/Q-null → the existing pending-cancellation
+fallback at the current accepted pointer/state. An unreadable non-null C fails
+retryably and is never overwritten with null or promoted as empty. There is no
+metadata tag, stop-binding marker, tag-child `updateState`, metadata scan,
+`config.metadata` gate, process-local candidate map, new public status/error or
+dedicated public field; existing `cancelled`/`stopped` remain. The accepted tail
+loss remains: only the bound durable pointer may show, and an uncheckpointed or
+unregistered tail (including an entire in-flight first response) may be lost on
+Stop or reload. The E2E Stop scenario asserts the terminal cancelled reply,
+timestamp and stable accepted history, but deliberately asserts no partial-text
+completeness. These are offline pure-Node pins and documentation only — no deployed
+E2E assertion or proof is claimed.
 
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
@@ -483,7 +519,7 @@ that says to sync the file. Every direct Service request in the deployed suite p
 that Service floor (27) in the `X-AnyWear-Client-Version` header; direct Agent requests
 present the chat floor 28 resolved from the capability. The
 `tests/rejection-contract.spec.ts` scenarios prove the Service floor 27 and the Agent
-`/chat/health` declaration (protocol, schema 8, existing `minimum_client_version` 27)
+`/chat/health` declaration (protocol, schema 9, existing `minimum_client_version` 27)
 while preserving the bearer-only `GET /chat/deletions` exemption; the first
 `tests/agent-chat.spec.ts` scenario reads the Agent chat floor 28 from
 `/chat/capabilities`, proves the Agent's stateful chat floor with a valid owner bearer,

@@ -192,7 +192,7 @@ export interface AgentHealth {
 
 /**
  * Read the public `GET /chat/health` and require the checkpoint-memory declaration:
- * the protocol `durable-checkpoint-v1`, Agent schema 8 and `minimum_client_version`
+ * the protocol `durable-checkpoint-v1`, Agent schema 9 and `minimum_client_version`
  * equal to the existing Service global compiled floor 27 (the health field keeps the
  * sealed `service_contract.client_version`, not the Agent chat floor). The Agent chat
  * floor 28 is read from `GET /chat/capabilities` by the capabilities gate. The read
@@ -520,7 +520,11 @@ export async function readServiceDeployment(
   };
 }
 
-/** Read the public Agent readiness (`/chat/readyz`) and require a ready 200. */
+/**
+ * Read the public Agent readiness (`/chat/readyz`) and require the ready tuple:
+ * HTTP 200, `status: ok`, `chat_protocol: durable-checkpoint-v1` and Agent
+ * schema_version 9 (old schema-8 readiness is refused by the exact check).
+ */
 export async function assertAgentReady(
   request: APIRequestContext,
   serviceUrl: string,
@@ -534,7 +538,17 @@ export async function assertAgentReady(
       + `(${JSON.stringify(body)}). The checkpoint-memory schema/readiness boundary is not ready`,
     );
   }
-  return assertRecord(body, `GET ${url}`, 'ready body');
+  const ready = assertRecord(body, `GET ${url}`, 'ready body');
+  if (ready.status !== 'ok') throw new Error(`GET ${url}: ready status is ${JSON.stringify(ready.status)}, not "ok"`);
+  if (ready.chat_protocol !== CHECKPOINT_MEMORY_PROTOCOL) {
+    throw new Error(`GET ${url}: ready chat_protocol is ${JSON.stringify(ready.chat_protocol)}, not ${JSON.stringify(CHECKPOINT_MEMORY_PROTOCOL)}`);
+  }
+  if (ready.schema_version !== AGENT_CHAT_SCHEMA_VERSION) {
+    throw new Error(
+      `GET ${url}: ready schema_version is ${JSON.stringify(ready.schema_version)}, expected ${AGENT_CHAT_SCHEMA_VERSION}`,
+    );
+  }
+  return ready;
 }
 
 // ---------------------------------------------------------------------------------------------
