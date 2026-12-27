@@ -26,6 +26,8 @@ export const CHECKPOINT_MEMORY_PROTOCOL = 'durable-checkpoint-v1';
 /** The two capability members the Agent advertises beside the protocol (settled v1 JSON). */
 export const CHECKPOINT_MEMORY_CAPABILITY = 'checkpoint_memory';
 export const DURABLE_CHECKPOINT_CAPABILITY = 'durable_checkpoint';
+export const STRUCTURED_PROPOSALS_CAPABILITY = 'structured_proposals';
+export const TASK_ACTIVITY_CAPABILITY = 'task_activity';
 export const CHECKPOINT_MEMORY_CAPABILITY_VERSION = 1;
 
 /** The approved tuple: Client compiled 28, Agent chat floor 28, Service global floor 27. */
@@ -133,6 +135,7 @@ function sortedUnique(values, where, field) {
  */
 export const CHECKPOINT_CAPABILITY_KEYS = Object.freeze([
   'chat_protocol', 'min_client_version', 'durable_checkpoint', 'checkpoint_memory',
+  'structured_proposals', 'task_activity',
   'conversations', 'try_on_selection', 'image_input', 'image_output',
 ]);
 
@@ -188,6 +191,10 @@ export function validateCheckpointCapabilities(body, where = 'GET /chat/capabili
   }
   const durableCheckpoint = parseCapabilityGate(value[DURABLE_CHECKPOINT_CAPABILITY], where, DURABLE_CHECKPOINT_CAPABILITY);
   const checkpointMemory = parseCapabilityGate(value[CHECKPOINT_MEMORY_CAPABILITY], where, CHECKPOINT_MEMORY_CAPABILITY);
+  const structuredProposals = parseCapabilityGate(
+    value[STRUCTURED_PROPOSALS_CAPABILITY], where, STRUCTURED_PROPOSALS_CAPABILITY,
+  );
+  const taskActivity = parseCapabilityGate(value[TASK_ACTIVITY_CAPABILITY], where, TASK_ACTIVITY_CAPABILITY);
   const conversations = assertObject(value.conversations, where, 'conversations');
   if (conversations.version !== 1 || conversations.enabled !== true) {
     throw new Error(`${where}: conversations is not {version: 1, enabled: true} (${JSON.stringify(conversations)})`);
@@ -209,6 +216,8 @@ export function validateCheckpointCapabilities(body, where = 'GET /chat/capabili
     minClientVersion: value.min_client_version,
     durableCheckpoint,
     checkpointMemory,
+    structuredProposals,
+    taskActivity,
   };
 }
 
@@ -965,4 +974,114 @@ export const VTO_OUTCOME_PROJECTION_RULES = Object.freeze({
   newServiceRoute: false,
   newServiceDdl: false,
   agentSse: false,
+});
+
+// ---------------------------------------------------------------------------------------------
+// Structured native proposals (Meta #427/#428 approved contract; E2E offline pins only).
+// ---------------------------------------------------------------------------------------------
+
+/** The only three reserved proposal tool names; all are root-only and never public records. */
+export const STRUCTURED_PROPOSAL_TOOL_NAMES = Object.freeze([
+  'anywear_propose_vto_outfit',
+  'anywear_propose_vto_items',
+  'anywear_propose_wardrobe_add_item',
+]);
+
+export function isReservedProposalToolName(name) {
+  return typeof name === 'string' && STRUCTURED_PROPOSAL_TOOL_NAMES.includes(name);
+}
+
+/** Fixed legacy-only disclosure text (the sanitizer never parses the omitted blocks). */
+export const LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE =
+  'Legacy machine-formatted text was omitted. Saved action cards are authoritative.';
+
+/**
+ * Pure offline pins for the structured-proposal transport, settlement and rollout.
+ * These are not deployed proof: the candidate capability assertion only reads the
+ * positive capability; the suppression/settlement details are Client/Agent-tested.
+ */
+export const STRUCTURED_PROPOSAL_RULES = Object.freeze({
+  proposalTransport: 'native_tool_calls',
+  reservedToolNames: STRUCTURED_PROPOSAL_TOOL_NAMES,
+  publicHistorySuppressed: true,
+  publicStreamSuppressed: true,
+  genericToolUiSuppressed: true,
+  sourceArgumentsOrAcksNeverPublic: true,
+  noPendingProposalPlaceholder: true,
+  acceptedCardOnlyAfterGuardedSettlement: true,
+  acceptedCardsFromManifestOnly: true,
+  actionPartUnchanged: true,
+  invalidProposalSettlement: 'complete_zero_cards_no_error_no_notice',
+  invalidProposalStatus: 'complete',
+  invalidProposalCardCount: 0,
+  invalidProposalErrorCode: null,
+  invalidProposalNotice: false,
+  ordinaryInvalidProposalUsesProposalNotRegistered: false,
+  newProseFenceProducesCard: false,
+  legacyAcceptedTextMayBeOmitted: true,
+  legacyOmissionDisclosure: LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE,
+  legacyIncompleteNoticeMayFollowDisclosure: true,
+  legacySanitizerDisplayOnly: true,
+  requiresPositiveCapability: STRUCTURED_PROPOSALS_CAPABILITY,
+  newClientRefusesOldFenceProducingAgent: true,
+  oldClientNewAgentCompatibleOnSameDto: true,
+  drainOldWritersBeforeNativeAdmission: true,
+  oldWriterRollbackAfterNativeTurns: false,
+  newServiceDdlOrEndpoint: false,
+  newPublicProposalEvent: false,
+});
+
+// ---------------------------------------------------------------------------------------------
+// O7 compact task tool activity (approved companion amendment; offline pins only).
+// ---------------------------------------------------------------------------------------------
+
+export const TASK_ACTIVITY_VERSION = 1;
+export const TASK_ACTIVITY_ARTIFACT_KEY = 'anywear_task_activity_v1';
+export const TASK_ACTIVITY_TOOL_NAMES = Object.freeze(['query_wardrobe', 'get_weather']);
+export const TASK_ACTIVITY_ACCEPTED_STATES = Object.freeze(['done', 'failed']);
+export const TASK_ACTIVITY_LIVE_STATES = Object.freeze(['running', 'done', 'failed']);
+export const TASK_ACTIVITY_MAX_PER_TASK = 16;
+export const TASK_ACTIVITY_MAX_PER_REPLY = 64;
+export const TASK_ACTIVITY_MAX_ENVELOPE_BYTES = 8 * 1024;
+export const TASK_ACTIVITY_SSE_EVENT = 'task_activity';
+
+export const TASK_ACTIVITY_RULES = Object.freeze({
+  acceptedField: 'TaskCardPart.tool_activity',
+  artifactKey: TASK_ACTIVITY_ARTIFACT_KEY,
+  acceptedStates: TASK_ACTIVITY_ACCEPTED_STATES,
+  liveStates: TASK_ACTIVITY_LIVE_STATES,
+  toolNames: TASK_ACTIVITY_TOOL_NAMES,
+  maxPerTask: TASK_ACTIVITY_MAX_PER_TASK,
+  maxPerReply: TASK_ACTIVITY_MAX_PER_REPLY,
+  maxEnvelopeBytes: TASK_ACTIVITY_MAX_ENVELOPE_BYTES,
+  eventFields: Object.freeze([
+    'reply_id', 'task_id', 'activity_id', 'tool_name', 'state', 'order',
+  ]),
+  eventOptionalRootFields: Object.freeze(['title', 'subagent_type', 'description']),
+  summaryOnlyFallback: true,
+  fullChildTranscript: false,
+  newManifestField: false,
+  newServiceChange: false,
+  newDatabaseChange: false,
+  newChildTool: false,
+  entriesCarryNoArgumentsOrResults: true,
+});
+
+/**
+ * A2 Stop semantics accepted as a companion amendment: the cancelled snapshot may
+ * preserve the latest durably checkpointed partial; an uncheckpointed tail (including
+ * an entire first response) may be lost. No new public status or error is added.
+ */
+export const A2_STOP_SEMANTICS = Object.freeze({
+  immediateTokenStreaming: true,
+  sharedDurableControlState: true,
+  cancelledSnapshotMayPreserveLatestDurablePartial: true,
+  uncheckpointedFirstResponseTailMayBeLost: true,
+  newPublicStatus: false,
+  newPublicStatuses: Object.freeze([]),
+  newPublicErrorCode: false,
+  newPublicErrorCodes: Object.freeze([]),
+  dedicatedPublicField: false,
+  acceptedTerminalStatus: 'cancelled',
+  acceptedTerminalErrorCode: 'stopped',
 });

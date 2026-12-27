@@ -95,6 +95,12 @@ import {
  * permanent at-most-once promise for old cards. After Allow the accepted effect runs
  * to ordinary completion or failure — there is no post-Allow cancel route.
  *
+ * Cards come from the native structured-proposal tools: the reserved call and its
+ * fixed acknowledgement are suppressed from public history/SSE, invalid proposals
+ * settle complete with zero cards/no error, and only accepted manifest ActionParts
+ * are visible. O7 task activity and capabilities are offline-pinned in this round;
+ * no deterministic live scenario forces the read-only scout tools.
+ *
  * These scenarios are candidate-only: the Development stage never runs or gates the
  * deployed suite. Every wait is a bounded convergence ceiling, never a latency claim.
  * The deterministic two-connection PostgreSQL races, forced summarization,
@@ -441,7 +447,12 @@ async function actionStateIn(
   return actionPartOf(history, actionId)?.state;
 }
 
-/** Send a try-on sentence and wait for the accepted assistant message to commit its open action card. */
+/**
+ * Send a try-on sentence and wait for the accepted assistant message to commit its open
+ * action card through the native proposal-tool contract. The reserved proposal tool
+ * call and its fixed acknowledgement are suppressed from the public DTO/stream; only
+ * the accepted manifest `ActionPart` is observed here.
+ */
 async function proposeTryOn(
   page: Page,
   conversationId: string,
@@ -639,6 +650,8 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
     expect(capabilities.minClientVersion, 'the Agent chat floor is 28').toBe(CHAT_CLIENT_FLOOR);
     expect(capabilities.durableCheckpoint).toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.checkpointMemory).toEqual({ version: 1, minClientVersion: 28 });
+    expect(capabilities.structuredProposals, 'positive native structured-proposal capability').toEqual({ version: 1, minClientVersion: 28 });
+    expect(capabilities.taskActivity, 'positive O7 compact task-activity capability').toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.conversations).toEqual({ version: 1, enabled: true });
     expect(capabilities.tryOnSelection).toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.imageInput.maxImagesPerMessage).toBe(4);
@@ -1168,6 +1181,9 @@ test.describe('Checkpoint memory Stop and retry qualification @regression @full-
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
 
     // Stop succeeds only after the terminal reply and its visible pointer commit.
+    // A2 accepts that the cancelled snapshot may preserve only the latest durably
+    // checkpointed partial, and an uncheckpointed tail (including an entire first
+    // response) may be lost. No partial-text completeness or new status is asserted.
     // An active reply is stopped immediately after admission; the loop retries a new
     // conversation if the first reply finished before Stop arrived.
     let stopped:

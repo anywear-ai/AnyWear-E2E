@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE,
+  STRUCTURED_PROPOSAL_TOOL_NAMES,
+  TASK_ACTIVITY_MAX_PER_REPLY,
+  TASK_ACTIVITY_MAX_PER_TASK,
+  TASK_ACTIVITY_VERSION,
+} from '../scripts/checkpoint-memory-contract.mjs';
+import {
   IMAGE_ACTIVITY_NAME_MAX,
   TASK_EVENT_DESCRIPTION_MAX,
   SUBAGENT_TYPE_MAX,
@@ -34,6 +41,8 @@ const CAPABILITIES = {
   min_client_version: 28,
   durable_checkpoint: { version: 1, min_client_version: 28 },
   checkpoint_memory: { version: 1, min_client_version: 28 },
+  structured_proposals: { version: 1, min_client_version: 28 },
+  task_activity: { version: 1, min_client_version: 28 },
   conversations: { version: 1, enabled: true },
   try_on_selection: { version: 1, min_client_version: 28 },
   image_input: {
@@ -93,6 +102,8 @@ test('#559 parser reads the exact durable-checkpoint capabilities and rejects Op
   assert.equal(parsed.minClientVersion, 28);
   assert.deepEqual(parsed.durableCheckpoint, { version: 1, minClientVersion: 28 });
   assert.deepEqual(parsed.checkpointMemory, { version: 1, minClientVersion: 28 });
+  assert.deepEqual(parsed.structuredProposals, { version: 1, minClientVersion: 28 });
+  assert.deepEqual(parsed.taskActivity, { version: 1, minClientVersion: 28 });
   assert.equal(parsed.imageInput.maxImagesPerMessage, 4);
   assert.throws(
     () => parseAgentCapabilities({ ...CAPABILITIES, durable_messages: { version: 1, min_client_version: 26 } }, 'fixture'),
@@ -255,7 +266,7 @@ test('#559 reply SSE stream is snapshot/status/delta/tool/done with no id, no [D
 
   assert.throws(() => parseReplyStream(`id: 7\nevent: snapshot\ndata: {}\n\n`, 'fixture'), /retired SSE field "id"/);
   assert.throws(() => parseReplyStream('event: done\ndata: [DONE]\n\n', 'fixture'), /retired \[DONE\]/);
-  assert.throws(() => parseReplyStream(`event: update\ndata: {}\n\n`, 'fixture'), /not snapshot\/status\/delta\/tool\/done/);
+  assert.throws(() => parseReplyStream(`event: update\ndata: {}\n\n`, 'fixture'), /not snapshot\/status\/delta\/tool\/task_activity\/done/);
   const doneFrame = `event: done\ndata: ${JSON.stringify({ reply_id: ASSISTANT_MESSAGE, conversation_id: CONVERSATION, status: 'complete', terminal: true, view_checkpoint_id: 'v1' })}\n\n`;
   assert.throws(() => parseReplyStream(`${doneFrame}${doneFrame}`, 'fixture'), /event after done/);
   assert.throws(
@@ -576,26 +587,39 @@ test('#559 tool SSE end frame accepts optional image_activity descriptors only f
   }
 });
 
-test('#559 task start tool frame accepts optional bounded subagent_type/description and rejects them elsewhere', () => {
+test('#559 task start tool frame accepts optional bounded title/subagent_type/description and rejects them elsewhere', () => {
   const base = {
     reply_id: ASSISTANT_MESSAGE, phase: 'start', tool_call_id: 'call-task', name: 'task', ok: null,
   };
   const frame = (data) => `event: tool\ndata: ${JSON.stringify(data)}\n\n`;
 
   const withFacts = parseReplyStream(
-    frame({ ...base, subagent_type: 'wardrobe_scout', description: 'Find wardrobe facts' }),
+    frame({ ...base, title: 'Wardrobe scout research', subagent_type: 'wardrobe_scout', description: 'Find wardrobe facts' }),
     'fixture',
   );
+  assert.equal(withFacts.events[0].title, 'Wardrobe scout research');
   assert.equal(withFacts.events[0].subagent_type, 'wardrobe_scout');
   assert.equal(withFacts.events[0].description, 'Find wardrobe facts');
   assert.equal(withFacts.events[0].images, undefined);
 
   // Both are independently optional; the bare task start frame remains valid.
   const plain = parseReplyStream(frame(base), 'fixture');
+  assert.equal(plain.events[0].title, undefined);
   assert.equal(plain.events[0].subagent_type, undefined);
   assert.equal(plain.events[0].description, undefined);
   assert.equal(parseReplyStream(frame({ ...base, subagent_type: 'wardrobe_scout' }), 'fixture').events[0].description, undefined);
   assert.equal(parseReplyStream(frame({ ...base, description: 'Find wardrobe facts' }), 'fixture').events[0].subagent_type, undefined);
+  assert.equal(parseReplyStream(frame({ ...base, title: 'Wardrobe scout research' }), 'fixture').events[0].description, undefined);
+
+  const maxTitle = '😀'.repeat(200);
+  assert.equal(parseReplyStream(frame({ ...base, title: maxTitle }), 'fixture').events[0].title, maxTitle);
+  for (const title of ['', 'x'.repeat(201), '😀'.repeat(201), null, 42]) {
+    assert.throws(
+      () => parseReplyStream(frame({ ...base, title }), 'fixture'),
+      /tool\.title is not a non-empty string of at most 200 code points/,
+      JSON.stringify(title),
+    );
+  }
 
   const maxType = 'a'.repeat(SUBAGENT_TYPE_MAX);
   assert.equal(parseReplyStream(frame({ ...base, subagent_type: maxType }), 'fixture').events[0].subagent_type, maxType);
@@ -626,8 +650,10 @@ test('#559 task start tool frame accepts optional bounded subagent_type/descript
     );
   }
 
-  // The two facts belong only to a task start frame: not task end, not other tools.
-  for (const fields of [{ subagent_type: 'wardrobe_scout' }, { description: 'Find wardrobe facts' }]) {
+  // The three facts belong only to a task start frame: not task end, not other tools.
+  for (const fields of [
+    { subagent_type: 'wardrobe_scout' }, { title: 'Wardrobe scout research' }, { description: 'Find wardrobe facts' },
+  ]) {
     assert.throws(
       () => parseReplyStream(frame({ ...base, phase: 'end', ok: true, ...fields }), 'fixture'),
       /only legal on a task start frame/,
@@ -694,4 +720,208 @@ test('#559 UUID parsers accept only canonical lowercase UUIDs and reject upperca
     reply_id: uppercase, phase: 'start', tool_call_id: 'call-1', name: 'get_weather', ok: null,
   })}\n\n`;
   assert.throws(() => parseReplyStream(frame, 'fixture'), /reply_id is not a UUID/);
+});
+
+function taskActivityId(index) {
+  return `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+}
+
+test('#559 reserved structured-proposal calls/acks never appear in public history or tool SSE; legacy disclosure is text', () => {
+  for (const name of STRUCTURED_PROPOSAL_TOOL_NAMES) {
+    assert.throws(
+      () => parseMessageView({
+        ...ASSISTANT,
+        parts: [{ type: 'tool_call', tool_call_id: 'call-1', name, args: { outfit_id: CONVERSATION } }],
+      }, 'fixture'),
+      /reserved proposal tool .* suppressed from generic tool_call parts/,
+      name,
+    );
+    assert.throws(
+      () => parseMessageView({
+        ...ASSISTANT,
+        parts: [{ type: 'tool_result', tool_call_id: 'call-1', name, text: 'ok', state: 'done' }],
+      }, 'fixture'),
+      /reserved proposal tool .* suppressed from generic tool_result parts/,
+      name,
+    );
+    for (const phase of ['start', 'end']) {
+      const frame = `event: tool\ndata: ${JSON.stringify({
+        reply_id: ASSISTANT_MESSAGE,
+        phase,
+        tool_call_id: 'call-1',
+        name,
+        ok: phase === 'start' ? null : true,
+      })}\n\n`;
+      assert.throws(() => parseReplyStream(frame, 'fixture'), /suppressed from generic tool events/, `${name} ${phase}`);
+    }
+  }
+  // Only the three exact names are reserved; old/misspelled names remain ordinary tools.
+  for (const name of ['anywear_proposal', 'anywear_propose_vto_outfitx', 'Anywear_propose_vto_outfit', 'get_weather']) {
+    const message = parseMessageView({
+      ...ASSISTANT,
+      parts: [
+        { type: 'tool_call', tool_call_id: 'call-1', name, args: {} },
+        { type: 'tool_result', tool_call_id: 'call-1', name, text: 'ok', state: 'done' },
+      ],
+    }, 'fixture');
+    assert.deepEqual(message.parts.map((part) => part.name), [name, name]);
+    const frame = `event: tool\ndata: ${JSON.stringify({
+      reply_id: ASSISTANT_MESSAGE, phase: 'end', tool_call_id: 'call-1', name, ok: true,
+    })}\n\n`;
+    assert.equal(parseReplyStream(frame, 'fixture').events[0].name, name);
+  }
+
+  const disclosure = { type: 'text', text: LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE };
+  assert.deepEqual(parseMessageView({ ...ASSISTANT, parts: [disclosure] }, 'fixture').parts, [disclosure]);
+});
+
+test('#559 O7 TaskCardPart.tool_activity validates terminal compact rows, generic extras and caps', () => {
+  const base = { type: 'task_card', task_id: 'task-1', title: 'Wardrobe scout', state: 'done', children: [] };
+  const first = { activity_id: taskActivityId(1), tool_name: 'query_wardrobe', state: 'done' };
+  const second = { activity_id: taskActivityId(2), tool_name: 'get_weather', state: 'failed' };
+  const envelope = { version: TASK_ACTIVITY_VERSION, entries: [first, second], truncated: false };
+  const parsed = parseMessageView({ ...ASSISTANT, parts: [{ ...base, tool_activity: envelope }] }, 'fixture');
+  assert.deepEqual(parsed.parts[0].tool_activity, envelope);
+  assert.equal(Object.hasOwn(parseMessageView({ ...ASSISTANT, parts: [base] }, 'fixture').parts[0], 'tool_activity'), false);
+
+  const incomplete = { version: 1, entries: [first], truncated: true, incomplete: true };
+  assert.deepEqual(
+    parseMessageView({ ...ASSISTANT, parts: [{ ...base, tool_activity: incomplete }] }, 'fixture').parts[0].tool_activity,
+    incomplete,
+  );
+
+  const goodEntry = { ...first };
+  for (const bad of [
+    { ...goodEntry, activity_id: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' },
+    { ...goodEntry, activity_id: 'not-a-uuid' },
+    { ...goodEntry, tool_name: 'show_wardrobe_images' },
+    { ...goodEntry, tool_name: 'get_weather ' },
+    { ...goodEntry, state: 'running' },
+    { ...goodEntry, state: 'complete' },
+    { ...goodEntry, arguments: { query: 'linen' } },
+    { ...goodEntry, result: 'found it' },
+  ]) {
+    assert.throws(
+      () => parseMessageView({ ...ASSISTANT, parts: [{ ...base, tool_activity: { ...envelope, entries: [bad] } }] }, 'fixture'),
+      /activity_id is not a UUID|expected exactly \{activity_id, tool_name, state\}|tool_name is|accepted rows are done\/failed only/,
+    );
+  }
+  assert.throws(
+    () => parseMessageView({
+      ...ASSISTANT,
+      parts: [{ ...base, tool_activity: { ...envelope, entries: [first, { ...first }] } }],
+    }, 'fixture'),
+    /duplicate activity_id/,
+  );
+
+  for (const badEnvelope of [
+    { version: 2, entries: [], truncated: false },
+    { version: 1, entries: [], truncated: 'no' },
+    { version: 1, entries: [], truncated: false, incomplete: 'yes' },
+    { version: 1, entries: {}, truncated: false },
+    { version: 1, entries: [], truncated: false, arguments: [] },
+    { entries: [], truncated: false },
+    { version: 1, truncated: false },
+  ]) {
+    assert.throws(
+      () => parseMessageView({ ...ASSISTANT, parts: [{ ...base, tool_activity: badEnvelope }] }, 'fixture'),
+      /tool_activity/,
+    );
+  }
+
+  const entriesFor = (count, seed = 0) => Array.from({ length: count }, (_, index) => ({
+    activity_id: taskActivityId(seed + index + 1),
+    tool_name: index % 2 === 0 ? 'query_wardrobe' : 'get_weather',
+    state: 'done',
+  }));
+  assert.throws(
+    () => parseMessageView({
+      ...ASSISTANT,
+      parts: [{ ...base, tool_activity: { version: 1, entries: entriesFor(TASK_ACTIVITY_MAX_PER_TASK + 1), truncated: false } }],
+    }, 'fixture'),
+    /at most 16 per task/,
+  );
+  const cardsAtReplyCap = TASK_ACTIVITY_MAX_PER_REPLY / TASK_ACTIVITY_MAX_PER_TASK;
+  const fourCards = Array.from({ length: cardsAtReplyCap }, (_, index) => ({
+    ...base,
+    task_id: `task-${index + 1}`,
+    tool_activity: { version: 1, entries: entriesFor(16, index * 16), truncated: false },
+  }));
+  assert.equal(parseMessageView({ ...ASSISTANT, parts: fourCards }, 'fixture').parts.length, cardsAtReplyCap);
+  const fifthCard = {
+    ...base,
+    task_id: 'task-5',
+    tool_activity: { version: 1, entries: entriesFor(1, TASK_ACTIVITY_MAX_PER_REPLY), truncated: false },
+  };
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [...fourCards, fifthCard] }, 'fixture'),
+    /at most 64 per reply/,
+  );
+});
+
+test('#559 task_activity SSE validates live states, tools, order and optional bounded root context', () => {
+  const frame = (data) => `event: task_activity\ndata: ${JSON.stringify(data)}\n\n`;
+  const base = {
+    reply_id: ASSISTANT_MESSAGE,
+    task_id: 'call-task-1',
+    activity_id: taskActivityId(1),
+    tool_name: 'query_wardrobe',
+    state: 'running',
+    order: 0,
+  };
+  assert.deepEqual(parseReplyStream(frame(base), 'fixture').events, [{ event: 'task_activity', ...base }]);
+  for (const tool_name of ['query_wardrobe', 'get_weather']) {
+    for (const state of ['running', 'done', 'failed']) {
+      const event = parseReplyStream(frame({ ...base, tool_name, state, order: 7 }), 'fixture').events[0];
+      assert.equal(event.tool_name, tool_name);
+      assert.equal(event.state, state);
+      assert.equal(event.order, 7);
+    }
+  }
+  const context = {
+    ...base,
+    state: 'done',
+    title: 'Wardrobe research',
+    subagent_type: 'wardrobe_scout',
+    description: '😀'.repeat(200),
+  };
+  const withContext = parseReplyStream(frame(context), 'fixture').events[0];
+  assert.equal(withContext.title, 'Wardrobe research');
+  assert.equal(withContext.subagent_type, 'wardrobe_scout');
+  assert.equal(withContext.description, '😀'.repeat(200));
+  assert.equal(parseReplyStream(frame({ ...context, title: '😀'.repeat(200) }), 'fixture').events[0].title.length, 400);
+
+  for (const field of ['reply_id', 'task_id', 'activity_id', 'tool_name', 'state', 'order']) {
+    const missing = { ...base };
+    delete missing[field];
+    assert.throws(() => parseReplyStream(frame(missing), 'fixture'), new RegExp(field), `missing ${field}`);
+  }
+  for (const tool_name of ['show_wardrobe_images', 'get_weather ', '', null, 42]) {
+    assert.throws(() => parseReplyStream(frame({ ...base, tool_name }), 'fixture'), /task_activity\.tool_name/, String(tool_name));
+  }
+  for (const state of ['complete', 'cancelled', 'queued', '', null]) {
+    assert.throws(() => parseReplyStream(frame({ ...base, state }), 'fixture'), /task_activity\.state/, String(state));
+  }
+  for (const order of [-1, 1.5, '0', null]) {
+    assert.throws(() => parseReplyStream(frame({ ...base, order }), 'fixture'), /order is not an integer/, String(order));
+  }
+  assert.throws(
+    () => parseReplyStream(frame({ ...base, activity_id: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }), 'fixture'),
+    /activity_id is not a UUID/,
+  );
+  assert.throws(
+    () => parseReplyStream(frame({ ...base, arguments: { query: 'linen' } }), 'fixture'),
+    /task_activity carries the unexpected field "arguments"/,
+  );
+  for (const [field, value, pattern] of [
+    ['title', '', /task_activity\.title/],
+    ['title', 'x'.repeat(201), /task_activity\.title/],
+    ['subagent_type', 'Wardrobe Scout', /task_activity\.subagent_type/],
+    ['subagent_type', 'a'.repeat(65), /task_activity\.subagent_type/],
+    ['description', 'x'.repeat(201), /task_activity\.description/],
+    ['description', '😀'.repeat(201), /task_activity\.description/],
+    ['description', null, /task_activity\.description/],
+  ]) {
+    assert.throws(() => parseReplyStream(frame({ ...base, [field]: value }), 'fixture'), pattern, `${field} invalid`);
+  }
 });

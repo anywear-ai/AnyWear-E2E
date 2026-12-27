@@ -223,7 +223,7 @@ compose step produces.
 | Declared title | `Client version rejection contract @regression` |
 | Policy class | Full deployed system E2E |
 | Tags | `@regression` |
-| Intent | After the #559 checkpoint-memory cutover the Service global compiled floor is 27 and the Agent chat floor is 28. The deployed Service refuses a Client below 27 (old Client 26), a headerless request and a malformed header with HTTP 400 `CLIENT_VERSION_UNSUPPORTED` carrying the floor and the parsed header value, admits a Client at 27 to the bearer middleware, and keeps `/health` reachable below the floor stating the same floor. Agent `/chat/health` is a public read at any version reporting `chat_protocol: 'durable-checkpoint-v1'`, `schema_version: 8` and the existing health field `minimum_client_version` = the Service global compiled floor 27 — NOT the Agent chat floor. The Agent chat floor 28 is advertised only by the authenticated `GET /chat/capabilities` gate (`min_client_version: 28`, `durable_checkpoint` v1 and `checkpoint_memory` v1 at 28) and is proved with a valid owner bearer in `tests/agent-chat.spec.ts`. The preserved bearer-only exemption `GET /chat/deletions` has no version floor and answers exactly 401 without a token at below-floor, pre-chat-floor, headerless and at-floor versions. Service `/chat/actions/**` removal is Service-owned evidence and is not probed here (the shared edge sends `/chat/*` to the Agent) |
+| Intent | After the #559 checkpoint-memory cutover the Service global compiled floor is 27 and the Agent chat floor is 28. The deployed Service refuses a Client below 27 (old Client 26), a headerless request and a malformed header with HTTP 400 `CLIENT_VERSION_UNSUPPORTED` carrying the floor and the parsed header value, admits a Client at 27 to the bearer middleware, and keeps `/health` reachable below the floor stating the same floor. Agent `/chat/health` is a public read at any version reporting `chat_protocol: 'durable-checkpoint-v1'`, `schema_version: 8` and the existing health field `minimum_client_version` = the Service global compiled floor 27 — NOT the Agent chat floor. The Agent chat floor 28 is advertised only by the authenticated `GET /chat/capabilities` gate (`min_client_version: 28`, `durable_checkpoint`, `checkpoint_memory`, `structured_proposals` and `task_activity` all v1 at 28) and is proved with a valid owner bearer in `tests/agent-chat.spec.ts`. The preserved bearer-only exemption `GET /chat/deletions` has no version floor and answers exactly 401 without a token at below-floor, pre-chat-floor, headerless and at-floor versions. Service `/chat/actions/**` removal is Service-owned evidence and is not probed here (the shared edge sends `/chat/*` to the Agent) |
 | Current caller | The `full` operation of the protected gate entry, through the release-gating selection. `test:smoke` does not select it |
 | Assertion boundary | Deployed Service and Agent HTTP contract only: no Client UI, no identity and no provider call. It proves the Service pre-auth version gate, the public Agent chat health declaration and the bearer-only deletion-receipt exemption; it does not prove an authenticated handler |
 | Actual operation | Reads `E2E_SERVICE_URL`, reads the live floor from the Service's own `/health` and asserts it is 27 and equals `minimum-supported-client.json`, then issues unauthenticated Service requests below the floor (26), headerless and malformed; at the floor 27 it expects 401; `/health` below the floor still answers 200 with floor 27. The second test reads Service `/health` floor 27, probes Agent `/chat/health` headerless and at 26/28 for 200 with `durable-checkpoint-v1`, schema 8 and the existing health field `minimum_client_version` = Service floor 27, and probes `GET /chat/deletions` at 26, 27, headerless and 28 for exactly 401 (never `CLIENT_VERSION_UNSUPPORTED`) |
@@ -306,8 +306,8 @@ deployed candidate scenario); passing them never proves a deployed implementatio
 The qualified tuple is Client compiled **28** / Agent chat floor **28** / Service global
 compiled floor **27**. `GET /chat/capabilities` must return the exact JSON with
 `chat_protocol: 'durable-checkpoint-v1'`, `min_client_version: 28`,
-`durable_checkpoint: {version: 1, min_client_version: 28}` and
-`checkpoint_memory: {version: 1, min_client_version: 28}` and none of the retired
+`durable_checkpoint`, `checkpoint_memory`, `structured_proposals` and `task_activity`
+all `{version: 1, min_client_version: 28}` and none of the retired
 `durable_messages` or `native_thread_tree` members. `/chat/health` reports the same
 protocol, Agent schema **8** and the existing health field `minimum_client_version` =
 Service global compiled floor **27** (NOT the chat floor); the Agent chat floor **28** is
@@ -331,7 +331,7 @@ non-submitted VTO states, a legacy card and every wardrobe action. Legacy cards 
 optional `legacy: true`. The `Idempotency-Key` of a send/edit/reload is the owner-wide R-b request key, and the
 response is `{conversation_id, turn_id, user_message_id, assistant_message_id,
 reply_id, duplicate}`. The reply SSE stream is ephemeral (`snapshot`, `status`,
-`delta`, `tool`, `done`, keepalive comments; no `id`, no `[DONE]`), `done` follows the
+`delta`, `tool`, `task_activity`, `done`, keepalive comments; no `id`, no `[DONE]`), `done` follows the
 terminal visible pointer commit, and a reload reads the accepted pointer, never stream
 text. Reply controls use `GET /chat/replies/{reply_id}`, `POST /chat/replies/{reply_id}/stop`
 and the four guarded Agent card transitions under
@@ -358,20 +358,70 @@ deterministic path that forces the live model to call the read-only
 is claimed; that rendering belongs to Client-owned component/browser tests and
 this change is offline DTO/parser coverage only.
 
-The same optional `event: tool` extension adds two bounded facts only on a `task`
+The same optional `event: tool` extension adds bounded facts only on a `task`
 start frame: `subagent_type` (valid lowercase identifier ≤64 chars,
-`/^[a-z][a-z0-9_-]*$/`) and `description` (a string of at most 200 Unicode code
-points, so 200 emoji is legitimate), parsed by the Agent from root task call args.
+`/^[a-z][a-z0-9_-]*$/`), `title` (non-empty, ≤200 Unicode code points) and
+`description` (a string of at most 200 Unicode code points, so 200 emoji is
+legitimate), parsed by the Agent from root task call args.
 Malformed values are omitted by the Agent; other tools/phases omit both. The history
 `TaskCardPart` also admits the Agent-public optional `subagent_type`, which the E2E
 parser validates by the same identifier rule and preserves when present (absent
 otherwise). The E2E tool-event parser/types and pure-Node tests accept and validate
 these fields (wrong types, oversize values, non-identifier `subagent_type`, or
-either event field on a non-task-start frame are rejected) and verify uppercase UUID
+any event field on a non-task-start frame are rejected) and verify uppercase UUID
 hex is rejected where the DTO parsers require a canonical lowercase UUID. This is
 offline DTO/parser coverage only: no candidate assertion or deployed proof is added
 for these fields. Full accepted child-transcript restoration is pending an
 Analysis/Meta amendment and is not claimed by this E2E change.
+
+**Structured native proposals (Meta #427/#428, contract §9.2–§10).** Capabilities add
+the positive gates `structured_proposals: {version:1,min_client_version:28}` and
+`task_activity: {version:1,min_client_version:28}`; the E2E capability parser and
+candidate tuple assertion require both exact gates. A new Client requires
+`structured_proposals` and refuses an old fence-producing Agent; old Client + new
+Agent stays compatible on the same DTO/stream because proposal records are
+suppressed. Drain/exclude old writers before native admission, and never roll back
+to an old writer after native turns. Mixed-fleet, drain and rollback rules are
+offline contract pins plus Client/Agent tests, not deployed E2E evidence. The three
+exact root-only tools (`anywear_propose_vto_outfit`, `anywear_propose_vto_items`,
+`anywear_propose_wardrobe_add_item`) and their acknowledgements never appear in
+public history, SSE or generic tool UI; the E2E DTO/stream parser rejects exactly
+those reserved names in public `tool_call`/`tool_result`/`tool` records, while old
+or misspelled names remain ordinary tools. Invalid or malformed proposals settle
+`complete` with zero cards, no error code and no notice; `proposal_not_registered`
+is not used for ordinary invalid proposals. `ActionPart` is unchanged and a new-prose
+fence is not parsed into a card. Accepted legacy machine-formatted text may be
+omitted by the Client with fixed disclosure `Legacy machine-formatted text was
+omitted. Saved action cards are authoritative.` plus an incomplete notice where
+applicable. E2E offline tests pin the reserved-tool rejection, invalid-proposal
+settlement constants and disclosure fixture; no deployed proof is claimed. The
+candidate action-card scenarios still wait for an accepted manifest `ActionPart`
+after a natural try-on sentence and do not inspect suppressed proposal calls or the
+invalid-proposal matrix (Agent/Client tests).
+
+**O7 compact task activity (approved companion).** `TaskCardPart` gains optional
+`tool_activity: {version:1, entries:[{activity_id,tool_name,state}],
+truncated:boolean, incomplete?:boolean}`. Entries are ordered and deduped:
+`activity_id` is a canonical lowercase UUID, `tool_name` is only `query_wardrobe` or
+`get_weather`, and accepted `state` is terminal `done`/`failed` (running is
+live-only). Caps are 16 per task, 64 per reply and an 8192 UTF-8-byte envelope;
+entries contain no arguments/results. The additive ephemeral SSE `task_activity`
+event carries `{reply_id,task_id,activity_id,tool_name,state:'running'|'done'|'failed',order}`
+plus optional bounded root `title`, `subagent_type` (≤64 lowercase identifier) and
+`description` (≤200 Unicode code points); the E2E parser validates both shapes
+strictly and tests the caps, duplicates, live states and unknown fields. No
+deterministic deployed path forces the read-only scout tools, so no candidate
+assertion or live proof is added; an absent `tool_activity` is the valid
+summary-only fallback. Full child transcript restoration remains out of scope and
+pending Analysis/Meta amendment.
+
+**A2 Stop semantics.** The cancelled snapshot may preserve the latest durably
+checkpointed visible partial; a displayed but uncheckpointed tail, including an
+entire in-flight first response, may be lost on Stop or reload. Stop adds no new
+public status, error code or dedicated field; existing `cancelled`/`stopped` remain.
+The Stop candidate asserts the terminal cancelled status/timestamp, accepted-history
+visibility and stable retry, but no partial-text completeness. This is an offline
+semantics pin and documentation boundary, not deployed E2E evidence.
 
 All ten scenarios declare `retries: 0` (one serial file) and lease one worker-pool
 identity through `useCheckpointChatAttempt()`: `DirectTeardown` is registered before
@@ -393,7 +443,7 @@ Development.
 | Sub-scenario title | `advertises the exact checkpoint tuple and refuses old callers and retired surfaces` |
 | Policy class | Full deployed system E2E |
 | Tags | `@regression @full-stack` |
-| Intent | The deployed Agent and Service state the exact #559 tuple: capabilities = the settled `durable-checkpoint-v1` + `durable_checkpoint` v1 + `checkpoint_memory` v1 JSON at `min_client_version: 28`; `/chat/health` = protocol `durable-checkpoint-v1`, schema 8, existing health `minimum_client_version` = Service global floor 27 (the chat floor 28 comes only from the capability gate); Service `/health` floor 27 and `/readyz` schema 34. Old Client 26 and pre-floor 27 are refused on stateful Agent `/chat/**` with HTTP 400 `CLIENT_VERSION_UNSUPPORTED` (`minimum_client_version: 28`, `received_client_version`), Client 28 is admitted, public health/readiness and bearer-only `GET /chat/deletions` stay exempt, and the retired Agent route paths answer 404 at the deployed edge (Service `/chat/actions/**` removal is Service-owned evidence and is not probed here). |
+| Intent | The deployed Agent and Service state the exact #559 tuple: capabilities = the settled `durable-checkpoint-v1` + `durable_checkpoint`, `checkpoint_memory`, `structured_proposals` and `task_activity` all v1 JSON at `min_client_version: 28`; `/chat/health` = protocol `durable-checkpoint-v1`, schema 8, existing health `minimum_client_version` = Service global floor 27 (the chat floor 28 comes only from the capability gate); Service `/health` floor 27 and `/readyz` schema 34. Old Client 26 and pre-floor 27 are refused on stateful Agent `/chat/**` with HTTP 400 `CLIENT_VERSION_UNSUPPORTED` (`minimum_client_version: 28`, `received_client_version`), Client 28 is admitted, public health/readiness and bearer-only `GET /chat/deletions` stay exempt, and the retired Agent route paths answer 404 at the deployed edge (Service `/chat/actions/**` removal is Service-owned evidence and is not probed here). |
 | Current caller | The `full` operation of the protected gate entry, through the release-gating `@regression` selection, on the later authorized tuple. `test:smoke` does not select it |
 | Assertion boundary | Deployed Agent HTTP identity/capability/health/readiness and refusal contract, the Service `/health` + `/readyz` declarations, and the removed-route surface; no Client UI and no provider call |
 | Actual operation | Reads `/build-metadata.json` (`client_version` 28), `GET /chat/health`, `/chat/readyz`, `/chat/capabilities`, Service `/health` and `/readyz`; probes every principal stateful Agent route with a valid owner bearer at Client 26 and 27 (typed 400) and at 28 (200); reads public health/readiness below the floor; checks `GET /chat/deletions` is 401 without bearer and 200 with bearer at Client 26; probes the retired AG-UI/run/tree/`/chat/threads/{id}/messages` Agent route paths with a floor-valid owner bearer for 404; reads `/chat/health.minimum_client_version` = 27 and `/chat/capabilities.min_client_version` = 28 as the pair (Service floor vs chat floor) |
@@ -406,7 +456,7 @@ Development.
 | Evidence level | Release gate, when the complete selection and the pre/post identity checks pass; local Development validation is static only |
 | Disposition | Retain |
 | Cleanup contract | Attempt-scoped `DirectTeardown`: register before the first probe, bind the owner subject after sign-in; the scenario creates no business resource, so teardown has nothing captured and closes the acknowledgement. The worker-lease fixture deletes the captured Cognito identity and releases the pool address |
-| Verification rationale | The tuple, capability JSON and floor refusal are the deployed Agent/Service middleware behaviour and can only be read from the live wire. The parser (`tests/support/agent-chat.ts`) validates the exact capability member set; the pure decision rules and constants (`scripts/checkpoint-memory-contract.mjs`) have offline tests in `scripts/checkpoint-memory-contract.test.mjs`. The paired floor check reads `/chat/health.minimum_client_version` as the Service global floor 27 and the Agent chat floor 28 from `/chat/capabilities` (offline `validateCheckpointTupleDeclaration` pins the accept/refuse pairing, including missing/low capabilities and wrong protocol/schema). The Service `/health` floor equals `minimum-supported-client.json` (27) and `/readyz` states `schema_version: 34` only; the E2E reads no database, so Recovery-A journal 41, exactly zero `service_actions` rows/null `service_action_id` links, the removed columns and preservation digests are Service/Infra qualification evidence, not observed here. The four saver tables and migration rows 0..5, the exact saver declaration/readiness validator and the role waiver are offline contract pins (`scripts/checkpoint-memory-contract.mjs`); the deployed gate downloads no Agent artifact bytes and these are not claimed as implemented-state proof |
+| Verification rationale | The tuple, capability JSON and floor refusal are the deployed Agent/Service middleware behaviour and can only be read from the live wire. The parser (`tests/support/agent-chat.ts`) validates the exact capability member set and asserts the positive `structured_proposals` and `task_activity` gates at version 1 / min_client_version 28; the pure decision rules and constants (`scripts/checkpoint-memory-contract.mjs`) have offline tests in `scripts/checkpoint-memory-contract.test.mjs`. The paired floor check reads `/chat/health.minimum_client_version` as the Service global floor 27 and the Agent chat floor 28 from `/chat/capabilities` (offline `validateCheckpointTupleDeclaration` pins the accept/refuse pairing, including missing/low capabilities and wrong protocol/schema). The Service `/health` floor equals `minimum-supported-client.json` (27) and `/readyz` states `schema_version: 34` only; the E2E reads no database, so Recovery-A journal 41, exactly zero `service_actions` rows/null `service_action_id` links, the removed columns and preservation digests are Service/Infra qualification evidence, not observed here. The four saver tables and migration rows 0..5, the exact saver declaration/readiness validator and the role waiver are offline contract pins (`scripts/checkpoint-memory-contract.mjs`); the deployed gate downloads no Agent artifact bytes and these are not claimed as implemented-state proof |
 | Red result means | A release-gating product failure in the tuple, capability JSON, Agent schema/health, Service floor/schema, a stateful Agent route admitting Client 26/27, an exemption becoming version-gated, or a retired route still answering. A changed tuple or an unreadable identity is a named failure, never a skip |
 
 #### Conversation-scoped durable memory — three turns, one reload read and one retry
@@ -502,7 +552,7 @@ Development.
 | Evidence level | Release gate, when the complete selection and the pre/post identity checks pass; local Development validation is static only |
 | Disposition | Retain |
 | Cleanup contract | Attempt-scoped `DirectTeardown` as in the history scenario: register before the first admission, bind the owner subject, `finalize` in `afterEach`; the worker-lease fixture deletes the captured Cognito identity and releases the pool address |
-| Verification rationale | The Stop answer is the published 200 Stop view, and the cancelled acceptance is read from history immediately afterwards. The old cancelled message is compared to its exact snapshot after the new root and after the retry, so a late worker publication would be red. The second Stop's `cancelled: false` is the published already-terminal behaviour |
+| Verification rationale | The Stop answer is the published 200 Stop view, and the cancelled acceptance is read from history immediately afterwards. The old cancelled message is compared to its exact snapshot after the new root and after the retry, so a late worker publication would be red. The second Stop's `cancelled: false` is the published already-terminal behaviour. Under the approved A2 semantics the cancelled snapshot may preserve only the latest durably checkpointed visible partial; a displayed but uncheckpointed tail, including an entire in-flight first response, may be lost on Stop or reload. The scenario therefore asserts no partial-text completeness and no new status/error/field; the terminal cancelled reply and stable accepted history remain the assertions. The A2 semantics are an offline contract pin/documentation boundary, not deployed E2E proof |
 | Red result means | A release-gating product failure: Stop reporting success without a terminal cancelled accepted reply, the cancelled reply missing from history, a second Stop not returning the actual terminal status, a late settlement overwriting the cancelled reply, or Reload duplicating the user input or failing to produce a terminal sibling |
 
 #### Conversation deletion — flat tombstone on every path and the D1 cleanup receipt
