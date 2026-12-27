@@ -813,6 +813,16 @@ test('#559 O7 TaskCardPart.tool_activity validates terminal compact rows, generi
     }, 'fixture'),
     /duplicate activity_id/,
   );
+  assert.throws(
+    () => parseMessageView({
+      ...ASSISTANT,
+      parts: [
+        { ...base, task_id: 'task-a', tool_activity: { version: 1, entries: [first], truncated: false } },
+        { ...base, task_id: 'task-b', tool_activity: { version: 1, entries: [{ ...first }], truncated: false } },
+      ],
+    }, 'fixture'),
+    /duplicate activity_id .* across task cards/,
+  );
 
   for (const badEnvelope of [
     { version: 2, entries: [], truncated: false },

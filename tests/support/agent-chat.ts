@@ -1056,11 +1056,18 @@ export function parseMessageView(value: unknown, where: string): MessageView {
   const partsRaw = raw.parts;
   if (!Array.isArray(partsRaw)) throw new Error(`${where}: message.parts is not an array`);
   const parts = partsRaw.map((part, index) => parsePart(part, `${where} part ${index}`));
-  const taskActivityCount = parts.reduce((count, part) => (
-    part.type === 'task_card' && part.tool_activity !== undefined
-      ? count + part.tool_activity.entries.length
-      : count
-  ), 0);
+  let taskActivityCount = 0;
+  const seenTaskActivityIds = new Set<string>();
+  for (const part of parts) {
+    if (part.type !== 'task_card' || part.tool_activity === undefined) continue;
+    for (const entry of part.tool_activity.entries) {
+      if (seenTaskActivityIds.has(entry.activity_id)) {
+        throw new Error(`${where}: duplicate activity_id ${entry.activity_id} across task cards in one reply`);
+      }
+      seenTaskActivityIds.add(entry.activity_id);
+    }
+    taskActivityCount += part.tool_activity.entries.length;
+  }
   if (taskActivityCount > TASK_ACTIVITY_MAX_PER_REPLY) {
     throw new Error(
       `${where}: message carries ${taskActivityCount} task tool_activity entries; at most ${TASK_ACTIVITY_MAX_PER_REPLY} per reply`,
