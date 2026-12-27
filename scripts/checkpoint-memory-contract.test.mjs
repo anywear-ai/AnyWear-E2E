@@ -99,7 +99,6 @@ const CAPABILITIES = {
   structured_proposals: { version: 1, min_client_version: 28 },
   task_activity: { version: 1, min_client_version: 28 },
   conversations: { version: 1, enabled: true },
-  try_on_selection: { version: 1, min_client_version: 28 },
   image_input: {
     available: true,
     types: ['image/jpeg', 'image/png', 'image/webp'],
@@ -188,9 +187,12 @@ test('#559 capability JSON rejects the retired Option S members and any changed 
     }, 'fixture'),
     /durable_checkpoint\.version/,
   );
+  // #529 was cancelled: the former try_on_selection capability is no longer part
+  // of the Agent contract and is rejected as an unknown extra key, never required.
+  assert.equal(CHECKPOINT_CAPABILITY_KEYS.includes('try_on_selection'), false);
   assert.throws(
-    () => validateCheckpointCapabilities({ ...CAPABILITIES, try_on_selection: { version: 1, min_client_version: 26 } }, 'fixture'),
-    /try_on_selection/,
+    () => validateCheckpointCapabilities({ ...CAPABILITIES, try_on_selection: { version: 1, min_client_version: 28 } }, 'fixture'),
+    /not exactly/,
   );
 });
 

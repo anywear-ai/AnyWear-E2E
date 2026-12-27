@@ -44,7 +44,6 @@ const CAPABILITIES = {
   structured_proposals: { version: 1, min_client_version: 28 },
   task_activity: { version: 1, min_client_version: 28 },
   conversations: { version: 1, enabled: true },
-  try_on_selection: { version: 1, min_client_version: 28 },
   image_input: {
     available: true,
     types: ['image/jpeg', 'image/png', 'image/webp'],
@@ -109,6 +108,11 @@ test('#559 parser reads the exact durable-checkpoint capabilities and rejects Op
     () => parseAgentCapabilities({ ...CAPABILITIES, durable_messages: { version: 1, min_client_version: 26 } }, 'fixture'),
     /not exactly/,
   );
+  // #529 was cancelled: try_on_selection is no longer a required or accepted capability.
+  assert.throws(
+    () => parseAgentCapabilities({ ...CAPABILITIES, try_on_selection: { version: 1, min_client_version: 28 } }, 'fixture'),
+    /not exactly/,
+  );
   assert.throws(() => parseAgentCapabilities({ ...CAPABILITIES, chat_protocol: 'durable-messages-v1' }, 'fixture'), /chat_protocol/);
   assert.throws(
     () => parseAgentCapabilities({ ...CAPABILITIES, image_input: { ...CAPABILITIES.image_input, max_bytes: 1 } }, 'fixture'),
@@ -130,7 +134,6 @@ test('#559 MessageView reads the full allowlisted part union and action state, n
     ...ASSISTANT,
     parts: [
       { type: 'image', image_id: 'owned-image-id', mime_type: 'image/png', width: 64, height: 64, alt: null },
-      { type: 'selection_choice', kind: 'vto.start', payload: { outfit_id: CONVERSATION } },
       {
         type: 'task_card', task_id: 'task-1', title: 'Wardrobe scout', state: 'done',
         children: [{ role: 'assistant', text: 'Found a linen set.', state: 'done' }],
@@ -146,10 +149,22 @@ test('#559 MessageView reads the full allowlisted part union and action state, n
     ],
   }, 'fixture');
   assert.deepEqual(rich.parts.map((part) => part.type), [
-    'image', 'selection_choice', 'task_card', 'tool_call', 'tool_call', 'tool_result', 'image_activity', 'action',
+    'image', 'task_card', 'tool_call', 'tool_call', 'tool_result', 'image_activity', 'action',
   ]);
-  assert.equal(rich.parts[7].state, 'allow_intent');
-  assert.equal(rich.parts[7].disclosed_cost, null);
+  assert.equal(rich.parts[6].state, 'allow_intent');
+  assert.equal(rich.parts[6].disclosed_cost, null);
+
+  // #529 "Change selection" was cancelled: selection_choice is no longer a public
+  // part type for either role, never allowlisted or parsed.
+  for (const message of [ASSISTANT, USER]) {
+    assert.throws(
+      () => parseMessageView({
+        ...message,
+        parts: [{ type: 'selection_choice', kind: 'vto.start', payload: { outfit_id: CONVERSATION } }],
+      }, 'fixture'),
+      /unknown message part type "selection_choice"/,
+    );
+  }
 
   for (const state of ['open', 'declined', 'allow_intent', 'unknown', 'submitted']) {
     assert.equal(parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, state }] }, 'fixture').parts[0].state, state);
@@ -687,14 +702,6 @@ test('#559 UUID parsers accept only canonical lowercase UUIDs and reject upperca
     () => parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, action_id: uppercase }] }, 'fixture'),
     /action\.action_id is not a UUID/,
   );
-  assert.throws(
-    () => parseMessageView({
-      ...ASSISTANT,
-      parts: [{ type: 'selection_choice', kind: 'vto.start', payload: { outfit_id: uppercase } }],
-    }, 'fixture'),
-    /outfit_id is not a UUID/,
-  );
-
   const receipt = {
     conversation_id: CONVERSATION,
     turn_id: 'turn-1',

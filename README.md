@@ -458,6 +458,17 @@ reply, terminal timestamp and stable accepted history, but deliberately asserts 
 partial-text completeness. The pinned semantics are offline documentation/tests,
 not deployed E2E evidence.
 
+**#529 "Change selection" cancelled.** The chooser/selection-revision feature is
+deleted. The public `MessageView.parts[]` union no longer contains
+`selection_choice`: the E2E parser rejects that part type for both user and assistant
+messages, its dedicated helper is removed and no Change selection candidate
+assertion remains. The Agent capability set no longer advertises
+`try_on_selection`; the exact capability member set drops it and a response that adds
+it back is rejected as not exactly the capability set. Ordinary outfit/item selection
+remains in the frozen direct Service request and structured proposal arguments
+(`outfit_id` / `wearable_item_ids`), with its existing validation preserved. Offline
+negative tests pin both removals; candidate-only, no deployed proof.
+
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
 platform's stability across the suite is now carried by the identity reads the run made — two,
