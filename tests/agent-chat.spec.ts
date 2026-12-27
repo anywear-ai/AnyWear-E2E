@@ -39,6 +39,7 @@ import {
   executeFrozenServiceRequest,
   listChatThreads,
   listDeletions,
+  matchVtoResultRendition,
   markActionSubmitted,
   markActionUnknown,
   messageTextOf,
@@ -58,7 +59,7 @@ import {
   retryDeletion,
   stopReply,
   streamReply,
-  vtoOutcomeImageUrlOf,
+  vtoOutcomeResultRenditionCandidates,
   waitForActionPart,
   waitForReplyTerminal,
   withAgentClientVersion,
@@ -1886,30 +1887,42 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
 
     const outcome = card.locator('[data-slot="stylist-vto-outcome"]');
     const resultImage = card.locator('[data-slot="stylist-vto-result-image"]');
+    const expectResultImageLoaded = async (): Promise<void> => {
+      await expect(resultImage).toBeVisible();
+      await expect.poll(async () => await resultImage.evaluate((node) => {
+        const image = node as HTMLImageElement;
+        return image.complete && image.naturalWidth > 0;
+      }), { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] }).toBe(true);
+    };
     await expect(outcome, 'the submitted VTO card carries the read-time outcome projection').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
     await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_WORKER_WAIT_MS });
-    await expect(resultImage).toBeVisible();
+    await expectResultImageLoaded();
     expect(outcomeReadCount(), 'the Client read the existing owner-scoped generation GET').toBeGreaterThan(0);
 
     const outcomeResponse = await page.request.get(`${serviceUrl}/vto/generations/${generationId}`, { headers });
     expect(outcomeResponse.status()).toBe(200);
     const outcomeRead = parseVtoOutcomeRead(await outcomeResponse.json(), 'the existing VTO generation GET');
     expect(outcomeRead.status).toBe('Complete');
-    const expectedImageUrl = vtoOutcomeImageUrlOf(outcomeRead);
-    expect(expectedImageUrl, 'Complete carries a fresh signed image URL').toBeTruthy();
+    // Service enqueues the display derivative asynchronously in the same transaction
+    // that makes the generation Complete. The Client stops polling at Complete, so
+    // the src it painted may be the original fallback even if this later oracle GET
+    // now includes display. Admit any fresh signed display/original/url rendition for
+    // this same imageId; never compare signed query strings across independent GETs.
+    expect(
+      vtoOutcomeResultRenditionCandidates(outcomeRead).length,
+      'the later owner-scoped Service GET exposes at least one permitted signed result rendition',
+    ).toBeGreaterThan(0);
     const renderedSrc = await resultImage.getAttribute('src');
-    expect(renderedSrc, 'the result image is painted from a fresh signed URL inside the same card').toBeTruthy();
-    // Service re-signs on every GET, so never compare signed query strings across
-    // two independent reads. Compare the stable image identity and object path;
-    // the counted page GETs and data-image-id below are the freshness evidence.
-    const renderedImageUrl = new URL(renderedSrc as string);
-    const oracleImageUrl = new URL(expectedImageUrl as string);
-    expect(renderedImageUrl.origin).toBe(oracleImageUrl.origin);
-    expect(renderedImageUrl.pathname, 'the result image uses the stable object path, not the signed query string')
-      .toBe(oracleImageUrl.pathname);
-    expect(renderedImageUrl.search.length, 'the rendered image URL is a signed URL').toBeGreaterThan(0);
-    expect(await resultImage.getAttribute('data-image-id')).toBe(outcomeRead.imageId);
+    const renderedImageId = await resultImage.getAttribute('data-image-id');
+    expect(renderedSrc, 'the result image is painted from a signed URL inside the same card').toBeTruthy();
+    expect(outcomeRead.imageId, 'Complete names its stable result image id').not.toBeNull();
+    expect(renderedImageId, 'the painted result image carries its stable data-image-id').toBe(outcomeRead.imageId);
     expect(outcomeRead.imageId).toBe(finalGeneration.imageId);
+    const matchedRendition = matchVtoResultRendition(outcomeRead, renderedSrc, renderedImageId);
+    expect(
+      matchedRendition,
+      'the painted result src is a signed https URL whose origin/pathname is an oracle-permitted rendition (display, original or url fallback) for this same imageId',
+    ).not.toBeNull();
     expect(await card.innerText(), 'the completed card shows no refund badge or claim').not.toMatch(/\brefund/i);
 
     // Oracle: no new assistant message, checkpoint publication or model run. The
@@ -1928,7 +1941,7 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
     await expect(card).toContainText('Stopping the chat reply does not cancel this request');
     await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_CARD_WAIT_MS });
-    await expect(resultImage).toBeVisible();
+    await expectResultImageLoaded();
     await expect.poll(outcomeReadCount, { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] })
       .toBeGreaterThan(readsBeforeReload);
     await page.waitForTimeout(1_000);

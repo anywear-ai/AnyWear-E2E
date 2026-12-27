@@ -23,6 +23,8 @@ import {
   parseReplyView,
   parseThreadSummary,
   parseVtoOutcomeRead,
+  matchVtoResultRendition,
+  vtoOutcomeResultRenditionCandidates,
   vtoOutcomeImageUrlOf,
 } from '../tests/support/agent-chat.ts';
 
@@ -454,6 +456,108 @@ test('#559 VTO outcome read parses the existing owner-scoped Service GET shape',
     ...complete, urls: { display: '', original: null }, url: null,
   }, 'fixture');
   assert.equal(vtoOutcomeImageUrlOf(noImage), null);
+});
+
+test('#559 VTO result oracle accepts original fallback and its delayed display derivative for the same imageId', () => {
+  const generationId = '55555555-5555-4555-8555-555555555555';
+  const imageId = '66666666-6666-4666-8666-666666666666';
+  const firstOriginal = 'https://signed.example/outfit-generations/user-1/outfit-1/execution-1.png?X-Amz-Signature=original-first';
+  const first = parseVtoOutcomeRead({
+    generation_id: generationId,
+    status: 'Complete',
+    state_version: 4,
+    imageId,
+    url: firstOriginal,
+    urls: { original: firstOriginal },
+    error_message: null,
+    created_at: '2026-12-26T00:00:00.000Z',
+    prompt_used: null,
+    rating: null,
+  }, 'delayed-derivative first read');
+  // Service marks Complete and enqueues the derivative task in the same transaction.
+  // A first observation therefore legitimately has only the original rendition.
+  assert.equal(vtoOutcomeImageUrlOf(first), firstOriginal);
+  assert.deepEqual(vtoOutcomeResultRenditionCandidates(first), [
+    { kind: 'original', url: firstOriginal },
+    { kind: 'url', url: firstOriginal },
+  ]);
+  assert.equal(matchVtoResultRendition(first, firstOriginal, imageId)?.kind, 'original');
+
+  const laterOriginal = 'https://signed.example/outfit-generations/user-1/outfit-1/execution-1.png?X-Amz-Signature=original-refreshed';
+  const laterDisplay = 'https://signed.example/outfit-generations/user-1/outfit-1/execution-1-display.webp?X-Amz-Signature=display-fresh';
+  const laterThumb = 'https://signed.example/outfit-generations/user-1/outfit-1/execution-1-thumb.webp?X-Amz-Signature=thumb-fresh';
+  const laterRaw = {
+    generation_id: generationId,
+    status: 'Complete',
+    state_version: 4,
+    imageId,
+    url: laterOriginal,
+    urls: { original: laterOriginal, display: laterDisplay, thumb: laterThumb },
+    error_message: null,
+    created_at: '2026-12-26T00:00:00.000Z',
+    prompt_used: null,
+    rating: null,
+  };
+  const later = parseVtoOutcomeRead(laterRaw, 'delayed-derivative later read');
+  assert.equal(later.stateVersion, first.stateVersion, 'a derived rendition does not bump state_version');
+  assert.equal(later.imageId, first.imageId);
+  assert.equal(vtoOutcomeImageUrlOf(later), laterDisplay, 'a later read prefers the now-present display rendition');
+  assert.deepEqual(vtoOutcomeResultRenditionCandidates(later).map(({ kind }) => kind), ['display', 'original', 'url']);
+
+  // The Client already painted the first read's original URL and stops polling at
+  // Complete. The later oracle GET may now also name display; the painted original
+  // is still a valid same-image rendition, and its refreshed signature is irrelevant.
+  const originalMatch = matchVtoResultRendition(later, firstOriginal, imageId);
+  assert.deepEqual(originalMatch, {
+    kind: 'original',
+    url: laterOriginal,
+    origin: 'https://signed.example',
+    pathname: '/outfit-generations/user-1/outfit-1/execution-1.png',
+  });
+  const displayMatch = matchVtoResultRendition(later, laterDisplay, imageId);
+  assert.deepEqual(displayMatch, {
+    kind: 'display',
+    url: laterDisplay,
+    origin: 'https://signed.example',
+    pathname: '/outfit-generations/user-1/outfit-1/execution-1-display.webp',
+  });
+
+  // The retained top-level `url` is the documented final fallback when no urls map exists.
+  const urlFallback = parseVtoOutcomeRead({
+    ...laterRaw, urls: null, url: laterOriginal,
+  }, 'url fallback read');
+  assert.equal(vtoOutcomeImageUrlOf(urlFallback), laterOriginal);
+  assert.deepEqual(vtoOutcomeResultRenditionCandidates(urlFallback), [{ kind: 'url', url: laterOriginal }]);
+  assert.equal(matchVtoResultRendition(urlFallback, laterOriginal, imageId)?.kind, 'url');
+
+  // Strictness: a different image, foreign origin, arbitrary same-origin object
+  // path, unsupported thumb rendition, unsigned/non-https URL and malformed URL
+  // all fail even though the outcome itself is valid.
+  assert.equal(matchVtoResultRendition(later, firstOriginal, '77777777-7777-4777-8777-777777777777'), null, 'data-image-id mismatch');
+  assert.equal(matchVtoResultRendition(later, laterOriginal.replace('https://signed.example', 'https://foreign.example'), imageId), null, 'foreign origin');
+  assert.equal(matchVtoResultRendition(later, 'https://signed.example/outfit-generations/user-1/outfit-1/arbitrary.png?X-Amz-Signature=x', imageId), null, 'arbitrary pathname');
+  assert.equal(matchVtoResultRendition(later, laterThumb, imageId), null, 'thumb is not a result rendition');
+  assert.equal(matchVtoResultRendition(later, 'https://signed.example/outfit-generations/user-1/outfit-1/execution-1.png', imageId), null, 'missing signature query');
+  assert.equal(matchVtoResultRendition(later, 'https://signed.example/outfit-generations/user-1/outfit-1/execution-1.png?signature=', imageId), null, 'empty signature value');
+  assert.equal(matchVtoResultRendition(later, 'http://signed.example/outfit-generations/user-1/outfit-1/execution-1.png?X-Amz-Signature=x', imageId), null, 'not https');
+  assert.equal(matchVtoResultRendition(later, 'not-a-url', imageId), null, 'malformed URL');
+  assert.equal(matchVtoResultRendition(later, 'data:image/png;base64,AAAA', imageId), null, 'inline bytes');
+
+  const unsignedDisplay = parseVtoOutcomeRead({
+    ...laterRaw,
+    urls: { original: laterOriginal, display: 'https://signed.example/outfit-generations/user-1/outfit-1/execution-1-display.webp' },
+  }, 'unsigned display read');
+  assert.deepEqual(
+    vtoOutcomeResultRenditionCandidates(unsignedDisplay).map(({ kind }) => kind),
+    ['original', 'url'],
+    'an unsigned oracle display URL is not a permitted rendition',
+  );
+
+  const pending = parseVtoOutcomeRead({
+    ...laterRaw, status: 'Pending', state_version: 1, imageId: null, url: null, urls: null,
+  }, 'pending read');
+  assert.deepEqual(vtoOutcomeResultRenditionCandidates(pending), []);
+  assert.equal(matchVtoResultRendition(pending, laterOriginal, imageId), null);
 });
 
 test('#559 delete receipt and flat not-found readers match the published shapes', () => {
