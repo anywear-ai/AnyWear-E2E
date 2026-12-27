@@ -359,17 +359,28 @@ outcome enters checkpoints or the manifest, no new assistant message or model ru
 created, and there is no new Service route/DDL or Agent SSE. The Client Allow candidate
 asserts the happy path on the deployed tuple: the submitted card reads the existing
 owner-scoped GET (counted page GETs), paints the `Complete` result image inside the
-same card with `data-image-id` and a signed URL whose stable object path matches the
-Service read (never comparing signature strings across independent GETs), keeps Agent
-state `submitted` with `effect_id` equal to the generation id, publishes no new message
-or checkpoint, and a reload/focus re-reads the outcome without another Allow POST.
+same card and proves that `<img>` actually loaded (`complete && naturalWidth > 0`) with
+`data-image-id` matching the Service read and final generation imageId. Its signed https
+src must match the origin/pathname of any oracle-permitted display/original/url-fallback
+rendition set for that same imageId (never comparing signature strings across independent
+GETs): Service enqueues the display derivative asynchronously in the same transaction as
+Complete, so the first Complete read may expose only original/url and a later GET may add
+display with the same imageId/state_version; both painted outcomes are valid. A different
+imageId, foreign origin, arbitrary pathname, unsupported thumb or unsigned URL is rejected.
+It keeps Agent state `submitted` with `effect_id` equal to the generation id, publishes
+no new message or checkpoint, and a reload/focus re-reads the outcome without another
+Allow POST.
 Failure/unavailable copy, the ~10s cadence, hidden-document stop, `state_version`
 ordering, historical-branch projection, split accepted-retry (`/submitted` only; never
 Allow again), genuinely unresolved same-key retry and wardrobe accepted-only
 `Check Wardrobe` with no polling are covered by Client-owned component/browser tests;
-the E2E offline contract tests pin only the DTO `effect_id` rule and the poll-gate
-vocabulary, not implementation behaviour. They are not claimed as deployed E2E
-evidence.
+the E2E offline contract tests pin the DTO `effect_id` rule and the poll-gate vocabulary
+and add `matchVtoResultRendition`/`vtoOutcomeResultRenditionCandidates` coverage: an
+original-only Complete first read followed by the same state_version read with display
+accepts both as the same imageId, while mismatched data-image-id, foreign origin,
+arbitrary pathname, unsupported thumb and unsigned/non-https/malformed URLs are rejected.
+That deterministic delayed-derivative regression is pure Node helper coverage, not
+deployed E2E evidence.
 
 **`show_wardrobe_images` image_activity DTO.** The public history `MessageView.parts[]`
 union also admits a structured `image_activity` part projected from a successful root

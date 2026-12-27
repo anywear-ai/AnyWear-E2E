@@ -1105,6 +1105,96 @@ export function vtoOutcomeImageUrlOf(outcome: VtoOutcomeRead): string | null {
   return outcome.url !== null && outcome.url.length > 0 ? outcome.url : null;
 }
 
+export type VtoResultRenditionKind = 'display' | 'original' | 'url';
+
+export interface VtoResultRenditionCandidate {
+  readonly kind: VtoResultRenditionKind;
+  readonly url: string;
+}
+
+export interface VtoResultRenditionMatch extends VtoResultRenditionCandidate {
+  readonly origin: string;
+  readonly pathname: string;
+}
+
+/**
+ * All signed result-rendition URLs a Client may have painted from an outcome
+ * carrying this imageId. `display` and `original` are both admitted: the Client
+ * prefers display, but may already have rendered original from an earlier read
+ * because the Service enqueues the display derivative asynchronously in the same
+ * transaction that marks the generation Complete. The retained `url` is the
+ * documented original fallback. `thumb` is not a result-image rendition, and a
+ * non-Complete outcome or a missing imageId yields no candidates.
+ */
+export function vtoOutcomeResultRenditionCandidates(outcome: VtoOutcomeRead): readonly VtoResultRenditionCandidate[] {
+  if (outcome.status !== 'Complete' || outcome.imageId === null) return [];
+  const candidates: VtoResultRenditionCandidate[] = [];
+  const pushIfSigned = (kind: VtoResultRenditionKind, url: string | null | undefined): void => {
+    if (typeof url === 'string' && url.length > 0 && signedResultImageUrl(url) !== null) {
+      candidates.push({ kind, url });
+    }
+  };
+  const display = outcome.urls?.display;
+  pushIfSigned('display', display);
+  const original = outcome.urls?.original;
+  pushIfSigned('original', original);
+  pushIfSigned('url', outcome.url);
+  return candidates;
+}
+
+/**
+ * A result image URL must be an https URL with a nonempty query signature and no
+ * embedded credentials or fragment. Service signs each rendition with its own
+ * query, so callers compare only the normalized origin and pathname; the signed
+ * query strings are intentionally never compared across independent GETs.
+ */
+function signedResultImageUrl(raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username.length > 0 || url.password.length > 0 || url.hash.length > 0) {
+    return null;
+  }
+  if (url.search.length <= 1) return null;
+  if (![...url.searchParams.values()].some((value) => value.length > 0)) return null;
+  return url;
+}
+
+/**
+ * Match the painted VTO result against any permitted rendition of the SAME
+ * outcome image. Returns null for mismatched data-image-id, unsigned or malformed
+ * URLs, foreign origins, arbitrary same-origin paths, or a non-Complete/no-image
+ * outcome. This is deliberately a strict origin+pathname allowlist: neither an
+ * unrelated object path nor an unsupported rendition (for example `thumb`) passes.
+ */
+export function matchVtoResultRendition(
+  outcome: VtoOutcomeRead,
+  renderedSrc: string | null | undefined,
+  renderedImageId: string | null | undefined,
+): VtoResultRenditionMatch | null {
+  if (outcome.status !== 'Complete' || outcome.imageId === null || !isUuid(outcome.imageId)) return null;
+  if (renderedImageId !== outcome.imageId) return null;
+  if (typeof renderedSrc !== 'string' || renderedSrc.length === 0) return null;
+  const renderedUrl = signedResultImageUrl(renderedSrc);
+  if (renderedUrl === null) return null;
+  for (const candidate of vtoOutcomeResultRenditionCandidates(outcome)) {
+    const oracleUrl = signedResultImageUrl(candidate.url);
+    if (oracleUrl === null) continue;
+    if (renderedUrl.origin === oracleUrl.origin && renderedUrl.pathname === oracleUrl.pathname) {
+      return {
+        kind: candidate.kind,
+        url: candidate.url,
+        origin: oracleUrl.origin,
+        pathname: oracleUrl.pathname,
+      };
+    }
+  }
+  return null;
+}
+
 export function parseVtoOutcomeRead(value: unknown, where: string): VtoOutcomeRead {
   const raw = assertRecord(value, where, 'VtoStatusResponse');
   const status = raw.status;
