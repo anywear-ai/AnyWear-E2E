@@ -265,7 +265,6 @@ export interface AgentCapabilities {
   readonly structuredProposals: AgentCapabilityGate;
   readonly taskActivity: AgentCapabilityGate;
   readonly conversations: { readonly version: number; readonly enabled: boolean };
-  readonly tryOnSelection: AgentCapabilityGate;
   readonly imageInput: AgentImageInputCapability;
   readonly imageOutput: AgentImageOutputCapability;
 }
@@ -317,10 +316,6 @@ export function parseAgentCapabilities(body: unknown, where: string): AgentCapab
   if (conversationsRaw.version !== 1 || conversationsRaw.enabled !== true) {
     throw new Error(`${where}: conversations is not the contracted {version: 1, enabled: true}`);
   }
-  const tryOnRaw = assertRecord(record.try_on_selection, where, 'try_on_selection');
-  if (tryOnRaw.version !== 1 || tryOnRaw.min_client_version !== 28) {
-    throw new Error(`${where}: try_on_selection is not the contracted {version: 1, min_client_version: 28}`);
-  }
   const durable = assertRecord(record.durable_checkpoint, where, 'durable_checkpoint');
   const memory = assertRecord(record.checkpoint_memory, where, 'checkpoint_memory');
   return {
@@ -337,10 +332,6 @@ export function parseAgentCapabilities(body: unknown, where: string): AgentCapab
     structuredProposals: validated.structuredProposals,
     taskActivity: validated.taskActivity,
     conversations: { version: conversationsRaw.version, enabled: conversationsRaw.enabled },
-    tryOnSelection: {
-      version: tryOnRaw.version,
-      minClientVersion: tryOnRaw.min_client_version,
-    },
     imageInput,
     imageOutput,
   };
@@ -555,12 +546,6 @@ export interface ImagePart {
   readonly alt: string | null;
 }
 
-export interface SelectionChoicePart {
-  readonly type: 'selection_choice';
-  readonly kind: 'vto.start';
-  readonly payload: { readonly outfit_id?: string; readonly wearable_item_ids?: readonly string[] };
-}
-
 export interface TaskCardChild {
   readonly role: 'assistant';
   readonly text: string;
@@ -668,14 +653,13 @@ export const SUBAGENT_TYPE_IDENTIFIER = /^[a-z][a-z0-9_-]*$/;
 export type MessagePart =
   | TextPart
   | ImagePart
-  | SelectionChoicePart
   | TaskCardPart
   | ActionPart
   | ToolCallPart
   | ToolResultPart
   | ImageActivityPart;
 
-export type UserMessagePart = TextPart | ImagePart | SelectionChoicePart;
+export type UserMessagePart = TextPart | ImagePart;
 
 export interface MessageView {
   readonly message_id: string;
@@ -765,24 +749,6 @@ function parseTaskCardChild(value: unknown, where: string): TaskCardChild {
     throw new Error(`${where}: task_card child state is ${JSON.stringify(raw.state)}`);
   }
   return { role: 'assistant', text, state: raw.state };
-}
-
-function parseSelectionPayload(value: unknown, where: string): SelectionChoicePart['payload'] {
-  const raw = assertRecord(value, where, 'selection_choice.payload');
-  const hasOutfit = Object.hasOwn(raw, 'outfit_id');
-  const hasItems = Object.hasOwn(raw, 'wearable_item_ids');
-  if (hasOutfit === hasItems) {
-    throw new Error(`${where}: selection_choice.payload must carry exactly one of outfit_id or wearable_item_ids`);
-  }
-  if (hasOutfit) return { outfit_id: assertUuid(raw.outfit_id, where, 'selection_choice.payload.outfit_id') };
-  if (!Array.isArray(raw.wearable_item_ids) || raw.wearable_item_ids.length === 0) {
-    throw new Error(`${where}: selection_choice.payload.wearable_item_ids is not a non-empty array`);
-  }
-  return {
-    wearable_item_ids: raw.wearable_item_ids.map((id, index) => (
-      assertUuid(id, where, `selection_choice.payload.wearable_item_ids[${index}]`)
-    )),
-  };
 }
 
 /**
@@ -910,9 +876,6 @@ function parsePart(value: unknown, where: string): MessagePart {
         height: value.height === null ? null : assertInteger(value.height, where, 'image.height', 0),
         alt: value.alt === null ? null : assertString(value.alt, where, 'image.alt'),
       };
-    case 'selection_choice':
-      if (value.kind !== 'vto.start') throw new Error(`${where}: selection_choice.kind is ${JSON.stringify(value.kind)}`);
-      return { type: 'selection_choice', kind: 'vto.start', payload: parseSelectionPayload(value.payload, where) };
     case 'task_card': {
       const title = assertString(value.title, where, 'task_card.title');
       if (title.length > 200) throw new Error(`${where}: task_card.title is over the 200-char bound`);
@@ -2585,10 +2548,6 @@ export async function waitForActionPart(
 
 export function actionPartsOf(parts: readonly MessagePart[]): readonly ActionPart[] {
   return parts.filter((part): part is ActionPart => part.type === 'action');
-}
-
-export function selectionChoicePartsOf(parts: readonly MessagePart[]): readonly SelectionChoicePart[] {
-  return parts.filter((part): part is SelectionChoicePart => part.type === 'selection_choice');
 }
 
 export function messageTextOf(message: MessageView): string {

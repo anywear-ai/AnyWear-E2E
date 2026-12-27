@@ -130,13 +130,13 @@ function sortedUnique(values, where, field) {
 
 /**
  * The exact top-level member set of the settled #559 capability JSON. The retired
- * Option S `durable_messages` capability and the retired `native_thread_tree` member
- * must be absent, never merely false.
+ * Option S `durable_messages` capability, the retired `native_thread_tree` member and
+ * the cancelled #529 `try_on_selection` capability must be absent, never merely false.
  */
 export const CHECKPOINT_CAPABILITY_KEYS = Object.freeze([
   'chat_protocol', 'min_client_version', 'durable_checkpoint', 'checkpoint_memory',
   'structured_proposals', 'task_activity',
-  'conversations', 'try_on_selection', 'image_input', 'image_output',
+  'conversations', 'image_input', 'image_output',
 ]);
 
 function assertExactKeys(value, expected, where, field) {
@@ -172,7 +172,8 @@ function parseCapabilityGate(value, where, member) {
  * Validate the deployed `GET /chat/capabilities` advertisement against the settled #559
  * tuple. The protocol, `durable_checkpoint` v1 and `checkpoint_memory` v1 all state
  * `min_client_version` 28, the top-level member set is exact, and the retired Option S
- * `durable_messages` capability / `native_thread_tree` member are absent.
+ * `durable_messages` / `native_thread_tree` members and the cancelled #529
+ * `try_on_selection` capability are absent.
  */
 export function validateCheckpointCapabilities(body, where = 'GET /chat/capabilities') {
   const value = assertObject(body, where);
@@ -198,10 +199,6 @@ export function validateCheckpointCapabilities(body, where = 'GET /chat/capabili
   const conversations = assertObject(value.conversations, where, 'conversations');
   if (conversations.version !== 1 || conversations.enabled !== true) {
     throw new Error(`${where}: conversations is not {version: 1, enabled: true} (${JSON.stringify(conversations)})`);
-  }
-  const tryOnSelection = assertObject(value.try_on_selection, where, 'try_on_selection');
-  if (tryOnSelection.version !== 1 || tryOnSelection.min_client_version !== 28) {
-    throw new Error(`${where}: try_on_selection is not {version: 1, min_client_version: 28}`);
   }
   const imageInput = assertObject(value.image_input, where, 'image_input');
   if (imageInput.available !== true && imageInput.available !== false) {

@@ -653,7 +653,6 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
     expect(capabilities.structuredProposals, 'positive native structured-proposal capability').toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.taskActivity, 'positive O7 compact task-activity capability').toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.conversations).toEqual({ version: 1, enabled: true });
-    expect(capabilities.tryOnSelection).toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.imageInput.maxImagesPerMessage).toBe(4);
     expect(typeof capabilities.imageInput.visionModelConfigured).toBe('boolean');
     expect(capabilities.imageOutput.maxImagesPerMessage).toBe(4);
@@ -845,7 +844,7 @@ test.describe('Checkpoint memory conversation history qualification @regression 
         'status', 'terminal_at', 'version',
       ]);
       for (const part of message.parts as Record<string, unknown>[]) {
-        expect(['text', 'image', 'selection_choice', 'task_card', 'action', 'tool_call', 'tool_result', 'image_activity'])
+        expect(['text', 'image', 'task_card', 'action', 'tool_call', 'tool_result', 'image_activity'])
           .toContain(part.type);
       }
     }
