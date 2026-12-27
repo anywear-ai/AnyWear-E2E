@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   IMAGE_ACTIVITY_NAME_MAX,
+  TASK_EVENT_DESCRIPTION_MAX,
+  TASK_EVENT_SUBAGENT_TYPE_MAX,
   errorCodeOf,
   isFlatNotFoundBody,
   parseAdmissionReceipt,
@@ -554,5 +556,67 @@ test('#559 tool SSE end frame accepts optional image_activity descriptors only f
     'not-an-array',
   ]) {
     assert.throws(() => parseReplyStream(frame({ ...base, images }), 'fixture'), /images|image_id|expected exactly/);
+  }
+});
+
+test('#559 task start tool frame accepts optional bounded subagent_type/description and rejects them elsewhere', () => {
+  const base = {
+    reply_id: ASSISTANT_MESSAGE, phase: 'start', tool_call_id: 'call-task', name: 'task', ok: null,
+  };
+  const frame = (data) => `event: tool\ndata: ${JSON.stringify(data)}\n\n`;
+
+  const withFacts = parseReplyStream(
+    frame({ ...base, subagent_type: 'wardrobe_scout', description: 'Find wardrobe facts' }),
+    'fixture',
+  );
+  assert.equal(withFacts.events[0].subagent_type, 'wardrobe_scout');
+  assert.equal(withFacts.events[0].description, 'Find wardrobe facts');
+  assert.equal(withFacts.events[0].images, undefined);
+
+  // Both are independently optional; the bare task start frame remains valid.
+  const plain = parseReplyStream(frame(base), 'fixture');
+  assert.equal(plain.events[0].subagent_type, undefined);
+  assert.equal(plain.events[0].description, undefined);
+  assert.equal(parseReplyStream(frame({ ...base, subagent_type: 'wardrobe_scout' }), 'fixture').events[0].description, undefined);
+  assert.equal(parseReplyStream(frame({ ...base, description: 'Find wardrobe facts' }), 'fixture').events[0].subagent_type, undefined);
+
+  const maxType = 'a'.repeat(TASK_EVENT_SUBAGENT_TYPE_MAX);
+  assert.equal(parseReplyStream(frame({ ...base, subagent_type: maxType }), 'fixture').events[0].subagent_type, maxType);
+  assert.equal(parseReplyStream(frame({ ...base, subagent_type: 'a-b_c9' }), 'fixture').events[0].subagent_type, 'a-b_c9');
+  for (const subagent_type of ['Wardrobe Scout', 'wardrobe scout', 'Wardrobe_scout', 'wardrobe.scout', '1scout', 'scout!', 'a'.repeat(65), '', null, 42]) {
+    assert.throws(
+      () => parseReplyStream(frame({ ...base, subagent_type }), 'fixture'),
+      /tool\.subagent_type is not a lowercase identifier/,
+      JSON.stringify(subagent_type),
+    );
+  }
+  const maxDescription = 'd'.repeat(TASK_EVENT_DESCRIPTION_MAX);
+  assert.equal(parseReplyStream(frame({ ...base, description: maxDescription }), 'fixture').events[0].description, maxDescription);
+  for (const description of ['d'.repeat(201), null, 42, ['Find wardrobe facts']]) {
+    assert.throws(
+      () => parseReplyStream(frame({ ...base, description }), 'fixture'),
+      /tool\.description is not a string of at most 200 chars/,
+      JSON.stringify(description),
+    );
+  }
+
+  // The two facts belong only to a task start frame: not task end, not other tools.
+  for (const fields of [{ subagent_type: 'wardrobe_scout' }, { description: 'Find wardrobe facts' }]) {
+    assert.throws(
+      () => parseReplyStream(frame({ ...base, phase: 'end', ok: true, ...fields }), 'fixture'),
+      /only legal on a task start frame/,
+    );
+    for (const name of ['get_weather', 'show_wardrobe_images', 'anywear_proposal']) {
+      assert.throws(
+        () => parseReplyStream(frame({ ...base, name, ...fields }), 'fixture'),
+        /only legal on a task start frame/,
+        name,
+      );
+      assert.throws(
+        () => parseReplyStream(frame({ ...base, name, phase: 'end', ok: true, ...fields }), 'fixture'),
+        /only legal on a task start frame/,
+        `${name} end`,
+      );
+    }
   }
 });

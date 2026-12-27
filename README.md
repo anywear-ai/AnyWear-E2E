@@ -386,6 +386,17 @@ model to call the read-only `show_wardrobe_images` tool, so no deployed E2E proo
 image_activity rendering is claimed: it is offline DTO/parser coverage only, and
 Client-owned component/browser tests own the rendered image activity.
 
+The same optional `event: tool` extension adds two bounded facts only on a `task`
+start frame: `subagent_type` (a valid lowercase identifier, ≤64 chars,
+`/^[a-z][a-z0-9_-]*$/`) and `description` (a string of ≤200 chars), parsed by the
+Agent from root `task` call args. Malformed values are omitted by the Agent, and
+other tools/phases omit both. The E2E tool-event parser/types and pure-Node tests
+accept and validate them (reject wrong types, oversize values, non-identifier
+`subagent_type`, or either field on a non-task-start frame). This is offline
+DTO/parser coverage only: no candidate assertion or deployed proof is added for
+these fields. Full accepted child-transcript restoration is pending an Analysis/Meta
+amendment and is not claimed by this E2E change.
+
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
 platform's stability across the suite is now carried by the identity reads the run made — two,

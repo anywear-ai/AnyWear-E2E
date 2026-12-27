@@ -358,6 +358,17 @@ deterministic path that forces the live model to call the read-only
 is claimed; that rendering belongs to Client-owned component/browser tests and
 this change is offline DTO/parser coverage only.
 
+The same optional `event: tool` extension adds two bounded facts only on a `task`
+start frame: `subagent_type` (valid lowercase identifier ≤64 chars,
+`/^[a-z][a-z0-9_-]*$/`) and `description` (a string ≤200 chars), parsed by the
+Agent from root task call args. Malformed values are omitted by the Agent; other
+tools/phases omit both. The E2E tool-event parser/types and pure-Node tests accept
+and validate them (wrong types, oversize values, non-identifier `subagent_type`, or
+either field on a non-task-start frame are rejected). This is offline DTO/parser
+coverage only: no candidate assertion or deployed proof is added for these fields.
+Full accepted child-transcript restoration is pending an Analysis/Meta amendment and
+is not claimed by this E2E change.
+
 All ten scenarios declare `retries: 0` (one serial file) and lease one worker-pool
 identity through `useCheckpointChatAttempt()`: `DirectTeardown` is registered before
 the first business side effect, the owner subject is bound after sign-in, every created

@@ -621,6 +621,11 @@ export interface ImageActivityPart {
 
 export const IMAGE_ACTIVITY_NAME_MAX = 200;
 
+/** Optional task-start facts on the `event: tool` frame; same bounds as the task args allowlist. */
+export const TASK_EVENT_SUBAGENT_TYPE_MAX = 64;
+export const TASK_EVENT_DESCRIPTION_MAX = 200;
+export const TASK_EVENT_SUBAGENT_TYPE_IDENTIFIER = /^[a-z][a-z0-9_-]*$/;
+
 export type MessagePart =
   | TextPart
   | ImagePart
@@ -1490,6 +1495,13 @@ export interface ReplyToolEvent {
    * Other tools, a start frame and a failed end frame omit it.
    */
   readonly images?: readonly ImageActivityImage[];
+  /**
+   * Optional bounded facts for a `task` start frame only: a lowercase
+   * identifier (≤64 chars) and an optional description (≤200 chars). Malformed
+   * task args are omitted by the Agent; other tools/phases must not carry them.
+   */
+  readonly subagent_type?: string;
+  readonly description?: string;
 }
 
 export interface ReplyDoneEvent {
@@ -1554,6 +1566,42 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         }
         images = parseImageActivityImages(raw.images, `${where} tool.images`);
       }
+      for (const field of ['subagent_type', 'description'] as const) {
+        if (!Object.hasOwn(raw, field)) continue;
+        if (raw.phase !== 'start' || toolName !== 'task') {
+          throw new Error(
+            `${where}: tool.${field} is only legal on a task start frame `
+            + `(phase ${JSON.stringify(raw.phase)}, name ${JSON.stringify(toolName)})`,
+          );
+        }
+      }
+      let subagentType: string | undefined;
+      if (Object.hasOwn(raw, 'subagent_type')) {
+        const value = raw.subagent_type;
+        if (
+          typeof value !== 'string'
+          || value.length < 1
+          || value.length > TASK_EVENT_SUBAGENT_TYPE_MAX
+          || !TASK_EVENT_SUBAGENT_TYPE_IDENTIFIER.test(value)
+        ) {
+          throw new Error(
+            `${where}: tool.subagent_type is not a lowercase identifier of at most `
+            + `${TASK_EVENT_SUBAGENT_TYPE_MAX} chars (${JSON.stringify(value)})`,
+          );
+        }
+        subagentType = value;
+      }
+      let description: string | undefined;
+      if (Object.hasOwn(raw, 'description')) {
+        const value = raw.description;
+        if (typeof value !== 'string' || value.length > TASK_EVENT_DESCRIPTION_MAX) {
+          throw new Error(
+            `${where}: tool.description is not a string of at most ${TASK_EVENT_DESCRIPTION_MAX} chars `
+            + `(${JSON.stringify(value)})`,
+          );
+        }
+        description = value;
+      }
       return {
         event: 'tool',
         reply_id: assertUuid(raw.reply_id, where, 'reply_id'),
@@ -1562,6 +1610,8 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         name: toolName,
         ok: raw.ok,
         ...(images === undefined ? {} : { images }),
+        ...(subagentType === undefined ? {} : { subagent_type: subagentType }),
+        ...(description === undefined ? {} : { description }),
       };
     }
     case 'done': {
