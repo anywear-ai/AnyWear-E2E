@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   IMAGE_ACTIVITY_NAME_MAX,
   TASK_EVENT_DESCRIPTION_MAX,
-  TASK_EVENT_SUBAGENT_TYPE_MAX,
+  SUBAGENT_TYPE_MAX,
   errorCodeOf,
   isFlatNotFoundBody,
   parseAdmissionReceipt,
@@ -176,6 +176,23 @@ test('#559 task_card publishes at most one visible assistant child summary and b
     () => parseMessageView({ ...ASSISTANT, parts: [{ ...base, title: 'x'.repeat(201) }] }, 'fixture'),
     /200-char/,
   );
+  // Optional Agent-public task_card.subagent_type: bounded lowercase identifier only.
+  assert.equal(Object.hasOwn(parseMessageView({ ...ASSISTANT, parts: [base] }, 'fixture').parts[0], 'subagent_type'), false);
+  const withSubagent = parseMessageView({ ...ASSISTANT, parts: [{ ...base, subagent_type: 'wardrobe_scout' }] }, 'fixture');
+  assert.equal(withSubagent.parts[0].subagent_type, 'wardrobe_scout');
+  for (const subagent_type of ['a-b_c9', 'a'.repeat(SUBAGENT_TYPE_MAX)]) {
+    assert.equal(
+      parseMessageView({ ...ASSISTANT, parts: [{ ...base, subagent_type }] }, 'fixture').parts[0].subagent_type,
+      subagent_type,
+    );
+  }
+  for (const subagent_type of ['Wardrobe Scout', 'wardrobe scout', 'Wardrobe_scout', 'wardrobe.scout', '1scout', 'scout!', 'a'.repeat(SUBAGENT_TYPE_MAX + 1), '', null, 42]) {
+    assert.throws(
+      () => parseMessageView({ ...ASSISTANT, parts: [{ ...base, subagent_type }] }, 'fixture'),
+      /task_card\.subagent_type is not a lowercase identifier/,
+      JSON.stringify(subagent_type),
+    );
+  }
 });
 
 test('#559 admission receipt is the full UUID receipt and reply_id equals assistant_message_id', () => {
@@ -580,7 +597,7 @@ test('#559 task start tool frame accepts optional bounded subagent_type/descript
   assert.equal(parseReplyStream(frame({ ...base, subagent_type: 'wardrobe_scout' }), 'fixture').events[0].description, undefined);
   assert.equal(parseReplyStream(frame({ ...base, description: 'Find wardrobe facts' }), 'fixture').events[0].subagent_type, undefined);
 
-  const maxType = 'a'.repeat(TASK_EVENT_SUBAGENT_TYPE_MAX);
+  const maxType = 'a'.repeat(SUBAGENT_TYPE_MAX);
   assert.equal(parseReplyStream(frame({ ...base, subagent_type: maxType }), 'fixture').events[0].subagent_type, maxType);
   assert.equal(parseReplyStream(frame({ ...base, subagent_type: 'a-b_c9' }), 'fixture').events[0].subagent_type, 'a-b_c9');
   for (const subagent_type of ['Wardrobe Scout', 'wardrobe scout', 'Wardrobe_scout', 'wardrobe.scout', '1scout', 'scout!', 'a'.repeat(65), '', null, 42]) {
@@ -592,10 +609,19 @@ test('#559 task start tool frame accepts optional bounded subagent_type/descript
   }
   const maxDescription = 'd'.repeat(TASK_EVENT_DESCRIPTION_MAX);
   assert.equal(parseReplyStream(frame({ ...base, description: maxDescription }), 'fixture').events[0].description, maxDescription);
-  for (const description of ['d'.repeat(201), null, 42, ['Find wardrobe facts']]) {
+  // Agent bounds description by Unicode code points, not JS UTF-16 length:
+  // 200 emoji is 400 UTF-16 units but only 200 code points and is legitimate.
+  const emoji200 = '😀'.repeat(TASK_EVENT_DESCRIPTION_MAX);
+  assert.equal(emoji200.length, 400);
+  assert.equal(parseReplyStream(frame({ ...base, description: emoji200 }), 'fixture').events[0].description, emoji200);
+  const mixed200 = `${'😀'.repeat(100)}${'a'.repeat(100)}`;
+  assert.equal(parseReplyStream(frame({ ...base, description: mixed200 }), 'fixture').events[0].description, mixed200);
+  const emoji201 = '😀'.repeat(TASK_EVENT_DESCRIPTION_MAX + 1);
+  const mixed201 = `${'😀'.repeat(100)}${'a'.repeat(101)}`;
+  for (const description of ['d'.repeat(201), emoji201, mixed201, null, 42, ['Find wardrobe facts']]) {
     assert.throws(
       () => parseReplyStream(frame({ ...base, description }), 'fixture'),
-      /tool\.description is not a string of at most 200 chars/,
+      /tool\.description is not a string of at most 200 code points/,
       JSON.stringify(description),
     );
   }
@@ -619,4 +645,53 @@ test('#559 task start tool frame accepts optional bounded subagent_type/descript
       );
     }
   }
+});
+
+test('#559 UUID parsers accept only canonical lowercase UUIDs and reject uppercase hex', () => {
+  const uppercase = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+  assert.throws(() => parseMessageView({ ...ASSISTANT, message_id: uppercase }, 'fixture'), /message\.message_id is not a UUID/);
+  assert.throws(
+    () => parseMessageView({
+      ...ASSISTANT,
+      parts: [{ type: 'image_activity', images: [{ ...IMAGE_ACTIVITY_REF, image_id: uppercase }] }],
+    }, 'fixture'),
+    /image_id is not a UUID/,
+  );
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, action_id: uppercase }] }, 'fixture'),
+    /action\.action_id is not a UUID/,
+  );
+  assert.throws(
+    () => parseMessageView({
+      ...ASSISTANT,
+      parts: [{ type: 'selection_choice', kind: 'vto.start', payload: { outfit_id: uppercase } }],
+    }, 'fixture'),
+    /outfit_id is not a UUID/,
+  );
+
+  const receipt = {
+    conversation_id: CONVERSATION,
+    turn_id: 'turn-1',
+    user_message_id: USER_MESSAGE,
+    assistant_message_id: ASSISTANT_MESSAGE,
+    reply_id: ASSISTANT_MESSAGE,
+    duplicate: false,
+  };
+  assert.throws(() => parseAdmissionReceipt({ ...receipt, user_message_id: uppercase }, 'fixture'), /user_message_id is not a UUID/);
+  const replyView = { reply_id: ASSISTANT_MESSAGE, conversation_id: CONVERSATION, message: ASSISTANT };
+  assert.equal(parseReplyView(replyView, 'fixture').reply_id, ASSISTANT_MESSAGE);
+  assert.throws(() => parseReplyView({ ...replyView, reply_id: uppercase }, 'fixture'), /reply_id is not a UUID/);
+
+  const outcome = {
+    generation_id: CONVERSATION, status: 'Pending', state_version: 1, imageId: null, url: null, urls: null,
+    error_message: null, created_at: '2026-12-26T00:00:00.000Z', prompt_used: null, rating: null,
+  };
+  assert.equal(parseVtoOutcomeRead(outcome, 'fixture').generationId, CONVERSATION);
+  assert.throws(() => parseVtoOutcomeRead({ ...outcome, generation_id: uppercase }, 'fixture'), /generation_id is not a UUID/);
+  assert.throws(() => parseVtoOutcomeRead({ ...outcome, imageId: uppercase }, 'fixture'), /imageId is not a UUID/);
+
+  const frame = `event: tool\ndata: ${JSON.stringify({
+    reply_id: uppercase, phase: 'start', tool_call_id: 'call-1', name: 'get_weather', ok: null,
+  })}\n\n`;
+  assert.throws(() => parseReplyStream(frame, 'fixture'), /reply_id is not a UUID/);
 });

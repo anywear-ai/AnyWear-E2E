@@ -346,7 +346,7 @@ The `image_activity` part is the structured public DTO for a successful root
 `show_wardrobe_images` tool result (the wardrobe-images manual-test fix; no Service,
 DB or schema change): it appears after the existing `tool_call`/`tool_result` parts
 and carries `images` with 1..4 descriptors exactly `{image_id, item_id, name}` —
-canonical UUID ids, a non-empty `name` of at most 200 characters, no URL, signed
+canonical lowercase UUID ids, a non-empty `name` of at most 200 characters, no URL, signed
 URL or base64 field. An ephemeral SSE `event: tool` end frame for a successful
 `show_wardrobe_images` may carry the same optional `images` descriptors; other
 tools, start frames and failed end frames omit them. The E2E candidate parser and
@@ -360,14 +360,18 @@ this change is offline DTO/parser coverage only.
 
 The same optional `event: tool` extension adds two bounded facts only on a `task`
 start frame: `subagent_type` (valid lowercase identifier ≤64 chars,
-`/^[a-z][a-z0-9_-]*$/`) and `description` (a string ≤200 chars), parsed by the
-Agent from root task call args. Malformed values are omitted by the Agent; other
-tools/phases omit both. The E2E tool-event parser/types and pure-Node tests accept
-and validate them (wrong types, oversize values, non-identifier `subagent_type`, or
-either field on a non-task-start frame are rejected). This is offline DTO/parser
-coverage only: no candidate assertion or deployed proof is added for these fields.
-Full accepted child-transcript restoration is pending an Analysis/Meta amendment and
-is not claimed by this E2E change.
+`/^[a-z][a-z0-9_-]*$/`) and `description` (a string of at most 200 Unicode code
+points, so 200 emoji is legitimate), parsed by the Agent from root task call args.
+Malformed values are omitted by the Agent; other tools/phases omit both. The history
+`TaskCardPart` also admits the Agent-public optional `subagent_type`, which the E2E
+parser validates by the same identifier rule and preserves when present (absent
+otherwise). The E2E tool-event parser/types and pure-Node tests accept and validate
+these fields (wrong types, oversize values, non-identifier `subagent_type`, or
+either event field on a non-task-start frame are rejected) and verify uppercase UUID
+hex is rejected where the DTO parsers require a canonical lowercase UUID. This is
+offline DTO/parser coverage only: no candidate assertion or deployed proof is added
+for these fields. Full accepted child-transcript restoration is pending an
+Analysis/Meta amendment and is not claimed by this E2E change.
 
 All ten scenarios declare `retries: 0` (one serial file) and lease one worker-pool
 identity through `useCheckpointChatAttempt()`: `DirectTeardown` is registered before

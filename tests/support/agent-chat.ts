@@ -67,7 +67,8 @@ export const AGENT_ACTION_WAIT_MS = 120_000;
 export const AGENT_WORKER_WAIT_MS = 300_000;
 export const AGENT_CLEANUP_WAIT_MS = 120_000;
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Canonical lowercase UUID (Agent/docs reject uppercase hex). */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID.test(value);
@@ -556,6 +557,8 @@ export interface TaskCardPart {
   readonly type: 'task_card';
   readonly task_id: string;
   readonly title: string;
+  /** Optional Agent-public bounded identifier (≤64 lowercase, `^[a-z][a-z0-9_-]*$`). */
+  readonly subagent_type?: string;
   readonly state: 'done' | 'failed';
   readonly children: readonly TaskCardChild[];
 }
@@ -622,9 +625,9 @@ export interface ImageActivityPart {
 export const IMAGE_ACTIVITY_NAME_MAX = 200;
 
 /** Optional task-start facts on the `event: tool` frame; same bounds as the task args allowlist. */
-export const TASK_EVENT_SUBAGENT_TYPE_MAX = 64;
+export const SUBAGENT_TYPE_MAX = 64;
 export const TASK_EVENT_DESCRIPTION_MAX = 200;
-export const TASK_EVENT_SUBAGENT_TYPE_IDENTIFIER = /^[a-z][a-z0-9_-]*$/;
+export const SUBAGENT_TYPE_IDENTIFIER = /^[a-z][a-z0-9_-]*$/;
 
 export type MessagePart =
   | TextPart
@@ -808,10 +811,27 @@ function parsePart(value: unknown, where: string): MessagePart {
       if (value.children.length > 1) {
         throw new Error(`${where}: task_card.children carries ${value.children.length} entries; at most one visible child summary is published`);
       }
+      let subagentType: string | undefined;
+      if (Object.hasOwn(value, 'subagent_type')) {
+        const rawSubagent = value.subagent_type;
+        if (
+          typeof rawSubagent !== 'string'
+          || rawSubagent.length < 1
+          || rawSubagent.length > SUBAGENT_TYPE_MAX
+          || !SUBAGENT_TYPE_IDENTIFIER.test(rawSubagent)
+        ) {
+          throw new Error(
+            `${where}: task_card.subagent_type is not a lowercase identifier of at most `
+            + `${SUBAGENT_TYPE_MAX} chars (${JSON.stringify(rawSubagent)})`,
+          );
+        }
+        subagentType = rawSubagent;
+      }
       return {
         type: 'task_card',
         task_id: assertString(value.task_id, where, 'task_card.task_id'),
         title,
+        ...(subagentType === undefined ? {} : { subagent_type: subagentType }),
         state: value.state,
         children: value.children.map((child, index) => parseTaskCardChild(child, `${where} task_card.children[${index}]`)),
       };
@@ -1581,12 +1601,12 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         if (
           typeof value !== 'string'
           || value.length < 1
-          || value.length > TASK_EVENT_SUBAGENT_TYPE_MAX
-          || !TASK_EVENT_SUBAGENT_TYPE_IDENTIFIER.test(value)
+          || value.length > SUBAGENT_TYPE_MAX
+          || !SUBAGENT_TYPE_IDENTIFIER.test(value)
         ) {
           throw new Error(
             `${where}: tool.subagent_type is not a lowercase identifier of at most `
-            + `${TASK_EVENT_SUBAGENT_TYPE_MAX} chars (${JSON.stringify(value)})`,
+            + `${SUBAGENT_TYPE_MAX} chars (${JSON.stringify(value)})`,
           );
         }
         subagentType = value;
@@ -1594,9 +1614,11 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
       let description: string | undefined;
       if (Object.hasOwn(raw, 'description')) {
         const value = raw.description;
-        if (typeof value !== 'string' || value.length > TASK_EVENT_DESCRIPTION_MAX) {
+        // Agent bounds by Unicode code points, not UTF-16 code units: 200 emoji
+        // (400 JS .length) is legitimate; 201 code points is over the bound.
+        if (typeof value !== 'string' || Array.from(value).length > TASK_EVENT_DESCRIPTION_MAX) {
           throw new Error(
-            `${where}: tool.description is not a string of at most ${TASK_EVENT_DESCRIPTION_MAX} chars `
+            `${where}: tool.description is not a string of at most ${TASK_EVENT_DESCRIPTION_MAX} code points `
             + `(${JSON.stringify(value)})`,
           );
         }
