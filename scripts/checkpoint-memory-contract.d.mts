@@ -3,6 +3,8 @@
 export const CHECKPOINT_MEMORY_PROTOCOL: 'durable-checkpoint-v1';
 export const CHECKPOINT_MEMORY_CAPABILITY: 'checkpoint_memory';
 export const DURABLE_CHECKPOINT_CAPABILITY: 'durable_checkpoint';
+export const STRUCTURED_PROPOSALS_CAPABILITY: 'structured_proposals';
+export const TASK_ACTIVITY_CAPABILITY: 'task_activity';
 export const CHECKPOINT_MEMORY_CAPABILITY_VERSION: 1;
 export const CLIENT_COMPILED_VERSION: 28;
 export const AGENT_CHAT_FLOOR: 28;
@@ -53,6 +55,8 @@ export interface CheckpointCapabilities {
   readonly minClientVersion: number;
   readonly durableCheckpoint: CheckpointCapabilityGate;
   readonly checkpointMemory: CheckpointCapabilityGate;
+  readonly structuredProposals: CheckpointCapabilityGate;
+  readonly taskActivity: CheckpointCapabilityGate;
 }
 
 export interface AgentCheckpointHealth {
@@ -142,3 +146,20 @@ export function shouldPollVtoOutcome(input: {
 }): boolean;
 export function validatePublicActionEffectId(action: unknown, where?: string): string | null;
 export const VTO_OUTCOME_PROJECTION_RULES: Readonly<Record<string, unknown>>;
+
+export const STRUCTURED_PROPOSAL_TOOL_NAMES: readonly ['anywear_propose_vto_outfit', 'anywear_propose_vto_items', 'anywear_propose_wardrobe_add_item'];
+export function isReservedProposalToolName(name: unknown): boolean;
+export const LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE: 'Legacy machine-formatted text was omitted. Saved action cards are authoritative.';
+export const STRUCTURED_PROPOSAL_RULES: Readonly<Record<string, unknown>>;
+
+export const TASK_ACTIVITY_VERSION: 1;
+export const TASK_ACTIVITY_ARTIFACT_KEY: 'anywear_task_activity_v1';
+export const TASK_ACTIVITY_TOOL_NAMES: readonly ['query_wardrobe', 'get_weather'];
+export const TASK_ACTIVITY_ACCEPTED_STATES: readonly ['done', 'failed'];
+export const TASK_ACTIVITY_LIVE_STATES: readonly ['running', 'done', 'failed'];
+export const TASK_ACTIVITY_MAX_PER_TASK: 16;
+export const TASK_ACTIVITY_MAX_PER_REPLY: 64;
+export const TASK_ACTIVITY_MAX_ENVELOPE_BYTES: 8192;
+export const TASK_ACTIVITY_SSE_EVENT: 'task_activity';
+export const TASK_ACTIVITY_RULES: Readonly<Record<string, unknown>>;
+export const A2_STOP_SEMANTICS: Readonly<Record<string, unknown>>;

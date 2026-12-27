@@ -4,6 +4,7 @@ import {
   AGENT_CHAT_FLOOR,
   AGENT_CHAT_SCHEMA_VERSION,
   AGENT_CHAT_TABLES,
+  A2_STOP_SEMANTICS,
   CARD_STATES,
   CHECKPOINT_CAPABILITY_KEYS,
   CHECKPOINT_DATABASE_ROLE_WAIVER,
@@ -19,6 +20,7 @@ import {
   CHECKPOINTER_SETUP_LOCK_KEY,
   CLIENT_COMPILED_VERSION,
   D1_DELETION_LIMITS,
+  LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE,
   MANIFEST_FORBIDDEN_KEYS,
   REPLY_ATTEMPT_FORBIDDEN_COLUMNS,
   REPLY_ATTEMPT_REQUIRED_COLUMNS,
@@ -32,6 +34,18 @@ import {
   SERVICE_JOURNAL_VERSION,
   SERVICE_LAST_MIGRATION,
   SERVICE_SCHEMA_VERSION,
+  STRUCTURED_PROPOSAL_RULES,
+  STRUCTURED_PROPOSAL_TOOL_NAMES,
+  TASK_ACTIVITY_ACCEPTED_STATES,
+  TASK_ACTIVITY_ARTIFACT_KEY,
+  TASK_ACTIVITY_LIVE_STATES,
+  TASK_ACTIVITY_MAX_ENVELOPE_BYTES,
+  TASK_ACTIVITY_MAX_PER_REPLY,
+  TASK_ACTIVITY_MAX_PER_TASK,
+  TASK_ACTIVITY_RULES,
+  TASK_ACTIVITY_SSE_EVENT,
+  TASK_ACTIVITY_TOOL_NAMES,
+  TASK_ACTIVITY_VERSION,
   V7_IMPORT_LIMITS,
   VTO_OUTCOME_PHASES,
   VTO_OUTCOME_POLL_INTERVAL_MS,
@@ -54,6 +68,7 @@ import {
   isActiveReplyStatus,
   isFlatNotFound,
   isOrdinaryServiceIdempotencyKey,
+  isReservedProposalToolName,
   isRetiredServiceActionPath,
   isTerminalReplyStatus,
   migratedV7ReplyStatus,
@@ -81,6 +96,8 @@ const CAPABILITIES = {
   min_client_version: 28,
   durable_checkpoint: { version: 1, min_client_version: 28 },
   checkpoint_memory: { version: 1, min_client_version: 28 },
+  structured_proposals: { version: 1, min_client_version: 28 },
+  task_activity: { version: 1, min_client_version: 28 },
   conversations: { version: 1, enabled: true },
   try_on_selection: { version: 1, min_client_version: 28 },
   image_input: {
@@ -114,6 +131,8 @@ test('#559 capability JSON is exactly the settled durable-checkpoint-v1 tuple', 
   assert.equal(parsed.minClientVersion, 28);
   assert.deepEqual(parsed.durableCheckpoint, { version: 1, minClientVersion: 28 });
   assert.deepEqual(parsed.checkpointMemory, { version: 1, minClientVersion: 28 });
+  assert.deepEqual(parsed.structuredProposals, { version: 1, minClientVersion: 28 });
+  assert.deepEqual(parsed.taskActivity, { version: 1, minClientVersion: 28 });
   assert.deepEqual([...CHECKPOINT_CAPABILITY_KEYS].sort(), Object.keys(CAPABILITIES).sort());
 });
 
@@ -132,6 +151,21 @@ test('#559 capability JSON rejects the retired Option S members and any changed 
   const missingMemory = { ...CAPABILITIES };
   delete missingMemory.checkpoint_memory;
   assert.throws(() => validateCheckpointCapabilities(missingMemory, 'fixture'), /not exactly/);
+  for (const member of ['structured_proposals', 'task_activity']) {
+    const missing = { ...CAPABILITIES };
+    delete missing[member];
+    assert.throws(() => validateCheckpointCapabilities(missing, 'fixture'), /not exactly/, member);
+    assert.throws(
+      () => validateCheckpointCapabilities({ ...CAPABILITIES, [member]: { version: 1, min_client_version: 27 } }, 'fixture'),
+      new RegExp(`${member}\\.min_client_version`),
+      `${member} floor`,
+    );
+    assert.throws(
+      () => validateCheckpointCapabilities({ ...CAPABILITIES, [member]: { version: 2, min_client_version: 28 } }, 'fixture'),
+      new RegExp(`${member}\\.version`),
+      `${member} version`,
+    );
+  }
   assert.throws(
     () => validateCheckpointCapabilities({ ...CAPABILITIES, chat_protocol: 'durable-messages-v1' }, 'fixture'),
     /chat_protocol/,
@@ -655,4 +689,79 @@ test('#559 VTO outcome projection is read-time only: no outcome in Agent state, 
   assert.equal(VTO_OUTCOME_PROJECTION_RULES.agentSse, false);
   assert.match(VTO_OUTCOME_PROJECTION_RULES.failed, /no_refund_badge/);
   assert.match(VTO_OUTCOME_PROJECTION_RULES.splitRetryWithAcceptedEffect, /never_allow_repost/);
+});
+
+test('#559 structured proposals: native-only transport, fixed legacy disclosure, invalid settles complete zero cards', () => {
+  assert.deepEqual([...STRUCTURED_PROPOSAL_TOOL_NAMES], [
+    'anywear_propose_vto_outfit', 'anywear_propose_vto_items', 'anywear_propose_wardrobe_add_item',
+  ]);
+  for (const name of STRUCTURED_PROPOSAL_TOOL_NAMES) assert.equal(isReservedProposalToolName(name), true, name);
+  for (const name of ['anywear_proposal', 'anywear_propose_vto_outfitx', 'Anywear_propose_vto_outfit', 'get_weather', '', null]) {
+    assert.equal(isReservedProposalToolName(name), false, String(name));
+  }
+  assert.equal(STRUCTURED_PROPOSAL_RULES.proposalTransport, 'native_tool_calls');
+  assert.equal(STRUCTURED_PROPOSAL_RULES.publicHistorySuppressed, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.publicStreamSuppressed, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.genericToolUiSuppressed, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.noPendingProposalPlaceholder, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.acceptedCardOnlyAfterGuardedSettlement, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.actionPartUnchanged, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.invalidProposalSettlement, 'complete_zero_cards_no_error_no_notice');
+  assert.equal(STRUCTURED_PROPOSAL_RULES.invalidProposalStatus, 'complete');
+  assert.equal(STRUCTURED_PROPOSAL_RULES.invalidProposalCardCount, 0);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.invalidProposalErrorCode, null);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.invalidProposalNotice, false);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.ordinaryInvalidProposalUsesProposalNotRegistered, false);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.newProseFenceProducesCard, false);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.legacyAcceptedTextMayBeOmitted, true);
+  assert.equal(
+    LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE,
+    'Legacy machine-formatted text was omitted. Saved action cards are authoritative.',
+  );
+  assert.equal(STRUCTURED_PROPOSAL_RULES.legacyOmissionDisclosure, LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.legacyIncompleteNoticeMayFollowDisclosure, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.requiresPositiveCapability, 'structured_proposals');
+  assert.equal(STRUCTURED_PROPOSAL_RULES.newClientRefusesOldFenceProducingAgent, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.oldClientNewAgentCompatibleOnSameDto, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.drainOldWritersBeforeNativeAdmission, true);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.oldWriterRollbackAfterNativeTurns, false);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.newServiceDdlOrEndpoint, false);
+  assert.equal(STRUCTURED_PROPOSAL_RULES.newPublicProposalEvent, false);
+});
+
+test('#559 O7 task activity pins compact allowlisted shape and caps', () => {
+  assert.equal(TASK_ACTIVITY_VERSION, 1);
+  assert.equal(TASK_ACTIVITY_ARTIFACT_KEY, 'anywear_task_activity_v1');
+  assert.equal(TASK_ACTIVITY_SSE_EVENT, 'task_activity');
+  assert.deepEqual([...TASK_ACTIVITY_TOOL_NAMES], ['query_wardrobe', 'get_weather']);
+  assert.deepEqual([...TASK_ACTIVITY_ACCEPTED_STATES], ['done', 'failed']);
+  assert.deepEqual([...TASK_ACTIVITY_LIVE_STATES], ['running', 'done', 'failed']);
+  assert.equal(TASK_ACTIVITY_MAX_PER_TASK, 16);
+  assert.equal(TASK_ACTIVITY_MAX_PER_REPLY, 64);
+  assert.equal(TASK_ACTIVITY_MAX_ENVELOPE_BYTES, 8192);
+  assert.equal(TASK_ACTIVITY_RULES.acceptedField, 'TaskCardPart.tool_activity');
+  assert.deepEqual([...TASK_ACTIVITY_RULES.eventFields], [
+    'reply_id', 'task_id', 'activity_id', 'tool_name', 'state', 'order',
+  ]);
+  assert.deepEqual([...TASK_ACTIVITY_RULES.eventOptionalRootFields], ['title', 'subagent_type', 'description']);
+  assert.equal(TASK_ACTIVITY_RULES.summaryOnlyFallback, true);
+  assert.equal(TASK_ACTIVITY_RULES.fullChildTranscript, false);
+  assert.equal(TASK_ACTIVITY_RULES.newManifestField, false);
+  assert.equal(TASK_ACTIVITY_RULES.newServiceChange, false);
+  assert.equal(TASK_ACTIVITY_RULES.newDatabaseChange, false);
+  assert.equal(TASK_ACTIVITY_RULES.entriesCarryNoArgumentsOrResults, true);
+});
+
+test('#559 A2 Stop semantics: durable partial allowed, uncheckpointed tail may be lost, no new public statuses/errors', () => {
+  assert.equal(A2_STOP_SEMANTICS.immediateTokenStreaming, true);
+  assert.equal(A2_STOP_SEMANTICS.sharedDurableControlState, true);
+  assert.equal(A2_STOP_SEMANTICS.cancelledSnapshotMayPreserveLatestDurablePartial, true);
+  assert.equal(A2_STOP_SEMANTICS.uncheckpointedFirstResponseTailMayBeLost, true);
+  assert.equal(A2_STOP_SEMANTICS.newPublicStatus, false);
+  assert.deepEqual([...A2_STOP_SEMANTICS.newPublicStatuses], []);
+  assert.equal(A2_STOP_SEMANTICS.newPublicErrorCode, false);
+  assert.deepEqual([...A2_STOP_SEMANTICS.newPublicErrorCodes], []);
+  assert.equal(A2_STOP_SEMANTICS.dedicatedPublicField, false);
+  assert.equal(A2_STOP_SEMANTICS.acceptedTerminalStatus, 'cancelled');
+  assert.equal(A2_STOP_SEMANTICS.acceptedTerminalErrorCode, 'stopped');
 });

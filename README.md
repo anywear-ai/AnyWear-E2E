@@ -308,7 +308,8 @@ The live tuple is:
   health field `minimum_client_version` = the Service global compiled floor **27** (not the
   Agent chat floor), when the dispatch named the agent triple. The Agent chat floor **28**
   is advertised only by `GET /chat/capabilities` (`min_client_version: 28`;
-  `durable_checkpoint` v1 and `checkpoint_memory` v1 both at `min_client_version: 28`) and
+  `durable_checkpoint`, `checkpoint_memory`, `structured_proposals` and `task_activity`
+  all v1 at `min_client_version: 28`) and
   enforced on stateful `/chat/**` requests. The chat surface is the #559
   checkpoint-memory one (ADR-0059: one conversation-scoped LangGraph thread owned by
   the official `agent_checkpoints` saver, the accepted manifest pointer and the slim
@@ -386,20 +387,76 @@ model to call the read-only `show_wardrobe_images` tool, so no deployed E2E proo
 image_activity rendering is claimed: it is offline DTO/parser coverage only, and
 Client-owned component/browser tests own the rendered image activity.
 
-The same optional `event: tool` extension adds two bounded facts only on a `task`
+The same optional `event: tool` extension adds bounded facts only on a `task`
 start frame: `subagent_type` (a valid lowercase identifier, ≤64 chars,
-`/^[a-z][a-z0-9_-]*$/`) and `description` (a string of at most 200 Unicode code
-points, so 200 emoji is legitimate), parsed by the Agent from root `task` call args.
+`/^[a-z][a-z0-9_-]*$/`), `title` (non-empty, at most 200 Unicode code points) and
+`description` (a string of at most 200 Unicode code points, so 200 emoji is
+legitimate), parsed by the Agent from root `task` call args.
 Malformed values are omitted by the Agent, and other tools/phases omit both. The
 history `TaskCardPart` also admits the Agent-public optional `subagent_type`, which
 the E2E parser validates by the same identifier rule and preserves when present
 (absent otherwise). The E2E tool-event parser/types and pure-Node tests accept and
 validate these fields (reject wrong types, oversize values, non-identifier
-`subagent_type`, or either event field on a non-task-start frame) and verify
+`subagent_type`, or any event field on a non-task-start frame) and verify
 uppercase UUID hex is rejected everywhere the DTO parsers require a canonical
 lowercase UUID. This is offline DTO/parser coverage only: no candidate assertion or
 deployed proof is added for these fields. Full accepted child-transcript restoration
 is pending an Analysis/Meta amendment and is not claimed by this E2E change.
+
+**Structured native proposals and O7 task activity (Meta #427/#428, contract §9.2–§12).**
+The approved contract adds two positive capability gates, exactly
+`structured_proposals: {version:1,min_client_version:28}` and
+`task_activity: {version:1,min_client_version:28}`. The candidate tuple scenario now
+asserts both; offline validators reject a missing or changed gate. A new Client
+requires `structured_proposals` and refuses an old fence-producing Agent; an old
+Client plus a new Agent stays compatible on the same DTO/stream because the server
+suppresses proposal records. Old writers must be drained/excluded before native
+admission, and an old writer must not be rolled back to after native turns. These
+mixed-fleet and drain conditions are offline contract pins and Client/Agent tests,
+not deployed E2E evidence.
+
+The three exact root-only proposal tools (`anywear_propose_vto_outfit`,
+`anywear_propose_vto_items`, `anywear_propose_wardrobe_add_item`) and their
+acknowledgements never appear in public history, SSE or generic tool UI. The E2E
+DTO/stream parser rejects exactly those reserved names in public `tool_call`,
+`tool_result` and `tool` records; old or misspelled names remain ordinary tools.
+Invalid or malformed proposals settle `complete` with zero cards, no error code and
+no notice; `proposal_not_registered` is not used for ordinary invalid proposals.
+`ActionPart` is unchanged, and a new-prose fence is not parsed into a card. Accepted
+legacy machine-formatted text may be omitted by the Client with the fixed disclosure
+`Legacy machine-formatted text was omitted. Saved action cards are authoritative.`
+plus an incomplete notice where applicable; the E2E offline fixtures carry that
+disclosure and the contract pins record the legacy-only display rule, not a live
+observation. The candidate action-card scenarios still wait for an accepted manifest
+`ActionPart` after a natural try-on sentence; they do not inspect the suppressed
+proposal tool call/arguments or the invalid-proposal matrix, which belong to
+Agent/Client tests. No deployed proof of the native proposal path is claimed.
+
+**O7 compact task activity.** The optional additive `TaskCardPart.tool_activity`
+accepted envelope is `{version:1, entries:[{activity_id,tool_name,state}],
+truncated:boolean, incomplete?:boolean}`: `activity_id` is a stable canonical
+lowercase UUID, `tool_name` is only `query_wardrobe` or `get_weather`, and accepted
+`state` is terminal `done`/`failed` only. The strict parser rejects running in the
+accepted DTO, duplicates, extra argument/result fields, more than 16 entries per
+task, more than 64 per reply and an envelope over 8192 UTF-8 bytes; `incomplete` is
+an optional boolean. The additive ephemeral SSE `task_activity` event carries
+`{reply_id,task_id,activity_id,tool_name,state:'running'|'done'|'failed',order}` plus
+optional bounded root `title`, `subagent_type` (≤64 lowercase identifier) and
+`description` (≤200 code points); the parser accepts all three live states for the
+two child tools and rejects unknown/extra fields and out-of-bound context. Pure-Node
+tests pin these shapes and caps. There is no deterministic deployed path forcing the
+read-only scout tools, so no candidate assertion or live proof is added; absent
+`tool_activity` remains the valid summary-only fallback. Full child transcript
+restoration remains out of scope and pending an Analysis/Meta amendment.
+
+**A2 Stop semantics.** The approved companion semantics allow the cancelled snapshot
+to preserve only the latest durably checkpointed visible partial; a displayed but
+uncheckpointed tail (including an entire in-flight first response) may be lost on
+Stop or reload. Stop adds no new public status, error or dedicated field; existing
+`cancelled`/`stopped` remain. The E2E Stop scenario asserts the terminal cancelled
+reply, terminal timestamp and stable accepted history, but deliberately asserts no
+partial-text completeness. The pinned semantics are offline documentation/tests,
+not deployed E2E evidence.
 
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
@@ -418,7 +475,8 @@ The only committed input on the live path is
 states the reviewed Service global compiled floor — the Client commit it used to name was
 read by the deleted oldest-Client leg. The #559 tuple is Client compiled 28 / Agent chat
 floor 28 / Service global compiled floor 27, with `durable-checkpoint-v1`,
-`durable_checkpoint` v1 and `checkpoint_memory` v1 all at `min_client_version` 28. The
+`durable_checkpoint`, `checkpoint_memory`, `structured_proposals` and `task_activity`
+all v1 at `min_client_version` 28. The
 file's `version` must equal the live Service's `minimum_client_version`, and a
 disagreement is refused — never resolved by picking the oldest version — with a message
 that says to sync the file. Every direct Service request in the deployed suite presents

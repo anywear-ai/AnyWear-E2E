@@ -9,7 +9,15 @@ import {
   REPLY_ATTEMPT_STATUSES,
   SERVICE_GLOBAL_FLOOR,
   SERVICE_SCHEMA_VERSION,
+  TASK_ACTIVITY_ACCEPTED_STATES,
+  TASK_ACTIVITY_LIVE_STATES,
+  TASK_ACTIVITY_MAX_ENVELOPE_BYTES,
+  TASK_ACTIVITY_MAX_PER_REPLY,
+  TASK_ACTIVITY_MAX_PER_TASK,
+  TASK_ACTIVITY_TOOL_NAMES,
+  TASK_ACTIVITY_VERSION,
   isOrdinaryServiceIdempotencyKey,
+  isReservedProposalToolName,
   validateAgentCheckpointHealth,
   validateCheckpointCapabilities,
   validatePublicActionEffectId,
@@ -254,6 +262,8 @@ export interface AgentCapabilities {
   readonly minClientVersion: number;
   readonly durableCheckpoint: AgentCapabilityGate;
   readonly checkpointMemory: AgentCapabilityGate;
+  readonly structuredProposals: AgentCapabilityGate;
+  readonly taskActivity: AgentCapabilityGate;
   readonly conversations: { readonly version: number; readonly enabled: boolean };
   readonly tryOnSelection: AgentCapabilityGate;
   readonly imageInput: AgentImageInputCapability;
@@ -266,7 +276,7 @@ export interface AgentCapabilities {
  * false; the member set, both protocol capabilities and the retained gates are exact.
  */
 export function parseAgentCapabilities(body: unknown, where: string): AgentCapabilities {
-  validateCheckpointCapabilities(body, where);
+  const validated = validateCheckpointCapabilities(body, where);
   const record = assertRecord(body, where, 'capabilities body');
   const imageInputRaw = assertRecord(record.image_input, where, 'image_input');
   if (imageInputRaw.available !== true && imageInputRaw.available !== false) {
@@ -324,6 +334,8 @@ export function parseAgentCapabilities(body: unknown, where: string): AgentCapab
       version: assertInteger(memory.version, where, 'checkpoint_memory.version', 1),
       minClientVersion: assertInteger(memory.min_client_version, where, 'checkpoint_memory.min_client_version', 1),
     },
+    structuredProposals: validated.structuredProposals,
+    taskActivity: validated.taskActivity,
     conversations: { version: conversationsRaw.version, enabled: conversationsRaw.enabled },
     tryOnSelection: {
       version: tryOnRaw.version,
@@ -448,7 +460,9 @@ export async function resolveAndAdoptAgentClientVersionFloor(
   }
   if (clientVersion < capabilities.minClientVersion
     || clientVersion < capabilities.durableCheckpoint.minClientVersion
-    || clientVersion < capabilities.checkpointMemory.minClientVersion) {
+    || clientVersion < capabilities.checkpointMemory.minClientVersion
+    || clientVersion < capabilities.structuredProposals.minClientVersion
+    || clientVersion < capabilities.taskActivity.minClientVersion) {
     throw new Error(
       `The deployed Client version ${clientVersion} is below a capability floor the #559 tuple requires`,
     );
@@ -553,6 +567,25 @@ export interface TaskCardChild {
   readonly state: 'done' | 'failed';
 }
 
+export type TaskActivityToolName = 'query_wardrobe' | 'get_weather';
+export type TaskActivityAcceptedState = 'done' | 'failed';
+export type TaskActivityLiveState = 'running' | 'done' | 'failed';
+
+/** One O7 accepted compact child-tool row: safe names/state only, no arguments/results. */
+export interface TaskActivityEntry {
+  readonly activity_id: string;
+  readonly tool_name: TaskActivityToolName;
+  readonly state: TaskActivityAcceptedState;
+}
+
+/** Optional O7 `TaskCardPart.tool_activity` envelope (terminal rows only). */
+export interface TaskCardToolActivity {
+  readonly version: 1;
+  readonly entries: readonly TaskActivityEntry[];
+  readonly truncated: boolean;
+  readonly incomplete?: boolean;
+}
+
 export interface TaskCardPart {
   readonly type: 'task_card';
   readonly task_id: string;
@@ -561,6 +594,8 @@ export interface TaskCardPart {
   readonly subagent_type?: string;
   readonly state: 'done' | 'failed';
   readonly children: readonly TaskCardChild[];
+  /** Optional O7 additive envelope; absent means the existing summary-only fallback. */
+  readonly tool_activity?: TaskCardToolActivity;
 }
 
 export interface DisclosedCost {
@@ -624,8 +659,9 @@ export interface ImageActivityPart {
 
 export const IMAGE_ACTIVITY_NAME_MAX = 200;
 
-/** Optional task-start facts on the `event: tool` frame; same bounds as the task args allowlist. */
+/** Optional task-context facts on `event: tool` (task start) and `task_activity`; same bounds as task args. */
 export const SUBAGENT_TYPE_MAX = 64;
+export const TASK_EVENT_TITLE_MAX = 200;
 export const TASK_EVENT_DESCRIPTION_MAX = 200;
 export const SUBAGENT_TYPE_IDENTIFIER = /^[a-z][a-z0-9_-]*$/;
 
@@ -781,6 +817,82 @@ function parseImageActivityImages(value: unknown, where: string): readonly Image
   });
 }
 
+/** Strict O7 accepted `TaskCardPart.tool_activity` envelope (terminal, bounded, deduped). */
+function parseTaskCardToolActivity(value: unknown, where: string): TaskCardToolActivity {
+  const raw = assertRecord(value, where, 'task_card.tool_activity');
+  const permitted = new Set(['version', 'entries', 'truncated', 'incomplete']);
+  for (const key of Object.keys(raw)) {
+    if (!permitted.has(key)) {
+      throw new Error(`${where}: task_card.tool_activity carries the unexpected field ${JSON.stringify(key)}`);
+    }
+  }
+  for (const required of ['version', 'entries', 'truncated']) {
+    if (!Object.hasOwn(raw, required)) {
+      throw new Error(`${where}: task_card.tool_activity is missing ${JSON.stringify(required)}`);
+    }
+  }
+  if (raw.version !== TASK_ACTIVITY_VERSION) {
+    throw new Error(`${where}: task_card.tool_activity.version is ${JSON.stringify(raw.version)}`);
+  }
+  if (typeof raw.truncated !== 'boolean') {
+    throw new Error(`${where}: task_card.tool_activity.truncated is not a boolean`);
+  }
+  if (Object.hasOwn(raw, 'incomplete') && typeof raw.incomplete !== 'boolean') {
+    throw new Error(`${where}: task_card.tool_activity.incomplete is not a boolean`);
+  }
+  if (!Array.isArray(raw.entries)) {
+    throw new Error(`${where}: task_card.tool_activity.entries is not an array`);
+  }
+  if (raw.entries.length > TASK_ACTIVITY_MAX_PER_TASK) {
+    throw new Error(
+      `${where}: task_card.tool_activity carries ${raw.entries.length} entries; at most ${TASK_ACTIVITY_MAX_PER_TASK} per task`,
+    );
+  }
+  const seen = new Set<string>();
+  const entries = raw.entries.map((value: unknown, index: number): TaskActivityEntry => {
+    const entryWhere = `${where} task_card.tool_activity.entries[${index}]`;
+    const entry = assertRecord(value, entryWhere, 'task activity entry');
+    const keys = Object.keys(entry).sort();
+    if (keys.length !== 3 || keys[0] !== 'activity_id' || keys[1] !== 'state' || keys[2] !== 'tool_name') {
+      throw new Error(
+        `${entryWhere}: expected exactly {activity_id, tool_name, state} with no arguments or result fields `
+        + `(got [${keys.join(', ')}])`,
+      );
+    }
+    const activityId = assertUuid(entry.activity_id, entryWhere, 'activity_id');
+    if (seen.has(activityId)) throw new Error(`${entryWhere}: duplicate activity_id ${activityId}`);
+    seen.add(activityId);
+    if (
+      typeof entry.tool_name !== 'string'
+      || !(TASK_ACTIVITY_TOOL_NAMES as readonly unknown[]).includes(entry.tool_name)
+    ) {
+      throw new Error(`${entryWhere}: tool_name is ${JSON.stringify(entry.tool_name)}, not query_wardrobe/get_weather`);
+    }
+    if (
+      typeof entry.state !== 'string'
+      || !(TASK_ACTIVITY_ACCEPTED_STATES as readonly unknown[]).includes(entry.state)
+    ) {
+      throw new Error(`${entryWhere}: state is ${JSON.stringify(entry.state)}; accepted rows are done/failed only`);
+    }
+    return {
+      activity_id: activityId,
+      tool_name: entry.tool_name as TaskActivityToolName,
+      state: entry.state as TaskActivityAcceptedState,
+    };
+  });
+  if (Buffer.byteLength(JSON.stringify(raw), 'utf8') > TASK_ACTIVITY_MAX_ENVELOPE_BYTES) {
+    throw new Error(
+      `${where}: task_card.tool_activity envelope exceeds the ${TASK_ACTIVITY_MAX_ENVELOPE_BYTES}-byte bound`,
+    );
+  }
+  return {
+    version: 1,
+    entries,
+    truncated: raw.truncated,
+    ...(Object.hasOwn(raw, 'incomplete') ? { incomplete: raw.incomplete as boolean } : {}),
+  };
+}
+
 function parsePart(value: unknown, where: string): MessagePart {
   if (!isRecord(value) || typeof value.type !== 'string') {
     throw new Error(`${where}: a message part is not an object with a string type (${JSON.stringify(value)})`);
@@ -827,6 +939,10 @@ function parsePart(value: unknown, where: string): MessagePart {
         }
         subagentType = rawSubagent;
       }
+      let toolActivity: TaskCardToolActivity | undefined;
+      if (Object.hasOwn(value, 'tool_activity')) {
+        toolActivity = parseTaskCardToolActivity(value.tool_activity, `${where} task_card.tool_activity`);
+      }
       return {
         type: 'task_card',
         task_id: assertString(value.task_id, where, 'task_card.task_id'),
@@ -834,6 +950,7 @@ function parsePart(value: unknown, where: string): MessagePart {
         ...(subagentType === undefined ? {} : { subagent_type: subagentType }),
         state: value.state,
         children: value.children.map((child, index) => parseTaskCardChild(child, `${where} task_card.children[${index}]`)),
+        ...(toolActivity === undefined ? {} : { tool_activity: toolActivity }),
       };
     }
     case 'image_activity': {
@@ -872,6 +989,9 @@ function parsePart(value: unknown, where: string): MessagePart {
     case 'tool_call': {
       const toolCallId = assertString(value.tool_call_id, where, 'tool_call.tool_call_id');
       const name = assertString(value.name, where, 'tool_call.name');
+      if (isReservedProposalToolName(name)) {
+        throw new Error(`${where}: reserved proposal tool ${JSON.stringify(name)} must be suppressed from generic tool_call parts`);
+      }
       const truncated = value.args_truncated;
       if (truncated !== undefined && typeof truncated !== 'boolean') {
         throw new Error(`${where}: tool_call.args_truncated is not a boolean`);
@@ -903,10 +1023,14 @@ function parsePart(value: unknown, where: string): MessagePart {
       if (value.state !== 'done' && value.state !== 'failed') {
         throw new Error(`${where}: tool_result.state is ${JSON.stringify(value.state)}`);
       }
+      const name = assertString(value.name, where, 'tool_result.name');
+      if (isReservedProposalToolName(name)) {
+        throw new Error(`${where}: reserved proposal tool ${JSON.stringify(name)} must be suppressed from generic tool_result parts`);
+      }
       return {
         type: 'tool_result',
         tool_call_id: assertString(value.tool_call_id, where, 'tool_result.tool_call_id'),
-        name: assertString(value.name, where, 'tool_result.name'),
+        name,
         text,
         state: value.state,
       };
@@ -931,12 +1055,30 @@ export function parseMessageView(value: unknown, where: string): MessageView {
   }
   const partsRaw = raw.parts;
   if (!Array.isArray(partsRaw)) throw new Error(`${where}: message.parts is not an array`);
+  const parts = partsRaw.map((part, index) => parsePart(part, `${where} part ${index}`));
+  let taskActivityCount = 0;
+  const seenTaskActivityIds = new Set<string>();
+  for (const part of parts) {
+    if (part.type !== 'task_card' || part.tool_activity === undefined) continue;
+    for (const entry of part.tool_activity.entries) {
+      if (seenTaskActivityIds.has(entry.activity_id)) {
+        throw new Error(`${where}: duplicate activity_id ${entry.activity_id} across task cards in one reply`);
+      }
+      seenTaskActivityIds.add(entry.activity_id);
+    }
+    taskActivityCount += part.tool_activity.entries.length;
+  }
+  if (taskActivityCount > TASK_ACTIVITY_MAX_PER_REPLY) {
+    throw new Error(
+      `${where}: message carries ${taskActivityCount} task tool_activity entries; at most ${TASK_ACTIVITY_MAX_PER_REPLY} per reply`,
+    );
+  }
   return {
     message_id: assertUuid(raw.message_id, where, 'message.message_id'),
     parent_id: assertNullableUuid(raw.parent_id, where, 'message.parent_id'),
     role,
     status,
-    parts: partsRaw.map((part, index) => parsePart(part, `${where} part ${index}`)),
+    parts,
     version: assertInteger(raw.version, where, 'message.version', 1),
     reply_id: assertNullableUuid(raw.reply_id, where, 'message.reply_id'),
     created_at: assertString(raw.created_at, where, 'message.created_at'),
@@ -1517,9 +1659,25 @@ export interface ReplyToolEvent {
   readonly images?: readonly ImageActivityImage[];
   /**
    * Optional bounded facts for a `task` start frame only: a lowercase
-   * identifier (≤64 chars) and an optional description (≤200 chars). Malformed
-   * task args are omitted by the Agent; other tools/phases must not carry them.
+   * identifier (≤64 chars), a non-empty title (≤200 code points) and a
+   * description (≤200 code points). Malformed task args are omitted by the
+   * Agent; other tools/phases must not carry them.
    */
+  readonly subagent_type?: string;
+  readonly title?: string;
+  readonly description?: string;
+}
+
+export interface ReplyTaskActivityEvent {
+  readonly event: 'task_activity';
+  readonly reply_id: string;
+  readonly task_id: string;
+  readonly activity_id: string;
+  readonly tool_name: TaskActivityToolName;
+  readonly state: TaskActivityLiveState;
+  readonly order: number;
+  /** Optional bounded root task context (safe fields only; no arguments/results). */
+  readonly title?: string;
   readonly subagent_type?: string;
   readonly description?: string;
 }
@@ -1538,6 +1696,7 @@ export type ReplyStreamEvent =
   | ReplyStatusEvent
   | ReplyDeltaEvent
   | ReplyToolEvent
+  | ReplyTaskActivityEvent
   | ReplyDoneEvent;
 
 export interface ReplyStream {
@@ -1576,6 +1735,9 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         throw new Error(`${where}: tool.ok is neither null nor a boolean`);
       }
       const toolName = assertString(raw.name, where, 'name');
+      if (isReservedProposalToolName(toolName)) {
+        throw new Error(`${where}: reserved proposal tool ${JSON.stringify(toolName)} must be suppressed from generic tool events`);
+      }
       let images: readonly ImageActivityImage[] | undefined;
       if (Object.hasOwn(raw, 'images')) {
         if (raw.phase !== 'end' || toolName !== 'show_wardrobe_images' || raw.ok !== true) {
@@ -1586,7 +1748,7 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         }
         images = parseImageActivityImages(raw.images, `${where} tool.images`);
       }
-      for (const field of ['subagent_type', 'description'] as const) {
+      for (const field of ['subagent_type', 'title', 'description'] as const) {
         if (!Object.hasOwn(raw, field)) continue;
         if (raw.phase !== 'start' || toolName !== 'task') {
           throw new Error(
@@ -1611,6 +1773,20 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         }
         subagentType = value;
       }
+      let title: string | undefined;
+      if (Object.hasOwn(raw, 'title')) {
+        const value = raw.title;
+        if (
+          typeof value !== 'string'
+          || value.length < 1
+          || Array.from(value).length > TASK_EVENT_TITLE_MAX
+        ) {
+          throw new Error(
+            `${where}: tool.title is not a non-empty string of at most ${TASK_EVENT_TITLE_MAX} code points`,
+          );
+        }
+        title = value;
+      }
       let description: string | undefined;
       if (Object.hasOwn(raw, 'description')) {
         const value = raw.description;
@@ -1633,6 +1809,85 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         ok: raw.ok,
         ...(images === undefined ? {} : { images }),
         ...(subagentType === undefined ? {} : { subagent_type: subagentType }),
+        ...(title === undefined ? {} : { title }),
+        ...(description === undefined ? {} : { description }),
+      };
+    }
+    case 'task_activity': {
+      const permitted = new Set([
+        'reply_id', 'task_id', 'activity_id', 'tool_name', 'state', 'order',
+        'title', 'subagent_type', 'description',
+      ]);
+      for (const key of Object.keys(raw)) {
+        if (!permitted.has(key)) {
+          throw new Error(`${where}: task_activity carries the unexpected field ${JSON.stringify(key)}`);
+        }
+      }
+      const toolName = raw.tool_name;
+      if (
+        typeof toolName !== 'string'
+        || !(TASK_ACTIVITY_TOOL_NAMES as readonly unknown[]).includes(toolName)
+      ) {
+        throw new Error(`${where}: task_activity.tool_name is ${JSON.stringify(toolName)}, not query_wardrobe/get_weather`);
+      }
+      const state = raw.state;
+      if (
+        typeof state !== 'string'
+        || !(TASK_ACTIVITY_LIVE_STATES as readonly unknown[]).includes(state)
+      ) {
+        throw new Error(`${where}: task_activity.state is ${JSON.stringify(state)}, not running/done/failed`);
+      }
+      let title: string | undefined;
+      if (Object.hasOwn(raw, 'title')) {
+        const value = raw.title;
+        if (
+          typeof value !== 'string'
+          || value.length < 1
+          || Array.from(value).length > TASK_EVENT_TITLE_MAX
+        ) {
+          throw new Error(
+            `${where}: task_activity.title is not a non-empty string of at most ${TASK_EVENT_TITLE_MAX} code points`,
+          );
+        }
+        title = value;
+      }
+      let subagentType: string | undefined;
+      if (Object.hasOwn(raw, 'subagent_type')) {
+        const value = raw.subagent_type;
+        if (
+          typeof value !== 'string'
+          || value.length < 1
+          || value.length > SUBAGENT_TYPE_MAX
+          || !SUBAGENT_TYPE_IDENTIFIER.test(value)
+        ) {
+          throw new Error(
+            `${where}: task_activity.subagent_type is not a lowercase identifier of at most `
+            + `${SUBAGENT_TYPE_MAX} chars (${JSON.stringify(value)})`,
+          );
+        }
+        subagentType = value;
+      }
+      let description: string | undefined;
+      if (Object.hasOwn(raw, 'description')) {
+        const value = raw.description;
+        if (typeof value !== 'string' || Array.from(value).length > TASK_EVENT_DESCRIPTION_MAX) {
+          throw new Error(
+            `${where}: task_activity.description is not a string of at most `
+            + `${TASK_EVENT_DESCRIPTION_MAX} code points (${JSON.stringify(value)})`,
+          );
+        }
+        description = value;
+      }
+      return {
+        event: 'task_activity',
+        reply_id: assertUuid(raw.reply_id, where, 'reply_id'),
+        task_id: assertString(raw.task_id, where, 'task_id'),
+        activity_id: assertUuid(raw.activity_id, where, 'activity_id'),
+        tool_name: toolName as TaskActivityToolName,
+        state: state as TaskActivityLiveState,
+        order: assertInteger(raw.order, where, 'order', 0),
+        ...(title === undefined ? {} : { title }),
+        ...(subagentType === undefined ? {} : { subagent_type: subagentType }),
         ...(description === undefined ? {} : { description }),
       };
     }
@@ -1650,7 +1905,7 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
       };
     }
     default:
-      throw new Error(`${where}: SSE event ${JSON.stringify(name)} is not snapshot/status/delta/tool/done`);
+      throw new Error(`${where}: SSE event ${JSON.stringify(name)} is not snapshot/status/delta/tool/task_activity/done`);
   }
 }
 
@@ -1658,7 +1913,7 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
  * Parse one `GET /chat/replies/{assistant_message_id}/stream` body.
  *
  * The stream is ephemeral: no `id`/`retry` field, no `[DONE]`, no replay. The first
- * event is the committed accepted `snapshot`; `delta` and `tool` are progress only;
+ * event is the committed accepted `snapshot`; `delta`, `tool` and `task_activity` are progress only;
  * `done` is sent once after the terminal visible pointer commit and ends the stream.
  */
 export function parseReplyStream(body: string, where: string): ReplyStream {
@@ -1737,7 +1992,7 @@ export async function streamReply(
     throw new Error(`GET ${url} answered content-type ${contentType} instead of text/event-stream`);
   }
   const stream = parseReplyStream(await response.text(), `GET ${url}`);
-  if (stream.events.length === 0) throw new Error(`GET ${url} sent no snapshot/status/delta/tool/done event`);
+  if (stream.events.length === 0) throw new Error(`GET ${url} sent no snapshot/status/delta/tool/task_activity/done event`);
   const last = stream.events[stream.events.length - 1];
   if (last.event !== 'done') throw new Error(`GET ${url} did not end with a done event (last was ${last.event})`);
   const snapshot = stream.events[0];
