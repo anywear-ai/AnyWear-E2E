@@ -370,6 +370,37 @@ the E2E offline contract tests pin only the DTO `effect_id` rule and the poll-ga
 vocabulary, not implementation behaviour. They are not claimed as deployed E2E
 evidence.
 
+**`show_wardrobe_images` image_activity DTO.** The public history `MessageView.parts[]`
+union also admits a structured `image_activity` part projected from a successful root
+`show_wardrobe_images` tool result (the wardrobe-images manual-test fix; no Service,
+DB or schema change). It appears after the existing `tool_call`/`tool_result` parts
+and carries `images`: 1..4 descriptors exactly `{image_id, item_id, name}` — canonical
+lowercase UUID ids, a non-empty `name` bounded to 200 characters, no URL/signed-URL/base64
+field. The ephemeral SSE `event: tool` end frame for a successful
+`show_wardrobe_images` may carry the same optional `images` descriptor array; other
+tools, start frames and failed end frames omit it. The E2E candidate parser and
+raw-history part-type allowlist accept and strictly validate this DTO;
+`scripts/checkpoint-chat-dto.test.mjs` carries the pure-Node valid/invalid descriptor
+and tool-event tests. No deployed chat scenario deterministically forces the live
+model to call the read-only `show_wardrobe_images` tool, so no deployed E2E proof of
+image_activity rendering is claimed: it is offline DTO/parser coverage only, and
+Client-owned component/browser tests own the rendered image activity.
+
+The same optional `event: tool` extension adds two bounded facts only on a `task`
+start frame: `subagent_type` (a valid lowercase identifier, ≤64 chars,
+`/^[a-z][a-z0-9_-]*$/`) and `description` (a string of at most 200 Unicode code
+points, so 200 emoji is legitimate), parsed by the Agent from root `task` call args.
+Malformed values are omitted by the Agent, and other tools/phases omit both. The
+history `TaskCardPart` also admits the Agent-public optional `subagent_type`, which
+the E2E parser validates by the same identifier rule and preserves when present
+(absent otherwise). The E2E tool-event parser/types and pure-Node tests accept and
+validate these fields (reject wrong types, oversize values, non-identifier
+`subagent_type`, or either event field on a non-task-start frame) and verify
+uppercase UUID hex is rejected everywhere the DTO parsers require a canonical
+lowercase UUID. This is offline DTO/parser coverage only: no candidate assertion or
+deployed proof is added for these fields. Full accepted child-transcript restoration
+is pending an Analysis/Meta amendment and is not claimed by this E2E change.
+
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
 platform's stability across the suite is now carried by the identity reads the run made — two,

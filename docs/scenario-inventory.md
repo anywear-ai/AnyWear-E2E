@@ -321,8 +321,8 @@ Visible history is one accepted conversation returned by `GET
 /chat/threads/{conversation_id}/history?cursor=&limit=`: `conversation_id`,
 `view_checkpoint_id`, `default_head_id`, `messages: MessageView[]` and `next_cursor`.
 `MessageView` carries `message_id`, `parent_id`, `role`, `status`, the closed `parts`
-union (text, image, selection_choice, task_card, action, tool_call, tool_result),
-`version`, `reply_id`, `created_at`, `terminal_at`, `error_code`; the `action` part is
+union (text, image, selection_choice, task_card, action, tool_call, tool_result,
+image_activity), `version`, `reply_id`, `created_at`, `terminal_at`, `error_code`; the `action` part is
 `{action_id, kind, state, disclosed_cost, summary, effect_id}` with no `approval_id`.
 Per the approved VTO outcome-projection amendment (Meta PR #424, contract §6.1/§9.1),
 `effect_id` is the required typed `UUID | null`: non-null only for a submitted
@@ -341,6 +341,37 @@ routes and `service_actions` are removed; E2E probes only the retired Agent rout
 paths at the deployed edge and does not claim the Service-side `/chat/actions/**`
 removal from that probe (the edge sends `/chat/*` to the Agent; Service removal is
 Service-owned evidence).
+
+The `image_activity` part is the structured public DTO for a successful root
+`show_wardrobe_images` tool result (the wardrobe-images manual-test fix; no Service,
+DB or schema change): it appears after the existing `tool_call`/`tool_result` parts
+and carries `images` with 1..4 descriptors exactly `{image_id, item_id, name}` —
+canonical lowercase UUID ids, a non-empty `name` of at most 200 characters, no URL, signed
+URL or base64 field. An ephemeral SSE `event: tool` end frame for a successful
+`show_wardrobe_images` may carry the same optional `images` descriptors; other
+tools, start frames and failed end frames omit them. The E2E candidate parser and
+raw-history part-type allowlist accept this part and strictly validate those shapes;
+`scripts/checkpoint-chat-dto.test.mjs` pins valid/invalid descriptors and the
+tool-event `images` member offline. No existing Agent chat scenario has a
+deterministic path that forces the live model to call the read-only
+`show_wardrobe_images` tool, so no deployed E2E proof of image_activity rendering
+is claimed; that rendering belongs to Client-owned component/browser tests and
+this change is offline DTO/parser coverage only.
+
+The same optional `event: tool` extension adds two bounded facts only on a `task`
+start frame: `subagent_type` (valid lowercase identifier ≤64 chars,
+`/^[a-z][a-z0-9_-]*$/`) and `description` (a string of at most 200 Unicode code
+points, so 200 emoji is legitimate), parsed by the Agent from root task call args.
+Malformed values are omitted by the Agent; other tools/phases omit both. The history
+`TaskCardPart` also admits the Agent-public optional `subagent_type`, which the E2E
+parser validates by the same identifier rule and preserves when present (absent
+otherwise). The E2E tool-event parser/types and pure-Node tests accept and validate
+these fields (wrong types, oversize values, non-identifier `subagent_type`, or
+either event field on a non-task-start frame are rejected) and verify uppercase UUID
+hex is rejected where the DTO parsers require a canonical lowercase UUID. This is
+offline DTO/parser coverage only: no candidate assertion or deployed proof is added
+for these fields. Full accepted child-transcript restoration is pending an
+Analysis/Meta amendment and is not claimed by this E2E change.
 
 All ten scenarios declare `retries: 0` (one serial file) and lease one worker-pool
 identity through `useCheckpointChatAttempt()`: `DirectTeardown` is registered before
