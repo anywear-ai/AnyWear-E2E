@@ -370,6 +370,22 @@ the E2E offline contract tests pin only the DTO `effect_id` rule and the poll-ga
 vocabulary, not implementation behaviour. They are not claimed as deployed E2E
 evidence.
 
+**`show_wardrobe_images` image_activity DTO.** The public history `MessageView.parts[]`
+union also admits a structured `image_activity` part projected from a successful root
+`show_wardrobe_images` tool result (the wardrobe-images manual-test fix; no Service,
+DB or schema change). It appears after the existing `tool_call`/`tool_result` parts
+and carries `images`: 1..4 descriptors exactly `{image_id, item_id, name}` — canonical
+UUID ids, a non-empty `name` bounded to 200 characters, no URL/signed-URL/base64
+field. The ephemeral SSE `event: tool` end frame for a successful
+`show_wardrobe_images` may carry the same optional `images` descriptor array; other
+tools, start frames and failed end frames omit it. The E2E candidate parser and
+raw-history part-type allowlist accept and strictly validate this DTO;
+`scripts/checkpoint-chat-dto.test.mjs` carries the pure-Node valid/invalid descriptor
+and tool-event tests. No deployed chat scenario deterministically forces the live
+model to call the read-only `show_wardrobe_images` tool, so no deployed E2E proof of
+image_activity rendering is claimed: it is offline DTO/parser coverage only, and
+Client-owned component/browser tests own the rendered image activity.
+
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
 platform's stability across the suite is now carried by the identity reads the run made — two,

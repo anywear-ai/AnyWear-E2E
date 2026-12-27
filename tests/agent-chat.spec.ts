@@ -832,7 +832,7 @@ test.describe('Checkpoint memory conversation history qualification @regression 
         'status', 'terminal_at', 'version',
       ]);
       for (const part of message.parts as Record<string, unknown>[]) {
-        expect(['text', 'image', 'selection_choice', 'task_card', 'action', 'tool_call', 'tool_result'])
+        expect(['text', 'image', 'selection_choice', 'task_card', 'action', 'tool_call', 'tool_result', 'image_activity'])
           .toContain(part.type);
       }
     }

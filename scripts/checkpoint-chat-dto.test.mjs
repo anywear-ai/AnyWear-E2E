@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  IMAGE_ACTIVITY_NAME_MAX,
   errorCodeOf,
   isFlatNotFoundBody,
   parseAdmissionReceipt,
@@ -124,14 +125,18 @@ test('#559 MessageView reads the full allowlisted part union and action state, n
       { type: 'tool_call', tool_call_id: 'call-1', name: 'get_weather', args: { city: 'Paris' } },
       { type: 'tool_call', tool_call_id: 'call-2', name: 'query_wardrobe', args: null, args_truncated: true },
       { type: 'tool_result', tool_call_id: 'call-1', name: 'get_weather', text: 'Sunny', state: 'done' },
+      {
+        type: 'image_activity',
+        images: [{ image_id: '77777777-7777-4777-8777-777777777777', item_id: '88888888-8888-4888-8888-888888888888', name: 'Blue linen shirt' }],
+      },
       { ...ACTION_PART, state: 'allow_intent', disclosed_cost: null },
     ],
   }, 'fixture');
   assert.deepEqual(rich.parts.map((part) => part.type), [
-    'image', 'selection_choice', 'task_card', 'tool_call', 'tool_call', 'tool_result', 'action',
+    'image', 'selection_choice', 'task_card', 'tool_call', 'tool_call', 'tool_result', 'image_activity', 'action',
   ]);
-  assert.equal(rich.parts[6].state, 'allow_intent');
-  assert.equal(rich.parts[6].disclosed_cost, null);
+  assert.equal(rich.parts[7].state, 'allow_intent');
+  assert.equal(rich.parts[7].disclosed_cost, null);
 
   for (const state of ['open', 'declined', 'allow_intent', 'unknown', 'submitted']) {
     assert.equal(parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, state }] }, 'fixture').parts[0].state, state);
@@ -443,4 +448,111 @@ test('#559 ThreadSummary keeps its directory shape and the accepted default head
   assert.equal(summary.thread_id, CONVERSATION);
   assert.equal(summary.default_head_id, ASSISTANT_MESSAGE);
   assert.equal(summary.latest_reply?.status, 'complete');
+});
+
+const IMAGE_ACTIVITY_REF = {
+  image_id: '77777777-7777-4777-8777-777777777777',
+  item_id: '88888888-8888-4888-8888-888888888888',
+  name: 'Blue linen shirt',
+};
+const IMAGE_ACTIVITY_PART = { type: 'image_activity', images: [IMAGE_ACTIVITY_REF] };
+
+test('#559 image_activity part accepts 1..4 structured owned image references after the tool parts', () => {
+  const toolCall = { type: 'tool_call', tool_call_id: 'call-1', name: 'show_wardrobe_images', args: { items: [] } };
+  const toolResult = {
+    type: 'tool_result', tool_call_id: 'call-1', name: 'show_wardrobe_images',
+    text: 'Sent 1 image to the user.', state: 'done',
+  };
+  const parsed = parseMessageView({
+    ...ASSISTANT, parts: [toolCall, toolResult, IMAGE_ACTIVITY_PART],
+  }, 'fixture');
+  assert.deepEqual(parsed.parts.map((part) => part.type), ['tool_call', 'tool_result', 'image_activity']);
+  assert.deepEqual(parsed.parts[2], IMAGE_ACTIVITY_PART);
+  assert.equal(parsed.parts[2].images[0].name, 'Blue linen shirt');
+
+  // Up to four references are accepted; every caption is non-empty and bounded.
+  const fourRefs = Array.from({ length: 4 }, (_, index) => ({
+    image_id: `77777777-7777-4777-8777-77777777770${index}`,
+    item_id: `88888888-8888-4888-8888-88888888880${index}`,
+    name: `Item ${index}`,
+  }));
+  assert.equal(
+    parseMessageView({ ...ASSISTANT, parts: [{ type: 'image_activity', images: fourRefs }] }, 'fixture').parts[0].images.length,
+    4,
+  );
+  const maxName = { ...IMAGE_ACTIVITY_REF, name: 'x'.repeat(IMAGE_ACTIVITY_NAME_MAX) };
+  assert.equal(
+    parseMessageView({ ...ASSISTANT, parts: [{ type: 'image_activity', images: [maxName] }] }, 'fixture').parts[0].images[0].name.length,
+    IMAGE_ACTIVITY_NAME_MAX,
+  );
+
+  for (const images of [[], [...fourRefs, IMAGE_ACTIVITY_REF]]) {
+    assert.throws(
+      () => parseMessageView({ ...ASSISTANT, parts: [{ type: 'image_activity', images }] }, 'fixture'),
+      /1\.\.4 wardrobe image references/,
+    );
+  }
+  for (const bad of [
+    { ...IMAGE_ACTIVITY_REF, image_id: 'not-a-uuid' },
+    { ...IMAGE_ACTIVITY_REF, item_id: 'not-a-uuid' },
+    { ...IMAGE_ACTIVITY_REF, name: 'x'.repeat(IMAGE_ACTIVITY_NAME_MAX + 1) },
+    { ...IMAGE_ACTIVITY_REF, name: '' },
+    { ...IMAGE_ACTIVITY_REF, name: null },
+    { ...IMAGE_ACTIVITY_REF, url: 'https://signed.example/image.png' },
+    { ...IMAGE_ACTIVITY_REF, base64: 'AAAA' },
+    { image_id: IMAGE_ACTIVITY_REF.image_id, item_id: IMAGE_ACTIVITY_REF.item_id },
+  ]) {
+    assert.throws(
+      () => parseMessageView({ ...ASSISTANT, parts: [{ type: 'image_activity', images: [bad] }] }, 'fixture'),
+      /image_activity|exactly \{image_id, item_id, name\}/,
+    );
+  }
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ type: 'image_activity' }] }, 'fixture'),
+    /images|expected exactly/,
+  );
+  assert.throws(
+    () => parseMessageView({ ...ASSISTANT, parts: [{ type: 'image_activity', images: [IMAGE_ACTIVITY_REF], url: 'x' }] }, 'fixture'),
+    /expected exactly \[images, type\]/,
+  );
+});
+
+test('#559 tool SSE end frame accepts optional image_activity descriptors only for successful show_wardrobe_images', () => {
+  const base = {
+    reply_id: ASSISTANT_MESSAGE,
+    phase: 'end',
+    tool_call_id: 'call-1',
+    name: 'show_wardrobe_images',
+    ok: true,
+  };
+  const frame = (data) => `event: tool\ndata: ${JSON.stringify(data)}\n\n`;
+
+  const withImages = parseReplyStream(frame({ ...base, images: [IMAGE_ACTIVITY_REF] }), 'fixture');
+  assert.equal(withImages.events.length, 1);
+  assert.deepEqual(withImages.events[0].images, [IMAGE_ACTIVITY_REF]);
+  const withoutImages = parseReplyStream(frame(base), 'fixture');
+  assert.equal(withoutImages.events[0].images, undefined);
+
+  // images is only legal on a successful show_wardrobe_images end frame.
+  assert.throws(
+    () => parseReplyStream(frame({ ...base, phase: 'start', ok: null, images: [IMAGE_ACTIVITY_REF] }), 'fixture'),
+    /tool\.images is only legal on a successful end frame of show_wardrobe_images/,
+  );
+  assert.throws(
+    () => parseReplyStream(frame({ ...base, name: 'get_weather', images: [IMAGE_ACTIVITY_REF] }), 'fixture'),
+    /tool\.images is only legal/,
+  );
+  assert.throws(
+    () => parseReplyStream(frame({ ...base, ok: false, images: [IMAGE_ACTIVITY_REF] }), 'fixture'),
+    /tool\.images is only legal/,
+  );
+  for (const images of [
+    [],
+    [IMAGE_ACTIVITY_REF, IMAGE_ACTIVITY_REF, IMAGE_ACTIVITY_REF, IMAGE_ACTIVITY_REF, IMAGE_ACTIVITY_REF],
+    [{ ...IMAGE_ACTIVITY_REF, image_id: 'bad' }],
+    [{ ...IMAGE_ACTIVITY_REF, url: 'https://signed.example/image.png' }],
+    'not-an-array',
+  ]) {
+    assert.throws(() => parseReplyStream(frame({ ...base, images }), 'fixture'), /images|image_id|expected exactly/);
+  }
 });

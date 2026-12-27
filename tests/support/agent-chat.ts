@@ -599,6 +599,28 @@ export interface ToolResultPart {
   readonly state: 'done' | 'failed';
 }
 
+/**
+ * One structured wardrobe image reference (owned Service ids plus a bounded caption).
+ * The descriptor carries no URL, signed URL, data URL or base64 payload.
+ */
+export interface ImageActivityImage {
+  readonly image_id: string;
+  readonly item_id: string;
+  readonly name: string;
+}
+
+/**
+ * The public structured image activity projected from a successful root
+ * `show_wardrobe_images` tool result: 1..4 owned image references, placed after the
+ * tool_result and preserving the existing tool_call/tool_result parts.
+ */
+export interface ImageActivityPart {
+  readonly type: 'image_activity';
+  readonly images: readonly ImageActivityImage[];
+}
+
+export const IMAGE_ACTIVITY_NAME_MAX = 200;
+
 export type MessagePart =
   | TextPart
   | ImagePart
@@ -606,7 +628,8 @@ export type MessagePart =
   | TaskCardPart
   | ActionPart
   | ToolCallPart
-  | ToolResultPart;
+  | ToolResultPart
+  | ImageActivityPart;
 
 export type UserMessagePart = TextPart | ImagePart | SelectionChoicePart;
 
@@ -718,6 +741,38 @@ function parseSelectionPayload(value: unknown, where: string): SelectionChoicePa
   };
 }
 
+/**
+ * Parse the structured `image_activity.images[]` descriptors (and the optional
+ * `images` member of a successful `show_wardrobe_images` `tool` SSE end frame).
+ * Every descriptor is exactly `{image_id, item_id, name}`: canonical UUID ids and a
+ * bounded caption, with no URL/base64 field. The array carries 1..4 references.
+ */
+function parseImageActivityImages(value: unknown, where: string): readonly ImageActivityImage[] {
+  if (!Array.isArray(value)) throw new Error(`${where}: images is not an array`);
+  if (value.length < 1 || value.length > 4) {
+    throw new Error(`${where}: images must carry 1..4 wardrobe image references (got ${value.length})`);
+  }
+  return value.map((entry, index) => {
+    const raw = assertRecord(entry, `${where} images[${index}]`, 'image_activity image');
+    const keys = Object.keys(raw).sort();
+    if (keys.length !== 3 || keys[0] !== 'image_id' || keys[1] !== 'item_id' || keys[2] !== 'name') {
+      throw new Error(
+        `${where} images[${index}]: expected exactly {image_id, item_id, name} with no URL or payload field `
+        + `(got [${keys.join(', ')}])`,
+      );
+    }
+    const imageId = assertUuid(raw.image_id, `${where} images[${index}]`, 'image_id');
+    const itemId = assertUuid(raw.item_id, `${where} images[${index}]`, 'item_id');
+    if (typeof raw.name !== 'string' || raw.name.length < 1) {
+      throw new Error(`${where} images[${index}]: name is not a non-empty string (${JSON.stringify(raw.name)})`);
+    }
+    if (raw.name.length > IMAGE_ACTIVITY_NAME_MAX) {
+      throw new Error(`${where} images[${index}]: name is over the ${IMAGE_ACTIVITY_NAME_MAX}-char bound`);
+    }
+    return { image_id: imageId, item_id: itemId, name: raw.name };
+  });
+}
+
 function parsePart(value: unknown, where: string): MessagePart {
   if (!isRecord(value) || typeof value.type !== 'string') {
     throw new Error(`${where}: a message part is not an object with a string type (${JSON.stringify(value)})`);
@@ -755,6 +810,15 @@ function parsePart(value: unknown, where: string): MessagePart {
         state: value.state,
         children: value.children.map((child, index) => parseTaskCardChild(child, `${where} task_card.children[${index}]`)),
       };
+    }
+    case 'image_activity': {
+      const keys = Object.keys(value).sort();
+      if (keys.length !== 2 || keys[0] !== 'images' || keys[1] !== 'type') {
+        throw new Error(
+          `${where}: image_activity carries the keys [${keys.join(', ')}], expected exactly [images, type]`,
+        );
+      }
+      return { type: 'image_activity', images: parseImageActivityImages(value.images, `${where} image_activity`) };
     }
     case 'action': {
       if (value.kind !== 'vto.start' && value.kind !== 'wardrobe.add_item') {
@@ -1420,6 +1484,12 @@ export interface ReplyToolEvent {
   readonly tool_call_id: string;
   readonly name: string;
   readonly ok: boolean | null;
+  /**
+   * Optional structured images for a successful `show_wardrobe_images` end frame:
+   * same `{image_id, item_id, name}` descriptors as the history image_activity part.
+   * Other tools, a start frame and a failed end frame omit it.
+   */
+  readonly images?: readonly ImageActivityImage[];
 }
 
 export interface ReplyDoneEvent {
@@ -1466,21 +1536,34 @@ function eventOf(name: string, data: unknown, where: string): ReplyStreamEvent {
         reply_id: assertUuid(raw.reply_id, where, 'reply_id'),
         text: assertString(raw.text, where, 'text'),
       };
-    case 'tool':
+    case 'tool': {
       if (raw.phase !== 'start' && raw.phase !== 'end') {
         throw new Error(`${where}: tool.phase is ${JSON.stringify(raw.phase)}`);
       }
       if (raw.ok !== null && typeof raw.ok !== 'boolean') {
         throw new Error(`${where}: tool.ok is neither null nor a boolean`);
       }
+      const toolName = assertString(raw.name, where, 'name');
+      let images: readonly ImageActivityImage[] | undefined;
+      if (Object.hasOwn(raw, 'images')) {
+        if (raw.phase !== 'end' || toolName !== 'show_wardrobe_images' || raw.ok !== true) {
+          throw new Error(
+            `${where}: tool.images is only legal on a successful end frame of show_wardrobe_images `
+            + `(phase ${JSON.stringify(raw.phase)}, name ${JSON.stringify(toolName)}, ok ${JSON.stringify(raw.ok)})`,
+          );
+        }
+        images = parseImageActivityImages(raw.images, `${where} tool.images`);
+      }
       return {
         event: 'tool',
         reply_id: assertUuid(raw.reply_id, where, 'reply_id'),
         phase: raw.phase,
         tool_call_id: assertString(raw.tool_call_id, where, 'tool_call_id'),
-        name: assertString(raw.name, where, 'name'),
+        name: toolName,
         ok: raw.ok,
+        ...(images === undefined ? {} : { images }),
       };
+    }
     case 'done': {
       const status = assertString(raw.status, where, 'status');
       if (!isReplyTerminal(status)) throw new Error(`${where}: done event carries non-terminal status ${JSON.stringify(status)}`);
