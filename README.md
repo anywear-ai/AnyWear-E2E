@@ -422,7 +422,8 @@ DTO/stream parser rejects exactly those reserved names in public `tool_call`,
 `tool_result` and `tool` records; old or misspelled names remain ordinary tools.
 Invalid or malformed proposals settle `complete` with zero cards, no error code and
 no notice; `proposal_not_registered` is not used for ordinary invalid proposals.
-`ActionPart` is unchanged, and a new-prose fence is not parsed into a card. Accepted
+`ActionPart` is unchanged apart from the optional #563 garment preview described
+below, and a new-prose fence is not parsed into a card. Accepted
 legacy machine-formatted text may be omitted by the Client with the fixed disclosure
 `Legacy machine-formatted text was omitted. Saved action cards are authoritative.`
 plus an incomplete notice where applicable; the E2E offline fixtures carry that
@@ -468,6 +469,32 @@ it back is rejected as not exactly the capability set. Ordinary outfit/item sele
 remains in the frozen direct Service request and structured proposal arguments
 (`outfit_id` / `wearable_item_ids`), with its existing validation preserved. Offline
 negative tests pin both removals; candidate-only, no deployed proof.
+
+**Garment preview on try-on cards (Meta #432, Meta main `9a26e55357470085731c1835424a58cb1d80c295`, contract §6.2).**
+The approved #563 amendment adds only optional
+`preview?: { items: { item_id, name, image_id }[] }` to a new nonlegacy
+`vto.start` ActionPart. The closed shape allows 1–5 items with exactly
+`item_id`/`name`/`image_id`, canonical lowercase UUID item and image ids, distinct
+`item_id` values (an `image_id` may repeat), a nonempty trusted name of at most 120
+Unicode code points, and a whole serialized preview of at most 4,096 UTF-8 bytes.
+Absence is accepted; old, invalid and legacy v7 cards and every `wardrobe.add_item`
+card have no preview. The E2E read parser is tolerant and all-or-nothing: malformed,
+over-bound, duplicate or unsupported preview drops only the whole preview and the
+action remains valid/readable. Only the three allowlisted data fields are copied —
+no URL, object key, base64/MIME/dimensions, owner/outfit/cost/outcome field or
+selection/expansion state. Preview is proposal-time data only and immutable across
+states, reloads and outcome reads; the Client resolves frozen `image_id`s through
+the existing owner-scoped `POST /images/urls` with its current bearer, never an
+extra Allow request or Service action call. No new manifest version, capability,
+floor, Agent schema/migration, SSE, polling or Service route/DDL is added, and no
+#529 chooser or `try_on_selection` is revived. Candidate assertions on existing
+try-on-card scenarios now require the accepted new card's preview item ids to equal
+the saved outfit response order and to remain identical through declined/unknown/
+submitted/reload/outcome reads (candidate-only, unrun). Client-owned tests cover
+the `Proposed garments` a11y region, image resolution, load-gated collapse and
+phone layout; this E2E PR adds no speculative DOM selector assertions and claims
+no deployed proof. Old-writer drain/replacement is required before preview-bearing
+cards are minted.
 
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The

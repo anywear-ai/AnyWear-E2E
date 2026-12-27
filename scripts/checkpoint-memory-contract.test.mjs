@@ -20,6 +20,11 @@ import {
   CHECKPOINTER_SETUP_LOCK_KEY,
   CLIENT_COMPILED_VERSION,
   D1_DELETION_LIMITS,
+  GARMENT_PREVIEW_ITEM_KEYS,
+  GARMENT_PREVIEW_MAX_ITEMS,
+  GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES,
+  GARMENT_PREVIEW_NAME_MAX_CODE_POINTS,
+  GARMENT_PREVIEW_RULES,
   LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE,
   MANIFEST_FORBIDDEN_KEYS,
   REPLY_ATTEMPT_FORBIDDEN_COLUMNS,
@@ -766,4 +771,42 @@ test('#559 A2 Stop semantics: durable partial allowed, uncheckpointed tail may b
   assert.equal(A2_STOP_SEMANTICS.dedicatedPublicField, false);
   assert.equal(A2_STOP_SEMANTICS.acceptedTerminalStatus, 'cancelled');
   assert.equal(A2_STOP_SEMANTICS.acceptedTerminalErrorCode, 'stopped');
+});
+
+test('#563 garment preview pins: optional data-only immutable snapshot, no call/capability/chooser', () => {
+  assert.deepEqual([...GARMENT_PREVIEW_ITEM_KEYS], ['item_id', 'name', 'image_id']);
+  assert.equal(GARMENT_PREVIEW_MAX_ITEMS, 5);
+  assert.equal(GARMENT_PREVIEW_NAME_MAX_CODE_POINTS, 120);
+  assert.equal(GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES, 4096);
+  assert.equal(GARMENT_PREVIEW_RULES.field, 'preview');
+  assert.deepEqual([...GARMENT_PREVIEW_RULES.itemKeys], ['item_id', 'name', 'image_id']);
+  assert.equal(GARMENT_PREVIEW_RULES.itemCountMin, 1);
+  assert.equal(GARMENT_PREVIEW_RULES.itemCountMax, 5);
+  assert.equal(GARMENT_PREVIEW_RULES.distinctItemId, true);
+  assert.equal(GARMENT_PREVIEW_RULES.repeatedImageIdAllowed, true);
+  assert.equal(GARMENT_PREVIEW_RULES.canonicalLowercaseUuidItemIdAndImageId, true);
+  assert.equal(GARMENT_PREVIEW_RULES.nameMaxCodePoints, 120);
+  assert.equal(GARMENT_PREVIEW_RULES.maxSerializedUtf8Bytes, 4096);
+  assert.equal(GARMENT_PREVIEW_RULES.onlyOn, 'nonlegacy_vto_start_action_part');
+  assert.equal(GARMENT_PREVIEW_RULES.legacyWardrobeOldInvalidNoPreview, true);
+  assert.equal(GARMENT_PREVIEW_RULES.exactClosedKeys, true);
+  assert.equal(GARMENT_PREVIEW_RULES.publicWireOmitsWhenAbsent, true);
+  assert.equal(GARMENT_PREVIEW_RULES.tolerantRead, 'drop_whole_preview_only_action_remains_readable');
+  assert.equal(GARMENT_PREVIEW_RULES.strictWrite, 'closed_schema_mint');
+  assert.equal(GARMENT_PREVIEW_RULES.dataOnly, true);
+  assert.equal(GARMENT_PREVIEW_RULES.immutableAcrossStates, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noExtraAllowRequest, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noExtraServiceCall, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noNewManifestVersion, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noNewCapability, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noNewServiceRouteOrDdl, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noNewAgentSse, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noNewOutcomeField, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noNewAssistantMessage, true);
+  assert.equal(GARMENT_PREVIEW_RULES.noNewCheckpointPublication, true);
+  assert.equal(GARMENT_PREVIEW_RULES.clientResolvesFrozenImageIdsViaExistingImagesUrls, true);
+  assert.equal(GARMENT_PREVIEW_RULES.memoryOnlySignedUrls, true);
+  assert.equal(GARMENT_PREVIEW_RULES.persistedSignedUrl, false);
+  assert.equal(GARMENT_PREVIEW_RULES.chooserOrSelectionChoice, false);
+  assert.equal(GARMENT_PREVIEW_RULES.tryOnSelectionCapability, false);
 });

@@ -1082,3 +1082,53 @@ export const A2_STOP_SEMANTICS = Object.freeze({
   acceptedTerminalStatus: 'cancelled',
   acceptedTerminalErrorCode: 'stopped',
 });
+
+// ---------------------------------------------------------------------------------------------
+// #563 garment preview on try-on approval/action cards. Offline E2E pins only.
+// ---------------------------------------------------------------------------------------------
+
+export const GARMENT_PREVIEW_MAX_ITEMS = 5;
+export const GARMENT_PREVIEW_NAME_MAX_CODE_POINTS = 120;
+export const GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES = 4096;
+export const GARMENT_PREVIEW_ITEM_KEYS = Object.freeze(['item_id', 'name', 'image_id']);
+
+/**
+ * The optional preview is a data-only, immutable, proposal-time snapshot on new
+ * nonlegacy vto.start cards. Its read parser is tolerant/all-or-nothing: only the
+ * whole preview is dropped when malformed or over-bound; the action stays readable.
+ * It adds no request/service call, capability, manifest version, route, SSE, status
+ * or outcome, and revives no #529 chooser or selection capability.
+ */
+export const GARMENT_PREVIEW_RULES = Object.freeze({
+  field: 'preview',
+  itemKeys: GARMENT_PREVIEW_ITEM_KEYS,
+  itemCountMin: 1,
+  itemCountMax: GARMENT_PREVIEW_MAX_ITEMS,
+  distinctItemId: true,
+  repeatedImageIdAllowed: true,
+  canonicalLowercaseUuidItemIdAndImageId: true,
+  nameMaxCodePoints: GARMENT_PREVIEW_NAME_MAX_CODE_POINTS,
+  maxSerializedUtf8Bytes: GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES,
+  onlyOn: 'nonlegacy_vto_start_action_part',
+  legacyWardrobeOldInvalidNoPreview: true,
+  exactClosedKeys: true,
+  publicWireOmitsWhenAbsent: true,
+  tolerantRead: 'drop_whole_preview_only_action_remains_readable',
+  strictWrite: 'closed_schema_mint',
+  dataOnly: true,
+  immutableAcrossStates: true,
+  noExtraAllowRequest: true,
+  noExtraServiceCall: true,
+  noNewManifestVersion: true,
+  noNewCapability: true,
+  noNewServiceRouteOrDdl: true,
+  noNewAgentSse: true,
+  noNewOutcomeField: true,
+  noNewAssistantMessage: true,
+  noNewCheckpointPublication: true,
+  clientResolvesFrozenImageIdsViaExistingImagesUrls: true,
+  memoryOnlySignedUrls: true,
+  persistedSignedUrl: false,
+  chooserOrSelectionChoice: false,
+  tryOnSelectionCapability: false,
+});

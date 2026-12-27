@@ -6,6 +6,10 @@ import {
   AGENT_CHAT_SCHEMA_VERSION,
   CHECKPOINT_MEMORY_PROTOCOL,
   CLIENT_COMPILED_VERSION,
+  GARMENT_PREVIEW_ITEM_KEYS,
+  GARMENT_PREVIEW_MAX_ITEMS,
+  GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES,
+  GARMENT_PREVIEW_NAME_MAX_CODE_POINTS,
   REPLY_ATTEMPT_STATUSES,
   SERVICE_GLOBAL_FLOOR,
   SERVICE_SCHEMA_VERSION,
@@ -588,6 +592,18 @@ export interface DisclosedCost {
   readonly label: string;
 }
 
+/** One immutable, proposal-time garment preview descriptor (#563). Data only. */
+export interface GarmentPreviewItem {
+  readonly item_id: string;
+  readonly name: string;
+  readonly image_id: string;
+}
+
+/** Optional payload on a new nonlegacy vto.start ActionPart; at most 4,096 UTF-8 bytes. */
+export interface GarmentPreview {
+  readonly items: readonly GarmentPreviewItem[];
+}
+
 export interface ActionPart {
   readonly type: 'action';
   readonly action_id: string;
@@ -602,6 +618,12 @@ export interface ActionPart {
    * client-reported Service reference, not proof of ownership or existence.
    */
   readonly effect_id: string | null;
+  /**
+   * #563 optional immutable proposal-time garment preview. Only valid on a
+   * nonlegacy `vto.start`; absent on old/legacy/wardrobe actions and whenever the
+   * read parser drops a malformed/over-bound/duplicate/unsupported preview.
+   */
+  readonly preview?: GarmentPreview;
   /** Migrated v7 card: history only, no decision was recorded, never actionable. */
   readonly legacy?: true;
 }
@@ -859,6 +881,47 @@ function parseTaskCardToolActivity(value: unknown, where: string): TaskCardToolA
   };
 }
 
+/**
+ * Tolerant read parser for the optional #563 garment preview. It is strict about
+ * the closed shape and bounds but never throws: null means the whole optional
+ * preview is dropped while the enclosing ActionPart stays readable. Only the
+ * allowlisted item_id/name/image_id values are copied; no URL/object-key/secret
+ * or other extra field survives.
+ */
+export function parseGarmentPreview(value: unknown): GarmentPreview | null {
+  if (!isRecord(value)) return null;
+  const keys = Object.keys(value).sort();
+  if (keys.length !== 1 || keys[0] !== 'items') return null;
+  if (!Array.isArray(value.items)) return null;
+  if (value.items.length < 1 || value.items.length > GARMENT_PREVIEW_MAX_ITEMS) return null;
+  const serializedKeys = [...GARMENT_PREVIEW_ITEM_KEYS].sort().join(',');
+  const seenItemIds = new Set<string>();
+  const items: GarmentPreviewItem[] = [];
+  for (const entry of value.items) {
+    if (!isRecord(entry)) return null;
+    if (Object.keys(entry).sort().join(',') !== serializedKeys) return null;
+    const itemId = entry.item_id;
+    const imageId = entry.image_id;
+    const name = entry.name;
+    if (!isUuid(itemId) || !isUuid(imageId) || typeof name !== 'string') return null;
+    const codePoints = Array.from(name).length;
+    if (codePoints < 1 || codePoints > GARMENT_PREVIEW_NAME_MAX_CODE_POINTS) return null;
+    if (seenItemIds.has(itemId)) return null;
+    seenItemIds.add(itemId);
+    items.push({ item_id: itemId, name, image_id: imageId });
+  }
+  let serialized: string;
+  try {
+    const valueAsJson = JSON.stringify(value);
+    if (typeof valueAsJson !== 'string') return null;
+    serialized = valueAsJson;
+  } catch {
+    return null;
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES) return null;
+  return { items };
+}
+
 function parsePart(value: unknown, where: string): MessagePart {
   if (!isRecord(value) || typeof value.type !== 'string') {
     throw new Error(`${where}: a message part is not an object with a string type (${JSON.stringify(value)})`);
@@ -938,6 +1001,14 @@ function parsePart(value: unknown, where: string): MessagePart {
       const effectId = validatePublicActionEffectId(value, where);
       const summary = assertString(value.summary, where, 'action.summary');
       if (summary.length > 1000) throw new Error(`${where}: action.summary is over the 1000-char bound`);
+      // #563 optional preview: only a new nonlegacy vto.start may carry it; a
+      // malformed/over-bound/duplicate/unsupported preview is dropped in full while
+      // the action remains valid. Old, legacy and wardrobe cards never get one.
+      let preview: GarmentPreview | undefined;
+      if (value.legacy !== true && value.kind === 'vto.start' && Object.hasOwn(value, 'preview')) {
+        const parsedPreview = parseGarmentPreview(value.preview);
+        if (parsedPreview !== null) preview = parsedPreview;
+      }
       return {
         type: 'action',
         action_id: assertUuid(value.action_id, where, 'action.action_id'),
@@ -947,6 +1018,7 @@ function parsePart(value: unknown, where: string): MessagePart {
         summary,
         effect_id: effectId,
         ...(value.legacy === true ? { legacy: true as const } : {}),
+        ...(preview === undefined ? {} : { preview }),
       };
     }
     case 'tool_call': {

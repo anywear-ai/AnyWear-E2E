@@ -323,7 +323,8 @@ Visible history is one accepted conversation returned by `GET
 `MessageView` carries `message_id`, `parent_id`, `role`, `status`, the closed `parts`
 union (text, image, task_card, action, tool_call, tool_result, image_activity),
 `version`, `reply_id`, `created_at`, `terminal_at`, `error_code`; the `action` part is
-`{action_id, kind, state, disclosed_cost, summary, effect_id}` with no `approval_id`.
+`{action_id, kind, state, disclosed_cost, summary, effect_id, preview?}` with no
+`approval_id`; the optional #563 `preview` is described below.
 Per the approved VTO outcome-projection amendment (Meta PR #424, contract §6.1/§9.1),
 `effect_id` is the required typed `UUID | null`: non-null only for a submitted
 `vto.start` action part whose accepted generation reference is a valid UUID; null for
@@ -389,8 +390,9 @@ public history, SSE or generic tool UI; the E2E DTO/stream parser rejects exactl
 those reserved names in public `tool_call`/`tool_result`/`tool` records, while old
 or misspelled names remain ordinary tools. Invalid or malformed proposals settle
 `complete` with zero cards, no error code and no notice; `proposal_not_registered`
-is not used for ordinary invalid proposals. `ActionPart` is unchanged and a new-prose
-fence is not parsed into a card. Accepted legacy machine-formatted text may be
+is not used for ordinary invalid proposals. `ActionPart` is unchanged apart from the
+optional #563 preview described below and a new-prose fence is not parsed into a
+card. Accepted legacy machine-formatted text may be
 omitted by the Client with fixed disclosure `Legacy machine-formatted text was
 omitted. Saved action cards are authoritative.` plus an incomplete notice where
 applicable. E2E offline tests pin the reserved-tool rejection, invalid-proposal
@@ -434,6 +436,32 @@ selection stays intact in the frozen direct Service request and structured propo
 arguments (`outfit_id` / `wearable_item_ids`), with its existing validation
 preserved. Offline negative tests pin both removals; candidate-only, no deployed
 proof.
+
+**#563 garment preview on try-on cards (Meta #432, Meta main `9a26e55357470085731c1835424a58cb1d80c295`, contract
+§6.2).** The approved amendment adds only optional
+`preview?: { items: { item_id, name, image_id }[] }` on new nonlegacy `vto.start`
+ActionParts. The closed shape permits 1–5 items with exactly
+`item_id`/`name`/`image_id`, canonical lowercase UUID item and image ids, distinct
+`item_id` values (an `image_id` may repeat), a nonempty trusted name of at most 120
+Unicode code points, and a whole serialized preview of at most 4,096 UTF-8 bytes.
+Absence is accepted; old, invalid and legacy v7 cards and every `wardrobe.add_item`
+card have no preview. The E2E read parser is tolerant and all-or-nothing:
+malformed, over-bound, duplicate or unsupported preview drops only the whole
+preview and the action stays valid/readable. Only the allowlisted data fields are
+copied — no URL, object key, base64/MIME/dimensions, owner/outfit/cost/outcome
+field or selection/expansion state. Preview is proposal-time data only and
+immutable across states, reloads and outcome reads; the Client resolves frozen
+`image_id`s through the existing owner-scoped `POST /images/urls` with its current
+bearer, never an extra Allow request or Service action call. No new manifest
+version, capability, floor, Agent schema/migration, SSE, polling or Service
+route/DDL is added, and no #529 chooser or `try_on_selection` is revived. Candidate
+assertions on the existing try-on-card scenarios now require the accepted new
+card's preview item ids to equal the saved outfit response order and stay
+identical through declined/unknown/submitted/reload/outcome reads (candidate-only,
+unrun). Client-owned tests cover the `Proposed garments` a11y region, image
+resolution, load-gated collapse and phone layout; this E2E PR adds no speculative
+DOM selector assertions and claims no deployed proof. Old-writer drain/replacement
+is required before preview-bearing cards are minted.
 
 All ten scenarios declare `retries: 0` (one serial file) and lease one worker-pool
 identity through `useCheckpointChatAttempt()`: `DirectTeardown` is registered before

@@ -163,3 +163,9 @@ export const TASK_ACTIVITY_MAX_ENVELOPE_BYTES: 8192;
 export const TASK_ACTIVITY_SSE_EVENT: 'task_activity';
 export const TASK_ACTIVITY_RULES: Readonly<Record<string, unknown>>;
 export const A2_STOP_SEMANTICS: Readonly<Record<string, unknown>>;
+
+export const GARMENT_PREVIEW_MAX_ITEMS: 5;
+export const GARMENT_PREVIEW_NAME_MAX_CODE_POINTS: 120;
+export const GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES: 4096;
+export const GARMENT_PREVIEW_ITEM_KEYS: readonly ['item_id', 'name', 'image_id'];
+export const GARMENT_PREVIEW_RULES: Readonly<Record<string, unknown>>;
