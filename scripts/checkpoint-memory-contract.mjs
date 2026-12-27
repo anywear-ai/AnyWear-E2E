@@ -38,8 +38,14 @@ export const SERVICE_GLOBAL_FLOOR = 27;
 /** Everything the new protocol advertises is at min_client_version 28. */
 export const CHECKPOINT_MEMORY_MIN_CLIENT_VERSION = 28;
 
-/** Agent Drizzle schema v8: two chat tables, no transcript and no checkpoint-table DDL. */
-export const AGENT_CHAT_SCHEMA_VERSION = 8;
+/**
+ * Agent Drizzle schema v9: v8's two chat tables plus the two nullable checkpoint
+ * pointer columns on `chat.reply_attempts` (A2 cross-replica Stop amendment).
+ */
+export const AGENT_CHAT_SCHEMA_VERSION = 9;
+export const AGENT_CHAT_MINIMUM_SCHEMA_VERSION = 9;
+export const AGENT_CHAT_MIGRATION_COUNT = 9;
+export const AGENT_CHAT_PREVIOUS_SCHEMA_VERSION = 8;
 export const AGENT_CHAT_TABLES = Object.freeze(['chat.conversations', 'chat.reply_attempts']);
 export const AGENT_RETIRED_CHAT_TABLES = Object.freeze([
   'chat.messages', 'chat.branches', 'chat.action_states', 'thread_nodes',
@@ -70,6 +76,10 @@ const ACTIVE_REPLY_STATUSES = Object.freeze(['pending', 'running']);
 export const REPLY_ATTEMPT_REQUIRED_COLUMNS = Object.freeze([
   'assistant_message_id', 'owner_id', 'conversation_id', 'request_key',
   'request_fingerprint', 'status', 'execution_token', 'deadline_at',
+  'claim_checkpoint_id', 'candidate_checkpoint_id',
+]);
+export const REPLY_ATTEMPT_CHECKPOINT_POINTER_COLUMNS = Object.freeze([
+  'claim_checkpoint_id', 'candidate_checkpoint_id',
 ]);
 export const REPLY_ATTEMPT_FORBIDDEN_COLUMNS = Object.freeze([
   'text', 'content', 'body', 'parts', 'transcript', 'message_text', 'raw_tool_result',
@@ -237,7 +247,7 @@ export { AGENT_CHAT_FLOOR as CHECKPOINT_CHAT_FLOOR };
  * `GET /chat/capabilities` (`min_client_version: 28` and the `durable_checkpoint` /
  * `checkpoint_memory` v1 gates at 28) and enforced on stateful `/chat/**` requests.
  * `/chat/health` still adds `chat_protocol: durable-checkpoint-v1` and Agent
- * `schema_version: 8`; the identity fields (`status`, `agent_commit`,
+ * `schema_version: 9`; the identity fields (`status`, `agent_commit`,
  * `agent_image_digest`, `service_contract`) are read by the deployed wire parser.
  */
 export function validateAgentCheckpointHealth(body, where = 'GET /chat/health') {
@@ -594,13 +604,13 @@ export function validateServiceRecoveryTarget(observation, where = 'Service reco
 }
 
 // ---------------------------------------------------------------------------------------------
-// Agent Drizzle schema v8 and slim R-b reply controls.
+// Agent Drizzle schema v9 and slim R-b reply controls.
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Agent chat schema v8 declares exactly `chat.conversations` and `chat.reply_attempts`
+ * Agent chat schema v9 declares exactly `chat.conversations` and `chat.reply_attempts`
  * (plus any non-chat app tables the observation lists separately); the retired transcript
- * and mirror tables must be absent.
+ * and mirror tables must be absent. The old schema-8 Agent is refused by exact equality.
  */
 export function validateAgentChatSchema(observation, where = 'Agent chat schema') {
   const value = assertObject(observation, where);
@@ -620,6 +630,34 @@ export function validateAgentChatSchema(observation, where = 'Agent chat schema'
     );
   }
   return { schemaVersion: AGENT_CHAT_SCHEMA_VERSION, chatTables: expected };
+}
+
+/**
+ * Offline pin for the sealed `agent-schema.json` boundary fields after the A2
+ * schema 8→9 amendment. E2E never downloads the artifact; this is a pure contract pin.
+ */
+export function validateAgentSchemaAsset(observation, where = 'Agent schema asset') {
+  const value = assertObject(observation, where);
+  if (value.current_version !== AGENT_CHAT_SCHEMA_VERSION) {
+    throw new Error(
+      `${where}: current_version is ${JSON.stringify(value.current_version)}, expected ${AGENT_CHAT_SCHEMA_VERSION}`,
+    );
+  }
+  if (value.minimum_version !== AGENT_CHAT_MINIMUM_SCHEMA_VERSION) {
+    throw new Error(
+      `${where}: minimum_version is ${JSON.stringify(value.minimum_version)}, expected ${AGENT_CHAT_MINIMUM_SCHEMA_VERSION}`,
+    );
+  }
+  if (value.minimum_migration_count !== AGENT_CHAT_MIGRATION_COUNT) {
+    throw new Error(
+      `${where}: minimum_migration_count is ${JSON.stringify(value.minimum_migration_count)}, expected ${AGENT_CHAT_MIGRATION_COUNT}`,
+    );
+  }
+  return {
+    currentVersion: AGENT_CHAT_SCHEMA_VERSION,
+    minimumVersion: AGENT_CHAT_MINIMUM_SCHEMA_VERSION,
+    minimumMigrationCount: AGENT_CHAT_MIGRATION_COUNT,
+  };
 }
 
 /** The two chat tables must not contain any saver table: Drizzle never owns checkpoint DDL. */
@@ -1068,13 +1106,54 @@ export const TASK_ACTIVITY_RULES = Object.freeze({
 });
 
 /**
- * A2 Stop semantics accepted as a companion amendment: the cancelled snapshot may
- * preserve the latest durably checkpointed partial; an uncheckpointed tail (including
- * an entire first response) may be lost. No new public status or error is added.
+ * A2 cross-replica Stop with two Agent-owned checkpoint pointers (approved replacement
+ * for the failed metadata/tag-child proposal). `chat.reply_attempts` gains exactly two
+ * nullable text columns, `claim_checkpoint_id` (immutable Q) and
+ * `candidate_checkpoint_id` (guarded monotonic C). Stop captures C/Q and retains them
+ * in the same R-b transaction that writes cancelled/E+1/terminal_at T. Promotion is
+ * deterministic: non-null C → exactly C; else non-null Q → exactly Q as an empty
+ * claimed cancelled view; else pending/Q-null → the existing pending-cancellation
+ * fallback. No metadata tags, stop-binding marker, tag-child updateState, metadata
+ * scan or process-local candidate map exists. Offline pins only; no deployed proof.
  */
 export const A2_STOP_SEMANTICS = Object.freeze({
   immediateTokenStreaming: true,
   sharedDurableControlState: true,
+  durableStopAuthority: 'chat_reply_attempts_row_with_retained_claim_and_candidate_pointers',
+  agentSchemaVersion: AGENT_CHAT_SCHEMA_VERSION,
+  agentPreviousSchemaVersion: AGENT_CHAT_PREVIOUS_SCHEMA_VERSION,
+  claimCheckpointColumn: 'claim_checkpoint_id',
+  candidateCheckpointColumn: 'candidate_checkpoint_id',
+  pointerColumnType: 'text',
+  pointerColumnsNullable: true,
+  pointerDefault: null,
+  pointerBackfill: false,
+  pointerNonEmptyWhenPresent: true,
+  candidateRequiresClaim: true,
+  claimCheckpointImmutable: true,
+  candidateCheckpointStartsNull: true,
+  candidateRegistrationGuardedMonotonic: true,
+  candidateRegistrationRequiresRunningTokenDeadlineAndUnchangedClaim: true,
+  unregisteredRootEligible: false,
+  unregisteredTailMayBeLost: true,
+  cancellationRetainsCapturedPointers: true,
+  promotionPrecedence: Object.freeze([
+    'non_null_C_exact',
+    'else_non_null_Q_exact_empty_claimed_cancelled',
+    'else_pending_Q_null_existing_fallback',
+  ]),
+  unreadableNonNullCandidate: 'retryable_failure_never_overwritten_or_promoted_as_empty',
+  stopScansOfficialHistory: false,
+  stopUsesProcessLocalMemory: false,
+  newMetadataTags: false,
+  stopBindingMarker: false,
+  tagChildUpdateState: false,
+  configMetadataGate: false,
+  newForeignKey: false,
+  newIndex: false,
+  newSaverChange: false,
+  serviceSchemaVersion: SERVICE_SCHEMA_VERSION,
+  serviceJournalVersion: SERVICE_JOURNAL_VERSION,
   cancelledSnapshotMayPreserveLatestDurablePartial: true,
   uncheckpointedFirstResponseTailMayBeLost: true,
   newPublicStatus: false,
@@ -1085,3 +1164,26 @@ export const A2_STOP_SEMANTICS = Object.freeze({
   acceptedTerminalStatus: 'cancelled',
   acceptedTerminalErrorCode: 'stopped',
 });
+
+/**
+ * Deterministic A2 Stop promotion precedence from the retained R-b row pointers.
+ * `candidateCheckpointId` is C; `claimCheckpointId` is immutable Q. Both are null
+ * for a pending row; a non-null candidate without a claim is an invalid row.
+ */
+export function selectA2StopPromotionTarget({ candidateCheckpointId, claimCheckpointId }) {
+  const nullablePointer = (value, field) => {
+    if (value === null) return null;
+    if (typeof value !== 'string' || value.length === 0) {
+      throw new Error(`${field} is not a non-empty checkpoint pointer string (${JSON.stringify(value)})`);
+    }
+    return value;
+  };
+  const candidate = nullablePointer(candidateCheckpointId, 'candidateCheckpointId');
+  const claim = nullablePointer(claimCheckpointId, 'claimCheckpointId');
+  if (candidate !== null && claim === null) {
+    throw new Error('candidate_checkpoint_id cannot be non-null while claim_checkpoint_id is null');
+  }
+  if (candidate !== null) return { kind: 'candidate_checkpoint', checkpointId: candidate };
+  if (claim !== null) return { kind: 'claim_checkpoint_empty_cancelled', checkpointId: claim };
+  return { kind: 'existing_pending_cancellation_fallback', checkpointId: null };
+}

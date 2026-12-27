@@ -542,7 +542,7 @@ function useCheckpointChatAttempt(): void {
     await teardown.register();
     const health = await assertAgentHealthy(page.request, serviceUrl);
     expect(health.chatProtocol, 'the Agent advertises durable-checkpoint-v1').toBe(CHAT_PROTOCOL);
-    expect(health.schemaVersion, 'the Agent chat schema is v8').toBe(AGENT_SCHEMA_VERSION);
+    expect(health.schemaVersion, 'the Agent chat schema is v9').toBe(AGENT_SCHEMA_VERSION);
     expect(health.minimumClientVersion, 'health keeps the Service global compiled floor 27; chat floor 28 is the capabilities gate').toBe(SERVICE_FLOOR);
     await assertAgentReady(page.request, serviceUrl);
     const deployment = await readServiceDeployment(page.request, serviceUrl);
@@ -667,7 +667,7 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
     expect(CLIENT_VERSION, 'the deployed Client compiled version is the approved 28').toBe(28);
 
     // `/chat/health` stays a public read without a Client-version floor and states the
-    // protocol, Agent schema 8 and the existing health field `minimum_client_version`
+    // protocol, Agent schema 9 and the existing health field `minimum_client_version`
     // = Service global compiled floor 27. The Agent chat floor 28 is the capabilities
     // gate read above (`/chat/capabilities`), never the health field.
     const health = await assertAgentHealthy(page.request, serviceUrl);
@@ -1181,9 +1181,11 @@ test.describe('Checkpoint memory Stop and retry qualification @regression @full-
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
 
     // Stop succeeds only after the terminal reply and its visible pointer commit.
-    // A2 accepts that the cancelled snapshot may preserve only the latest durably
-    // checkpointed partial, and an uncheckpointed tail (including an entire first
-    // response) may be lost. No partial-text completeness or new status is asserted.
+    // The two-pointer A2 semantics preserve only the bound durable partial at the
+    // deterministic precedence target (C, else Q as empty claimed cancelled, else
+    // pending/Q-null fallback). An uncheckpointed or unregistered tail (including an
+    // entire first response) may be lost. No partial-text completeness or new status
+    // is asserted.
     // An active reply is stopped immediately after admission; the loop retries a new
     // conversation if the first reply finished before Stop arrived.
     let stopped:

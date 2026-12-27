@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   AGENT_CHAT_FLOOR,
+  AGENT_CHAT_MIGRATION_COUNT,
+  AGENT_CHAT_MINIMUM_SCHEMA_VERSION,
+  AGENT_CHAT_PREVIOUS_SCHEMA_VERSION,
   AGENT_CHAT_SCHEMA_VERSION,
   AGENT_CHAT_TABLES,
   A2_STOP_SEMANTICS,
@@ -22,6 +25,7 @@ import {
   D1_DELETION_LIMITS,
   LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE,
   MANIFEST_FORBIDDEN_KEYS,
+  REPLY_ATTEMPT_CHECKPOINT_POINTER_COLUMNS,
   REPLY_ATTEMPT_FORBIDDEN_COLUMNS,
   REPLY_ATTEMPT_REQUIRED_COLUMNS,
   REPLY_ATTEMPT_STATUSES,
@@ -57,6 +61,7 @@ import {
   assertSingleActiveReply,
   classifyVtoOutcomeStatus,
   isTerminalVtoOutcomeStatus,
+  selectA2StopPromotionTarget,
   shouldPollVtoOutcome,
   validatePublicActionEffectId,
   vtoOutcomePhaseForStatus,
@@ -72,6 +77,7 @@ import {
   isRetiredServiceActionPath,
   isTerminalReplyStatus,
   migratedV7ReplyStatus,
+  validateAgentSchemaAsset,
   validateAgentChatSchema,
   validateAgentCheckpointHealth,
   validateCheckpointCapabilities,
@@ -118,7 +124,10 @@ test('#559 tuple is Client 28 / Agent chat floor 28 / Service global floor 27', 
   assert.equal(AGENT_CHAT_FLOOR, 28);
   assert.equal(SERVICE_GLOBAL_FLOOR, 27);
   assert.equal(CHECKPOINT_MEMORY_PROTOCOL, 'durable-checkpoint-v1');
-  assert.equal(AGENT_CHAT_SCHEMA_VERSION, 8);
+  assert.equal(AGENT_CHAT_SCHEMA_VERSION, 9);
+  assert.equal(AGENT_CHAT_MINIMUM_SCHEMA_VERSION, 9);
+  assert.equal(AGENT_CHAT_MIGRATION_COUNT, 9);
+  assert.equal(AGENT_CHAT_PREVIOUS_SCHEMA_VERSION, 8);
   assert.equal(SERVICE_SCHEMA_VERSION, 34);
   assert.equal(SERVICE_JOURNAL_VERSION, 41);
   assert.equal(SERVICE_LAST_MIGRATION, '0040_weather_snapshot_cache_leases');
@@ -197,9 +206,9 @@ test('#559 capability JSON rejects the retired Option S members and any changed 
 test('#559 /chat/health keeps the Service floor 27 while /chat/capabilities gates the chat floor 28', () => {
   // The existing health contract field is the sealed Service contract client_version
   // (Service global compiled floor 27); it is NOT the Agent chat floor.
-  const healthBody = { minimum_client_version: 27, chat_protocol: 'durable-checkpoint-v1', schema_version: 8 };
+  const healthBody = { minimum_client_version: 27, chat_protocol: 'durable-checkpoint-v1', schema_version: 9 };
   const health = validateAgentCheckpointHealth(healthBody, 'fixture');
-  assert.deepEqual(health, { minimumClientVersion: 27, chatProtocol: 'durable-checkpoint-v1', schemaVersion: 8 });
+  assert.deepEqual(health, { minimumClientVersion: 27, chatProtocol: 'durable-checkpoint-v1', schemaVersion: 9 });
   assert.equal(health.minimumClientVersion, SERVICE_GLOBAL_FLOOR);
   assert.throws(
     () => validateAgentCheckpointHealth({ ...healthBody, minimum_client_version: 28 }, 'fixture'),
@@ -217,6 +226,11 @@ test('#559 /chat/health keeps the Service floor 27 while /chat/capabilities gate
     () => validateAgentCheckpointHealth({ ...healthBody, schema_version: 7 }, 'fixture'),
     /schema_version/,
   );
+  assert.throws(
+    () => validateAgentCheckpointHealth({ ...healthBody, schema_version: 8 }, 'fixture'),
+    /schema_version.*expected 9/,
+    'old schema-8 Agent health is refused',
+  );
 
   // Pairing: health floor 27 + capabilities chat floor 28 is accepted; the chat
   // floor is read from the capabilities gate, never from /chat/health.
@@ -224,7 +238,7 @@ test('#559 /chat/health keeps the Service floor 27 while /chat/capabilities gate
     serviceFloor: 27,
     chatFloor: 28,
     chatProtocol: 'durable-checkpoint-v1',
-    schemaVersion: 8,
+    schemaVersion: 9,
   });
   assert.throws(
     () => validateCheckpointTupleDeclaration(healthBody, { ...CAPABILITIES, min_client_version: 27 }, 'fixture'),
@@ -249,6 +263,11 @@ test('#559 /chat/health keeps the Service floor 27 while /chat/capabilities gate
   assert.throws(
     () => validateCheckpointTupleDeclaration({ ...healthBody, schema_version: 7 }, CAPABILITIES, 'fixture'),
     /schema_version/,
+  );
+  assert.throws(
+    () => validateCheckpointTupleDeclaration({ ...healthBody, schema_version: 8 }, CAPABILITIES, 'fixture'),
+    /schema_version.*expected 9/,
+    'old schema-8 Agent tuple is refused',
   );
   assert.throws(
     () => validateCheckpointTupleDeclaration({ ...healthBody, minimum_client_version: 28 }, CAPABILITIES, 'fixture'),
@@ -430,18 +449,28 @@ test('#559 Recovery-A target is schema 34 / journal 41 ending at 0040 with no se
   assert.throws(() => validateServiceRecoveryTarget({ ...target, migrations: ['0040_weather_snapshot_cache_leases', '0041_service_actions'] }, 'fixture'), /0041_service_actions/);
 });
 
-test('#559 Agent schema v8 has exactly two chat tables and no retired transcript or saver DDL', () => {
+test('#559 Agent schema v9 has exactly two chat tables, schema asset 9 and refuses old schema 8', () => {
   assert.deepEqual(validateAgentChatSchema({
-    schemaVersion: 8, chatTables: ['chat.conversations', 'chat.reply_attempts'],
-  }, 'fixture'), { schemaVersion: 8, chatTables: ['chat.conversations', 'chat.reply_attempts'] });
-  assert.throws(() => validateAgentChatSchema({ schemaVersion: 7, chatTables: AGENT_CHAT_TABLES }, 'fixture'), /schemaVersion/);
+    schemaVersion: 9, chatTables: ['chat.conversations', 'chat.reply_attempts'],
+  }, 'fixture'), { schemaVersion: 9, chatTables: ['chat.conversations', 'chat.reply_attempts'] });
+  assert.throws(() => validateAgentChatSchema({ schemaVersion: 8, chatTables: AGENT_CHAT_TABLES }, 'fixture'), /schemaVersion/);
   assert.throws(() => validateAgentChatSchema({
-    schemaVersion: 8, chatTables: ['chat.conversations', 'chat.messages', 'chat.reply_attempts'],
+    schemaVersion: 9, chatTables: ['chat.conversations', 'chat.messages', 'chat.reply_attempts'],
   }, 'fixture'), /retired chat\.messages/);
   assert.throws(() => validateAgentChatSchema({
-    schemaVersion: 8, chatTables: ['chat.conversations', 'chat.reply_attempts', 'thread_nodes'],
+    schemaVersion: 9, chatTables: ['chat.conversations', 'chat.reply_attempts', 'thread_nodes'],
   }, 'fixture'), /retired thread_nodes/);
-  assert.throws(() => validateAgentChatSchema({ schemaVersion: 8, chatTables: ['chat.conversations'] }, 'fixture'), /expected exactly/);
+  assert.throws(() => validateAgentChatSchema({ schemaVersion: 9, chatTables: ['chat.conversations'] }, 'fixture'), /expected exactly/);
+  assert.deepEqual(validateAgentSchemaAsset({
+    current_version: 9, minimum_version: 9, minimum_migration_count: 9,
+  }, 'fixture'), { currentVersion: 9, minimumVersion: 9, minimumMigrationCount: 9 });
+  for (const field of ['current_version', 'minimum_version', 'minimum_migration_count']) {
+    assert.throws(
+      () => validateAgentSchemaAsset({ current_version: 9, minimum_version: 9, minimum_migration_count: 9, [field]: 8 }, 'fixture'),
+      /expected 9|schema asset/,
+      field,
+    );
+  }
   assert.deepEqual(validateNoSaverTablesInAgentSchema(['chat.conversations', 'chat.reply_attempts'], 'fixture'),
     ['chat.conversations', 'chat.reply_attempts']);
   assert.throws(() => validateNoSaverTablesInAgentSchema(['chat.conversations', 'agent_checkpoints.checkpoints'], 'fixture'), /saver table/);
@@ -463,9 +492,13 @@ test('#559 slim R-b keeps one active reply and refuses transcript, lease or budg
   const validColumns = [
     'assistant_message_id', 'owner_id', 'conversation_id', 'request_key', 'request_fingerprint',
     'status', 'execution_token', 'deadline_at', 'created_at', 'terminal_at',
+    'claim_checkpoint_id', 'candidate_checkpoint_id',
   ];
+  assert.deepEqual([...REPLY_ATTEMPT_CHECKPOINT_POINTER_COLUMNS], ['claim_checkpoint_id', 'candidate_checkpoint_id']);
   assert.deepEqual(validateReplyAttemptColumns(validColumns, 'fixture'), [...validColumns].sort());
   assert.throws(() => validateReplyAttemptColumns(validColumns.filter((column) => column !== 'deadline_at'), 'fixture'), /deadline_at/);
+  assert.throws(() => validateReplyAttemptColumns(validColumns.filter((column) => column !== 'claim_checkpoint_id'), 'fixture'), /claim_checkpoint_id/);
+  assert.throws(() => validateReplyAttemptColumns(validColumns.filter((column) => column !== 'candidate_checkpoint_id'), 'fixture'), /candidate_checkpoint_id/);
   for (const forbidden of [...REPLY_ATTEMPT_FORBIDDEN_COLUMNS].filter((column) => column !== 'message_text')) {
     assert.throws(() => validateReplyAttemptColumns([...validColumns, forbidden], 'fixture'), /slim R-b table/, forbidden);
   }
@@ -752,9 +785,43 @@ test('#559 O7 task activity pins compact allowlisted shape and caps', () => {
   assert.equal(TASK_ACTIVITY_RULES.entriesCarryNoArgumentsOrResults, true);
 });
 
-test('#559 A2 Stop semantics: durable partial allowed, uncheckpointed tail may be lost, no new public statuses/errors', () => {
+test('#559 A2 Stop two-pointer semantics: schema-9 columns, guard and C→Q→fallback precedence', () => {
   assert.equal(A2_STOP_SEMANTICS.immediateTokenStreaming, true);
   assert.equal(A2_STOP_SEMANTICS.sharedDurableControlState, true);
+  assert.equal(A2_STOP_SEMANTICS.agentSchemaVersion, 9);
+  assert.equal(A2_STOP_SEMANTICS.agentPreviousSchemaVersion, 8);
+  assert.equal(A2_STOP_SEMANTICS.claimCheckpointColumn, 'claim_checkpoint_id');
+  assert.equal(A2_STOP_SEMANTICS.candidateCheckpointColumn, 'candidate_checkpoint_id');
+  assert.equal(A2_STOP_SEMANTICS.pointerColumnType, 'text');
+  assert.equal(A2_STOP_SEMANTICS.pointerColumnsNullable, true);
+  assert.equal(A2_STOP_SEMANTICS.pointerDefault, null);
+  assert.equal(A2_STOP_SEMANTICS.pointerBackfill, false);
+  assert.equal(A2_STOP_SEMANTICS.pointerNonEmptyWhenPresent, true);
+  assert.equal(A2_STOP_SEMANTICS.candidateRequiresClaim, true);
+  assert.equal(A2_STOP_SEMANTICS.claimCheckpointImmutable, true);
+  assert.equal(A2_STOP_SEMANTICS.candidateCheckpointStartsNull, true);
+  assert.equal(A2_STOP_SEMANTICS.candidateRegistrationGuardedMonotonic, true);
+  assert.equal(A2_STOP_SEMANTICS.candidateRegistrationRequiresRunningTokenDeadlineAndUnchangedClaim, true);
+  assert.equal(A2_STOP_SEMANTICS.unregisteredRootEligible, false);
+  assert.equal(A2_STOP_SEMANTICS.unregisteredTailMayBeLost, true);
+  assert.equal(A2_STOP_SEMANTICS.cancellationRetainsCapturedPointers, true);
+  assert.equal(A2_STOP_SEMANTICS.unreadableNonNullCandidate, 'retryable_failure_never_overwritten_or_promoted_as_empty');
+  assert.deepEqual([...A2_STOP_SEMANTICS.promotionPrecedence], [
+    'non_null_C_exact',
+    'else_non_null_Q_exact_empty_claimed_cancelled',
+    'else_pending_Q_null_existing_fallback',
+  ]);
+  assert.equal(A2_STOP_SEMANTICS.stopScansOfficialHistory, false);
+  assert.equal(A2_STOP_SEMANTICS.stopUsesProcessLocalMemory, false);
+  assert.equal(A2_STOP_SEMANTICS.newMetadataTags, false);
+  assert.equal(A2_STOP_SEMANTICS.stopBindingMarker, false);
+  assert.equal(A2_STOP_SEMANTICS.tagChildUpdateState, false);
+  assert.equal(A2_STOP_SEMANTICS.configMetadataGate, false);
+  assert.equal(A2_STOP_SEMANTICS.newForeignKey, false);
+  assert.equal(A2_STOP_SEMANTICS.newIndex, false);
+  assert.equal(A2_STOP_SEMANTICS.newSaverChange, false);
+  assert.equal(A2_STOP_SEMANTICS.serviceSchemaVersion, 34);
+  assert.equal(A2_STOP_SEMANTICS.serviceJournalVersion, 41);
   assert.equal(A2_STOP_SEMANTICS.cancelledSnapshotMayPreserveLatestDurablePartial, true);
   assert.equal(A2_STOP_SEMANTICS.uncheckpointedFirstResponseTailMayBeLost, true);
   assert.equal(A2_STOP_SEMANTICS.newPublicStatus, false);
@@ -764,4 +831,29 @@ test('#559 A2 Stop semantics: durable partial allowed, uncheckpointed tail may b
   assert.equal(A2_STOP_SEMANTICS.dedicatedPublicField, false);
   assert.equal(A2_STOP_SEMANTICS.acceptedTerminalStatus, 'cancelled');
   assert.equal(A2_STOP_SEMANTICS.acceptedTerminalErrorCode, 'stopped');
+
+  // Deterministic precedence from the retained row pointers: C, else Q as empty
+  // claimed cancelled, else the existing pending/Q-null fallback.
+  assert.deepEqual(
+    selectA2StopPromotionTarget({ candidateCheckpointId: 'cp-c', claimCheckpointId: 'cp-q' }),
+    { kind: 'candidate_checkpoint', checkpointId: 'cp-c' },
+  );
+  assert.deepEqual(
+    selectA2StopPromotionTarget({ candidateCheckpointId: null, claimCheckpointId: 'cp-q' }),
+    { kind: 'claim_checkpoint_empty_cancelled', checkpointId: 'cp-q' },
+  );
+  assert.deepEqual(
+    selectA2StopPromotionTarget({ candidateCheckpointId: null, claimCheckpointId: null }),
+    { kind: 'existing_pending_cancellation_fallback', checkpointId: null },
+  );
+  assert.throws(
+    () => selectA2StopPromotionTarget({ candidateCheckpointId: 'cp-c', claimCheckpointId: null }),
+    /cannot be non-null while claim_checkpoint_id is null/,
+  );
+  for (const [candidateCheckpointId, claimCheckpointId] of [['', 'cp-q'], ['cp-c', ''], [42, 'cp-q']]) {
+    assert.throws(
+      () => selectA2StopPromotionTarget({ candidateCheckpointId, claimCheckpointId }),
+      /not a non-empty checkpoint pointer string/,
+    );
+  }
 });

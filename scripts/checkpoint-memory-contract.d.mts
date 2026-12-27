@@ -10,7 +10,10 @@ export const CLIENT_COMPILED_VERSION: 28;
 export const AGENT_CHAT_FLOOR: 28;
 export const SERVICE_GLOBAL_FLOOR: 27;
 export const CHECKPOINT_MEMORY_MIN_CLIENT_VERSION: 28;
-export const AGENT_CHAT_SCHEMA_VERSION: 8;
+export const AGENT_CHAT_SCHEMA_VERSION: 9;
+export const AGENT_CHAT_MINIMUM_SCHEMA_VERSION: 9;
+export const AGENT_CHAT_MIGRATION_COUNT: 9;
+export const AGENT_CHAT_PREVIOUS_SCHEMA_VERSION: 8;
 export const AGENT_CHAT_TABLES: readonly ['chat.conversations', 'chat.reply_attempts'];
 export const AGENT_RETIRED_CHAT_TABLES: readonly string[];
 export const SERVICE_SCHEMA_VERSION: 34;
@@ -24,6 +27,7 @@ export const SAVER_TABLES: readonly string[];
 export const SAVER_MIGRATION_ROWS: readonly number[];
 export const REPLY_ATTEMPT_STATUSES: readonly string[];
 export const REPLY_ATTEMPT_REQUIRED_COLUMNS: readonly string[];
+export const REPLY_ATTEMPT_CHECKPOINT_POINTER_COLUMNS: readonly ['claim_checkpoint_id', 'candidate_checkpoint_id'];
 export const REPLY_ATTEMPT_FORBIDDEN_COLUMNS: readonly string[];
 export const CARD_STATES: readonly ['open', 'declined', 'allow_intent', 'unknown', 'submitted'];
 export const SERVICE_IDEMPOTENCY_WINDOW_MS: number;
@@ -112,7 +116,10 @@ export function validateServiceRecoveryTarget(
 ): { schemaVersion: 34; journalVersion: 41; lastMigration: '0040_weather_snapshot_cache_leases' };
 export function validateAgentChatSchema(
   observation: unknown, where?: string,
-): { schemaVersion: 8; chatTables: readonly string[] };
+): { schemaVersion: 9; chatTables: readonly string[] };
+export function validateAgentSchemaAsset(
+  observation: unknown, where?: string,
+): { currentVersion: 9; minimumVersion: 9; minimumMigrationCount: 9 };
 export function validateNoSaverTablesInAgentSchema(tables: readonly string[], where?: string): readonly string[];
 export function isActiveReplyStatus(status: string): boolean;
 export function isTerminalReplyStatus(status: string): boolean;
@@ -163,3 +170,9 @@ export const TASK_ACTIVITY_MAX_ENVELOPE_BYTES: 8192;
 export const TASK_ACTIVITY_SSE_EVENT: 'task_activity';
 export const TASK_ACTIVITY_RULES: Readonly<Record<string, unknown>>;
 export const A2_STOP_SEMANTICS: Readonly<Record<string, unknown>>;
+export function selectA2StopPromotionTarget(input: {
+  candidateCheckpointId: unknown; claimCheckpointId: unknown;
+}): {
+  kind: 'candidate_checkpoint' | 'claim_checkpoint_empty_cancelled' | 'existing_pending_cancellation_fallback';
+  checkpointId: string | null;
+};
