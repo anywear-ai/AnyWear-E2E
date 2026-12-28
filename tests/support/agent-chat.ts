@@ -1164,6 +1164,32 @@ export interface VtoOutcomeRead {
   readonly rating: number | null;
 }
 
+/** The exact Service `POST /vto/generations` 202 response shape. */
+export interface VtoGenerateResponse {
+  readonly generation_id: string;
+  readonly outfit_id: string;
+}
+
+/**
+ * Strict reader for the Service generation acceptance response
+ * `VtoGenerateResponseSchema`: both ids are required canonical UUIDs and the
+ * closed object carries exactly generation_id and outfit_id. The request
+ * selector (`outfit_id` OR `wearable_item_ids`) is never part of this response.
+ */
+export function parseVtoGenerateResponse(value: unknown, where: string): VtoGenerateResponse {
+  const raw = assertRecord(value, where, 'VtoGenerateResponse');
+  const keys = Object.keys(raw).sort();
+  if (keys.length !== 2 || keys[0] !== 'generation_id' || keys[1] !== 'outfit_id') {
+    throw new Error(
+      `${where}: VtoGenerateResponse carries keys [${keys.join(', ')}], expected exactly [generation_id, outfit_id]`,
+    );
+  }
+  return {
+    generation_id: assertUuid(raw.generation_id, where, 'generation_id'),
+    outfit_id: assertUuid(raw.outfit_id, where, 'outfit_id'),
+  };
+}
+
 /**
  * Mirrors the Client's image-choice fallback (`urls.display ?? urls.original ?? url`),
  * treating null and empty values as absent. The URL is memory-only; callers compare
