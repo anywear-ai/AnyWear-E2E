@@ -103,9 +103,11 @@ function positiveInteger(name: string, fallback: number): number {
 
 export function accountBudgetConfig(workers: number): AccountBudgetConfig {
   // Every attempt of every worker reserves its own lease, so the per-run cap has
-  // to cover the retries Playwright may schedule for one test: the suite runs
-  // `workers` attempts in parallel and up to three attempts (initial + two
-  // retries) per test slot.
+  // to cover the retries Playwright may schedule for one test slot: `workers`
+  // parallel attempts and up to three attempts (initial + two retries) per slot.
+  // This is a generic fallback, not the full-selection budget: the deployed full
+  // gate sets its selection-wide per-run cap explicitly in beta-e2e.yml because
+  // the suite leases many more scenarios than worker slots.
   const config = {
     maxActiveAccounts: positiveInteger('E2E_MAX_ACTIVE_ACCOUNTS', workers),
     maxNewAccountsPerRun: positiveInteger('E2E_MAX_NEW_ACCOUNTS_PER_RUN', workers * 3),
