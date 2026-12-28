@@ -798,6 +798,8 @@ async function expectCollapsedPreview(
   await expect(region, 'the aria-controls target remains in the DOM while collapsed').toHaveCount(1);
   await expect(region, 'the collapsed target is hidden').toBeHidden();
   await expect(region).toHaveAttribute('id', controls as string);
+  await expect(region.locator('[data-slot="stylist-proposed-garment-tile"]'), 'collapsed wrapper renders zero tiles').toHaveCount(0);
+  await expect(region.locator('[data-slot="stylist-proposed-garments-retry"]'), 'collapsed wrapper renders no hidden Retry').toHaveCount(0);
   for (const [index, item] of preview.items.entries()) {
     const label = previewAccessibleName(item, index, total);
     await expect(card.getByRole('img', { name: label, exact: true }), 'collapsed tile image is out of the accessibility tree').toHaveCount(0);
