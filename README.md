@@ -528,6 +528,21 @@ the worker dispatches the authorized full E2E. Client-owned mocked/synthetic-ima
 tests remain supplemental and are not deployed qualification. Old-writer drain/
 replacement is required before preview-bearing cards are minted.
 
+**Preview Allow request and generation-response schema.** The candidate
+`clickPreviewAllow` helper returns the browser's actual POST request body and the
+Service's parsed 202 response body separately. The saved-outfit request is exactly
+`{outfit_id}` with no extra keys; the explicit garment-list request is exactly
+`{wearable_item_ids}` in the accepted requested order. The 202 response is the
+closed `VtoGenerateResponseSchema` `{generation_id, outfit_id}` with both canonical
+lowercase UUIDs — it always carries the created/reused `outfit_id` and never the
+request's `wearable_item_ids`. The saved-outfit path also checks response
+`outfit_id === outfit.id`; the list path checks the returned id is an existing
+owner Outfit whose member set matches the requested garments. `parseVtoGenerateResponse`
+and its pure-Node tests pin exact response keys/UUIDs. Candidate run 52231086719
+failed because an earlier assertion read the request-only `wearable_item_ids` from
+this response; that E2E assertion defect is fixed here, with preview/lifecycle
+assertions and all route-gate protections unchanged.
+
 **Candidate preview-route gate lifecycle.** The held result-image and outcome-GET
 route gates in `tests/support/route-gates.ts` track every handler invocation.
 `dispose()` releases the gate, awaits all current handler invocations (including

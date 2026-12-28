@@ -52,6 +52,7 @@ import {
   parseAllowCardReceipt,
   parseCardActionReceipt,
   parseDeleteThreadAnswer,
+  parseVtoGenerateResponse,
   parseVtoOutcomeRead,
   postCardTransition,
   postEditMessage,
@@ -75,6 +76,7 @@ import {
   type ReplyView,
   type ThreadHistory,
   type UserMessagePart,
+  type VtoGenerateResponse,
 } from './support/agent-chat.js';
 
 /**
@@ -1060,7 +1062,11 @@ async function clickPreviewAllow(
   conversationId: string,
   actionId: string,
   card: Locator,
-): Promise<{ readonly generationId: string; readonly serviceBody: Record<string, unknown> }> {
+): Promise<{
+  readonly generationId: string;
+  readonly serviceRequestBody: Record<string, unknown>;
+  readonly serviceResponseBody: VtoGenerateResponse;
+}> {
   const allowResponseWait = page.waitForResponse((response) => {
     if (response.request().method() !== 'POST') return false;
     const url = new URL(response.url());
@@ -1086,17 +1092,21 @@ async function clickPreviewAllow(
   expect(serviceResponse.status(), 'the Client calls the existing Service endpoint directly').toBe(202);
   const serviceRequest = serviceResponse.request();
   expect(new URL(serviceRequest.url()).pathname, 'the Client uses the frozen Service path').toBe('/vto/generations');
-  expect(serviceRequest.postDataJSON(), 'the Client sends the exact frozen Service body').toEqual(receipt.service_request.body);
-  const serviceBody = await readServiceJson<Record<string, unknown>>(serviceResponse);
-  expect(typeof serviceBody.generation_id, 'the existing Service endpoint returns the generation id').toBe('string');
-  const generationId = serviceBody.generation_id as string;
+  const serviceRequestBody = serviceRequest.postDataJSON() as Record<string, unknown>;
+  expect(serviceRequestBody, 'the Client sends the exact frozen Service request body').toEqual(receipt.service_request.body);
+  const serviceResponseBody = parseVtoGenerateResponse(
+    await readServiceJson<unknown>(serviceResponse),
+    'the existing Service POST /vto/generations 202 response',
+  );
+  const generationId = serviceResponseBody.generation_id;
   captured.push({ kind: 'outfit_generation', id: generationId });
-  return { generationId, serviceBody };
+  return { generationId, serviceRequestBody, serviceResponseBody };
 }
 
 interface CertifiedRealPreview {
   readonly generationId: string;
-  readonly serviceBody: Record<string, unknown>;
+  readonly serviceRequestBody: Record<string, unknown>;
+  readonly serviceResponseBody: VtoGenerateResponse;
   readonly outcome: Locator;
   readonly outcomeRequests: string[];
   readonly disclosure: Locator;
@@ -1171,9 +1181,10 @@ async function certifyRealPreviewAfterAllow(
     expect(await resultImage.getAttribute('data-image-id'), 'the result image carries its stable Service image id').toBeTruthy();
     expect(await card.innerText(), 'the completed card shows no refund badge or claim').not.toMatch(/\brefund/i);
     expect(previewRequests.length, 'after default collapse no hidden preview image is signed again').toBe(previewRequestCount);
-    return {
-      generationId: allowed.generationId,
-      serviceBody: allowed.serviceBody,
+  return {
+    generationId: allowed.generationId,
+    serviceRequestBody: allowed.serviceRequestBody,
+    serviceResponseBody: allowed.serviceResponseBody,
       outcome,
       outcomeRequests,
       disclosure,
@@ -2875,7 +2886,14 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
     const outfitCertified = await certifyRealPreviewAfterAllow(
       page, outfitCard, outfitPart, conversationId, outfitActionId, agentOrigin, serviceOrigin, previewRequests,
     );
-    expect(outfitCertified.serviceBody.outfit_id, 'the frozen Service body is still the saved outfit selector').toBe(outfit.id);
+    expect(Object.keys(outfitCertified.serviceRequestBody).sort(), 'the outfit POST requests only outfit_id').toEqual(['outfit_id']);
+    expect(outfitCertified.serviceRequestBody, 'the outfit POST request is exactly the saved-outfit selector').toEqual({
+      outfit_id: outfit.id,
+    });
+    expect(outfitCertified.serviceResponseBody, 'the outfit POST 202 response is exactly the Service generation schema').toEqual({
+      generation_id: outfitCertified.generationId,
+      outfit_id: outfit.id,
+    });
     await expectNoPreviewLeak(page, outfitCard, outfitPreview, [...outfitSources, outfitCertified.resultSrc]);
     await qualifyPreviewDisclosureAndReset(
       page, outfitCard, outfitPart, outfitCertified.outcomeRequests, previewRequests, outfitCertified.generationId,
@@ -2923,11 +2941,26 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
     const listCertified = await certifyRealPreviewAfterAllow(
       page, listCard, listPart, conversationId, listActionId, agentOrigin, serviceOrigin, previewRequests,
     );
+    expect(Object.keys(listCertified.serviceRequestBody).sort(), 'the garment-list POST requests only wearable_item_ids').toEqual([
+      'wearable_item_ids',
+    ]);
+    expect(listCertified.serviceRequestBody, 'the garment-list POST request is exactly the requested distinct ids in accepted order').toEqual({
+      wearable_item_ids: requestedList.map((garment) => garment.id),
+    });
+    const generatedOutfitId = listCertified.serviceResponseBody.outfit_id;
+    expect(listCertified.serviceResponseBody, 'the garment-list POST 202 response is exactly the Service generation schema').toEqual({
+      generation_id: listCertified.generationId,
+      outfit_id: generatedOutfitId,
+    });
+    const generatedOutfitsResponse = await page.request.get(`${serviceUrl}/outfits`, { headers });
+    expect(generatedOutfitsResponse.status()).toBe(200);
+    const generatedOutfits = await readServiceJson<{ outfits: Outfit[] }>(generatedOutfitsResponse);
+    const generatedOutfit = generatedOutfits.outfits.find((candidate) => candidate.id === generatedOutfitId);
+    expect(generatedOutfit, 'the POST /vto/generations response outfit_id is an existing created/reused owner Outfit').toBeDefined();
     expect(
-      listCertified.serviceBody.wearable_item_ids,
-      'the frozen Service body is the requested distinct garment list in the accepted order',
-    ).toEqual(requestedList.map((garment) => garment.id));
-    expect(listCertified.serviceBody.outfit_id, 'the explicit garment-list path never becomes an outfit selector').toBeUndefined();
+      generatedOutfit?.wearableItems.map((member) => member.id).sort(),
+      'the returned outfit_id names the created/reused outfit for the requested garment set',
+    ).toEqual(requestedList.map((garment) => garment.id).sort());
     await expectNoPreviewLeak(page, listCard, listPreview, [...listSources, listCertified.resultSrc]);
     await qualifyPreviewDisclosureAndReset(
       page, listCard, listPart, listCertified.outcomeRequests, previewRequests, listCertified.generationId,
@@ -3179,7 +3212,13 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
       page, agentOrigin, serviceOrigin, conversationId, actionId, card,
     );
     const generationId = allowed.generationId;
-    expect(allowed.serviceBody.outfit_id).toBe(outfit.id);
+    expect(allowed.serviceRequestBody, 'the one-entry failure-state Allow request is exactly the saved-outfit selector').toEqual({
+      outfit_id: outfit.id,
+    });
+    expect(allowed.serviceResponseBody, 'the one-entry failure-state Allow response is exactly the Service generation schema').toEqual({
+      generation_id: generationId,
+      outfit_id: outfit.id,
+    });
     const outcomeReads = trackOutcomeDetailRequests(page, generationId);
     const outcome = card.locator('[data-slot="stylist-vto-outcome"]');
     const resultImage = card.locator('[data-slot="stylist-vto-result-image"]');

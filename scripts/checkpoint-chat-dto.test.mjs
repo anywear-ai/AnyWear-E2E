@@ -25,6 +25,7 @@ import {
   parseReplyStream,
   parseReplyView,
   parseThreadSummary,
+  parseVtoGenerateResponse,
   parseVtoOutcomeRead,
   matchVtoResultRendition,
   vtoOutcomeResultRenditionCandidates,
@@ -397,6 +398,37 @@ test('#559 public action effect_id is UUID|null, non-null only for submitted vto
   assert.throws(
     () => parseMessageView({ ...ASSISTANT, parts: [{ ...vtoSubmitted, effect_id: 'generation-1' }] }, 'fixture'),
     /neither null nor a UUID/,
+  );
+});
+
+test('#559 VTO generation acceptance is exactly {generation_id, outfit_id}; request selectors are never response fields', () => {
+  const generationId = 'abcdefab-cdef-4abc-8def-abcdefabcdef';
+  const outfitId = '12345678-1234-4234-8234-123456789abc';
+  const response = { generation_id: generationId, outfit_id: outfitId };
+  assert.deepEqual(parseVtoGenerateResponse(response, 'fixture'), response);
+  assert.throws(
+    () => parseVtoGenerateResponse({ ...response, wearable_item_ids: ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'] }, 'fixture'),
+    /expected exactly \[generation_id, outfit_id\]/,
+  );
+  assert.throws(
+    () => parseVtoGenerateResponse({ ...response, outfit_id: undefined }, 'fixture'),
+    /outfit_id is not a non-empty string/,
+  );
+  assert.throws(
+    () => parseVtoGenerateResponse({ generation_id: generationId }, 'fixture'),
+    /expected exactly \[generation_id, outfit_id\]/,
+  );
+  assert.throws(
+    () => parseVtoGenerateResponse({ ...response, outfit_id: null }, 'fixture'),
+    /outfit_id is not a non-empty string/,
+  );
+  assert.throws(
+    () => parseVtoGenerateResponse({ ...response, generation_id: generationId.toUpperCase() }, 'fixture'),
+    /generation_id is not a UUID/,
+  );
+  assert.throws(
+    () => parseVtoGenerateResponse({ ...response, outfit_id: outfitId.toUpperCase() }, 'fixture'),
+    /outfit_id is not a UUID/,
   );
 });
 
