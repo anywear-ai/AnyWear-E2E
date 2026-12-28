@@ -17,6 +17,11 @@ import {
 } from './support/service-json-response.mjs';
 import { wardrobeItemLabel } from './support/wardrobe-item-name.js';
 import {
+  holdNextResultImage,
+  holdOutcomeDetailReads,
+  installTrackedRoute,
+} from './support/route-gates.js';
+import {
   AGENT_CARD_WAIT_MS,
   AGENT_READ_TIMEOUT_MS,
   AGENT_REPLY_WAIT_MS,
@@ -974,70 +979,6 @@ function trackOutcomeDetailRequests(page: Page, generationId: string): string[] 
   return paths;
 }
 
-interface OutcomeReadGate {
-  readonly held: () => number;
-  readonly release: () => void;
-  readonly dispose: () => Promise<void>;
-}
-
-/** Hold matching generation-detail GETs before they reach Service, so reload/default pre-load UI can be observed. */
-async function holdOutcomeDetailReads(page: Page, generationIds: readonly string[]): Promise<OutcomeReadGate> {
-  const ids = new Set(generationIds);
-  const pattern = /\/vto\/generations\/[0-9a-f-]{36}(?:\?.*)?$/;
-  let releaseAll!: () => void;
-  const gate = new Promise<void>((resolve) => { releaseAll = resolve; });
-  let held = 0;
-  const handler = async (route: Route): Promise<void> => {
-    if (route.request().method() !== 'GET') {
-      await route.continue();
-      return;
-    }
-    const id = new URL(route.request().url()).pathname.split('/').pop() ?? '';
-    if (!ids.has(id)) {
-      await route.continue();
-      return;
-    }
-    held += 1;
-    await gate;
-    await route.continue();
-  };
-  await page.route(pattern, handler);
-  return {
-    held: () => held,
-    release: () => releaseAll(),
-    dispose: async () => { await page.unroute(pattern, handler); },
-  };
-}
-
-interface ResultImageGate {
-  readonly heldUrl: () => string | null;
-  readonly release: () => void;
-  readonly dispose: () => Promise<void>;
-}
-
-/** Hold the first real result-image GET (the actual bytes) so collapse-before-load is distinguishable. */
-async function holdNextResultImage(page: Page): Promise<ResultImageGate> {
-  const pattern = /\/outfit-generations\//;
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let heldUrl: string | null = null;
-  let holding = true;
-  const handler = async (route: Route): Promise<void> => {
-    if (holding) {
-      holding = false;
-      heldUrl = route.request().url();
-      await gate;
-    }
-    await route.continue();
-  };
-  await page.route(pattern, handler);
-  return {
-    heldUrl: () => heldUrl,
-    release,
-    dispose: async () => { await page.unroute(pattern, handler); },
-  };
-}
-
 /**
  * Route-only renewal simulation for the new-result reset: fetch the real
  * Service outcome, bump only its version, and fulfill the response with CORS
@@ -1059,7 +1000,7 @@ async function bumpNextOutcomeVersion(page: Page, generationId: string): Promise
     await route.fulfill({ response: fetched, json: raw });
     handled = true;
   };
-  await page.route(pattern, handler);
+  const trackedRoute = await installTrackedRoute(page, pattern, handler);
   try {
     const deadline = Date.now() + AGENT_CARD_WAIT_MS;
     while (!handled && Date.now() < deadline) {
@@ -1068,7 +1009,7 @@ async function bumpNextOutcomeVersion(page: Page, generationId: string): Promise
     }
     expect(handled, 'a focus re-read reaches the one-shot new-version route').toBe(true);
   } finally {
-    await page.unroute(pattern, handler);
+    await trackedRoute.dispose();
   }
 }
 
@@ -1183,59 +1124,65 @@ async function certifyRealPreviewAfterAllow(
   const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
   const previewRequestCount = previewRequests.length;
   const resultImageGate = await holdNextResultImage(page);
-  const allowed = await clickPreviewAllow(page, agentOrigin, serviceOrigin, conversationId, actionId, card);
-  const outcome = card.locator('[data-slot="stylist-vto-outcome"]');
-  const outcomeRequests = trackOutcomeDetailRequests(page, allowed.generationId);
+  try {
+    const allowed = await clickPreviewAllow(page, agentOrigin, serviceOrigin, conversationId, actionId, card);
+    const outcome = card.locator('[data-slot="stylist-vto-outcome"]');
+    const outcomeRequests = trackOutcomeDetailRequests(page, allowed.generationId);
 
-  await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
-  await expect(outcome, 'the submitted VTO card carries the read-time outcome projection').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
-  const liveGeneration = await getGeneration(page, serviceUrl, serviceHeaders(), allowed.generationId);
-  expect(['Pending', 'Processing'], 'the real generation is still in flight immediately after Service accepts it').toContain(liveGeneration.status);
-  await expect.poll(async () => await outcome.getAttribute('data-phase'), {
-    timeout: AGENT_WORKER_WAIT_MS, intervals: [200, 500, 1_000],
-  }).toMatch(/^(pending|processing)$/);
-  await expect(card.locator('[data-slot="stylist-proposed-garments-region"]'), 'originals stay expanded while the real generation is pending/processing').toBeVisible();
-  await expect(card.getByRole('button', { name: /proposed garments/i }), 'no disclosure exists before a loaded Complete result').toHaveCount(0);
-  expect(previewRequests.length, 'pending/processing does not re-sign valid cached previews').toBe(previewRequestCount);
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome, 'the submitted VTO card carries the read-time outcome projection').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+    const liveGeneration = await getGeneration(page, serviceUrl, serviceHeaders(), allowed.generationId);
+    expect(['Pending', 'Processing'], 'the real generation is still in flight immediately after Service accepts it').toContain(liveGeneration.status);
+    await expect.poll(async () => await outcome.getAttribute('data-phase'), {
+      timeout: AGENT_WORKER_WAIT_MS, intervals: [200, 500, 1_000],
+    }).toMatch(/^(pending|processing)$/);
+    await expect(card.locator('[data-slot="stylist-proposed-garments-region"]'), 'originals stay expanded while the real generation is pending/processing').toBeVisible();
+    await expect(card.getByRole('button', { name: /proposed garments/i }), 'no disclosure exists before a loaded Complete result').toHaveCount(0);
+    expect(previewRequests.length, 'pending/processing does not re-sign valid cached previews').toBe(previewRequestCount);
 
-  const resultImage = card.locator('[data-slot="stylist-vto-result-image"]');
-  await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_WORKER_WAIT_MS });
-  await expect(resultImage, 'Complete paints the result <img> inside the same card').toHaveCount(1);
-  await resultImage.scrollIntoViewIfNeeded();
-  await expect.poll(() => resultImageGate.heldUrl(), {
-    timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000],
-  }).not.toBeNull();
-  expect(
-    await resultImage.evaluate((node) => {
+    const resultImage = card.locator('[data-slot="stylist-vto-result-image"]');
+    await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_WORKER_WAIT_MS });
+    await expect(resultImage, 'Complete paints the result <img> inside the same card').toHaveCount(1);
+    await resultImage.scrollIntoViewIfNeeded();
+    await expect.poll(() => resultImageGate.heldUrl(), {
+      timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000],
+    }).not.toBeNull();
+    expect(
+      await resultImage.evaluate((node) => {
+        const image = node as HTMLImageElement;
+        return image.complete && image.naturalWidth > 0;
+      }),
+      'the Complete outcome alone must not count as a loaded result while its real bytes are still held',
+    ).toBe(false);
+    await expect(card.locator('[data-slot="stylist-proposed-garments-region"]'), 'Complete-before-load still keeps originals expanded').toBeVisible();
+    await expect(card.getByRole('button', { name: /proposed garments/i }), 'no collapse control before the result actually loads').toHaveCount(0);
+
+    // dispose() releases the gate first, waits for the held handler's single
+    // route.continue() to settle, and only then unroutes. Do not call
+    // page.unroute() while the handler is paused: Playwright auto-continues it.
+    await resultImageGate.dispose();
+    await expect.poll(async () => await resultImage.evaluate((node) => {
       const image = node as HTMLImageElement;
       return image.complete && image.naturalWidth > 0;
-    }),
-    'the Complete outcome alone must not count as a loaded result while its real bytes are still held',
-  ).toBe(false);
-  await expect(card.locator('[data-slot="stylist-proposed-garments-region"]'), 'Complete-before-load still keeps originals expanded').toBeVisible();
-  await expect(card.getByRole('button', { name: /proposed garments/i }), 'no collapse control before the result actually loads').toHaveCount(0);
-
-  resultImageGate.release();
-  await resultImageGate.dispose();
-  await expect.poll(async () => await resultImage.evaluate((node) => {
-    const image = node as HTMLImageElement;
-    return image.complete && image.naturalWidth > 0;
-  }), { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] }).toBe(true);
-  const disclosure = await expectCollapsedPreview(card, part);
-  const resultSrc = await resultImage.getAttribute('src');
-  assertSignedImageSource(resultSrc, 'the real Complete result image');
-  expect(await resultImage.getAttribute('data-image-id'), 'the result image carries its stable Service image id').toBeTruthy();
-  expect(await card.innerText(), 'the completed card shows no refund badge or claim').not.toMatch(/\brefund/i);
-  expect(previewRequests.length, 'after default collapse no hidden preview image is signed again').toBe(previewRequestCount);
-  return {
-    generationId: allowed.generationId,
-    serviceBody: allowed.serviceBody,
-    outcome,
-    outcomeRequests,
-    disclosure,
-    resultSrc: resultSrc as string,
-    previewRequestCount,
-  };
+    }), { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] }).toBe(true);
+    const disclosure = await expectCollapsedPreview(card, part);
+    const resultSrc = await resultImage.getAttribute('src');
+    assertSignedImageSource(resultSrc, 'the real Complete result image');
+    expect(await resultImage.getAttribute('data-image-id'), 'the result image carries its stable Service image id').toBeTruthy();
+    expect(await card.innerText(), 'the completed card shows no refund badge or claim').not.toMatch(/\brefund/i);
+    expect(previewRequests.length, 'after default collapse no hidden preview image is signed again').toBe(previewRequestCount);
+    return {
+      generationId: allowed.generationId,
+      serviceBody: allowed.serviceBody,
+      outcome,
+      outcomeRequests,
+      disclosure,
+      resultSrc: resultSrc as string,
+      previewRequestCount,
+    };
+  } finally {
+    await resultImageGate.dispose();
+  }
 }
 
 /**
@@ -3155,7 +3102,7 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
     await expectNoPreviewLeak(page, card, preview, originalSources);
     const previewCountBeforeAllow = previewRequests.length;
 
-    type OutcomeMode = 'failed' | 'not_found' | 'unavailable' | 'complete_no_url' | 'complete_broken';
+    type OutcomeMode = 'failed' | 'not_found' | 'unavailable' | 'complete_no_url' | 'complete_broken' | 'real';
     let outcomeMode: OutcomeMode = 'failed';
     let completedRaw: Record<string, unknown> | null = null;
     const brokenResultUrl = 'https://signed.invalid/outfit-generations/route-controlled-broken-result.png?X-Amz-Signature=route-controlled';
@@ -3194,6 +3141,10 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
         await route.fulfill({ status: 503, headers: jsonHeaders, body: JSON.stringify({ error: 'temporarily_unavailable' }) });
         return;
       }
+      if (outcomeMode === 'real') {
+        await route.continue();
+        return;
+      }
       if (completedRaw === null) {
         await route.continue();
         return;
@@ -3219,8 +3170,8 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
       }
       await route.continue();
     };
-    await page.route(outcomePattern, outcomeHandler);
-    await page.route('https://signed.invalid/**', async (route) => {
+    const outcomeRoute = await installTrackedRoute(page, outcomePattern, outcomeHandler);
+    const brokenImageRoute = await installTrackedRoute(page, 'https://signed.invalid/**', async (route) => {
       await route.fulfill({ status: 404, headers: jsonHeaders, body: 'missing' });
     });
 
@@ -3282,7 +3233,7 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
 
     // With the real outcome restored, the real result actually loads and the
     // preview defaults collapsed (same behavior as the plain happy path).
-    await page.unroute(outcomePattern, outcomeHandler);
+    outcomeMode = 'real';
     await reloadAndOpenStylist(page);
     await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
     await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_CARD_WAIT_MS });
@@ -3299,11 +3250,10 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
     expect(await dailyCredits(page, serviceUrl, headers), 'the one real generation spends exactly one credit').toBe(baselineCredits - 1);
     expect(await card.innerText(), 'the real Complete shows no refund claim').not.toMatch(/\brefund/i);
 
-    // Reinstall the route only for a newer version whose result URL fails to
+    // Switch the installed route to a newer version whose result URL fails to
     // load. From the previously collapsed card the failed result must restore
     // the originals, show only the existing safe Complete-unavailable copy and
     // remain non-refundable. It must not re-sign previews (cache still valid).
-    await page.route(outcomePattern, outcomeHandler);
     outcomeMode = 'complete_broken';
     const previewsBeforeBroken = previewRequests.length;
     const readsBeforeBroken = outcomeReads.length;
@@ -3321,9 +3271,8 @@ test.describe('Checkpoint memory garment preview qualification @regression @full
     expect(await card.innerText(), 'a broken result image shows no refund claim').not.toMatch(/\brefund/i);
     expect(previewRequests.length, 'restoring originals from the cached preview signs no new preview image').toBe(previewsBeforeBroken);
     expect(await card.innerText()).not.toMatch(/\bFailed\b/i);
-    await page.unroute(outcomePattern, outcomeHandler);
-    await page.unroute('https://signed.invalid/**');
-    await page.unroute(outcomePattern);
+    await outcomeRoute.dispose();
+    await brokenImageRoute.dispose();
     productResult = 'passed';
   });
 });
