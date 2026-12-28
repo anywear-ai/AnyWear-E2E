@@ -82,7 +82,15 @@ export const RECONCILE_WITNESS_ARTIFACT_READS = 40;
  */
 export const RECONCILE_CLOUDTRAIL_MARGIN_MS = 5 * 60_000;
 export const RECONCILE_RETENTION_HOURS = 24;
-export const RECONCILE_MAX_EVENTS = 1000;
+/**
+ * Hard cap for the CloudTrail `AdminCreateUser` lookup. The seven-day failure window on
+ * 2026-12-28 returned 1006 events over 21 LookupEvents pages of 50; 1500 events leaves 494
+ * (~49.1%) headroom while still failing closed against a runaway scan. The page bound is
+ * derived from this event cap and the CLI page size so the two guards cannot drift apart.
+ */
+export const RECONCILE_MAX_EVENTS = 1500;
+export const RECONCILE_CLOUDTRAIL_PAGE_SIZE = 50;
+export const RECONCILE_MAX_CLOUDTRAIL_PAGES = Math.ceil(RECONCILE_MAX_EVENTS / RECONCILE_CLOUDTRAIL_PAGE_SIZE);
 export const RECONCILE_MAX_USERS_PER_REQUEST = 8;
 export const DEFAULT_RECONCILE_DEADLINE_SECONDS = 720;
 /** The closed upload set a lifecycle artifact may contain (#217). */
@@ -618,6 +626,33 @@ function creationWarning(entry, detail) {
 /** The run annotations a creation warning earns. A reported creation never fails a run. */
 export function creationWarningAnnotations(entries) {
   return entries.map((entry) => `::warning title=Unattributed E2E creation::CloudTrail event ${entry.eventId} at ${entry.eventTime} by ${entry.caller}: ${entry.detail}`);
+}
+
+/**
+ * Walk the CloudTrail `LookupEvents` pages for the creation history. `fetchPage(nextToken)`
+ * returns one parsed CLI response (`{Events, NextToken?}`), and the production transport
+ * injects the `aws cloudtrail lookup-events` call; tests inject fake pages.
+ *
+ * The event cap is authoritative: at most `RECONCILE_MAX_EVENTS` rows are accepted, and a
+ * non-empty `NextToken` on the last derived page fails closed instead of truncating the scan.
+ * The page size, derived page count and event guard all share the constants above.
+ */
+export async function collectCloudTrailEvents(fetchPage) {
+  if (typeof fetchPage !== 'function') throw new Error('CloudTrail lookup requires its page transport');
+  const rows = [];
+  let token;
+  for (let page = 0; page < RECONCILE_MAX_CLOUDTRAIL_PAGES; page += 1) {
+    const response = await fetchPage(token);
+    if (!response || typeof response !== 'object' || Array.isArray(response) || !Array.isArray(response.Events)) {
+      throw new Error('CloudTrail lookup response is malformed');
+    }
+    rows.push(...response.Events);
+    if (rows.length > RECONCILE_MAX_EVENTS) throw new Error('CloudTrail read exceeds its bound');
+    if (typeof response.NextToken !== 'string' || response.NextToken.length === 0) return rows;
+    if (page === RECONCILE_MAX_CLOUDTRAIL_PAGES - 1) throw new Error('CloudTrail pagination exceeds its bound');
+    token = response.NextToken;
+  }
+  return rows;
 }
 
 /**
@@ -1797,23 +1832,15 @@ export function createReconcileIo(environment = process.env, { cleanupIo, capabi
   }
 
   async function lookupCreateUserEvents(window) {
-    const rows = [];
-    let token;
-    for (let page = 0; page < 20; page += 1) {
+    return await collectCloudTrailEvents(async (token) => {
       const args = ['cloudtrail', 'lookup-events', '--region', 'ap-east-1',
         '--lookup-attributes', 'AttributeKey=EventName,AttributeValue=AdminCreateUser',
-        '--start-time', window.from, '--end-time', window.to, '--max-results', '50',
+        '--start-time', window.from, '--end-time', window.to,
+        '--max-results', String(RECONCILE_CLOUDTRAIL_PAGE_SIZE),
         '--output', 'json', '--no-cli-pager', ...(token ? ['--next-token', token] : [])];
       const { stdout } = await execute('aws', args, { timeout: 30_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8', windowsHide: true });
-      const response = parseStrictJson(stdout);
-      if (!response || !Array.isArray(response.Events)) throw new Error('CloudTrail lookup response is malformed');
-      rows.push(...response.Events);
-      if (rows.length > RECONCILE_MAX_EVENTS) throw new Error('CloudTrail read exceeds its bound');
-      if (typeof response.NextToken !== 'string' || response.NextToken.length === 0) return rows;
-      if (page === 19) throw new Error('CloudTrail pagination exceeds its bound');
-      token = response.NextToken;
-    }
-    return rows;
+      return parseStrictJson(stdout);
+    });
   }
 
   return {

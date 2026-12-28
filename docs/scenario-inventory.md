@@ -37,6 +37,15 @@ release consumer to read. The two properties separation keeps are: only `full` r
 release-gating suite, and `execution-guard.mjs` maps each operation to that one entry, so a
 run cannot be dispatched into an operation it did not state.
 
+The pre-suite and daily `reconcile` operation's read-only CloudTrail `AdminCreateUser`
+lookup is hard-bounded to **1500 events over at most 30 pages of 50**, with the page
+bound derived from the event cap. Failed full run `52238103056` measured 1006 events
+across 21 pages in the seven-day window, leaving 494 events (~49.1%) of headroom.
+Exceeding the event cap or receiving `NextToken` after the last allowed page fails
+closed before tests; the same event cap validates the recorded
+`sources.cloudtrail_events` count. This bounds reconciliation only: no deployed
+scenario coverage or assertion is changed.
+
 Since [#180](https://github.com/git-malu/AnyWear/issues/180) the dispatch surface also names
 the trigger and the expectation it was dispatched for: `trigger=deploy-smoke` only runs
 `smoke`, `trigger=deploy-gate` only runs `full` and requires `expected_service_commit`,
