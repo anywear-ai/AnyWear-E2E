@@ -336,6 +336,40 @@ test('six attempt reservations of two pool slots fit the per-run cap and the sev
   assert.deepEqual(manifest.accounts.map(({ status }) => status), Array(6).fill('deleted'));
 });
 
+test('the full-run cap 30 covers twenty clean leaser attempts, up to six retries and four leases of headroom, then refuses the 31st', async () => {
+  await configureBudget(30);
+  process.env.E2E_MAX_ACTIVE_ACCOUNTS = '2';
+  let attempt = 0;
+  const reserveAndRelease = async () => {
+    // A worker attempt uses one of the two slots and its only lease, in sequence:
+    // the deleted account still consumes the per-run new-account quota.
+    const address = workerAddress(attempt % 2);
+    await reserveAccount(address, 'worker', `full-lease-${attempt}`);
+    await releaseWorkerAccount(address);
+    attempt += 1;
+  };
+
+  // 20 leasing tests in the clean full selection (2 rejection probes lease none).
+  for (let index = 0; index < 20; index += 1) await reserveAndRelease();
+  let manifest = JSON.parse(await readFile(process.env.E2E_ACCOUNT_BUDGET_PATH, 'utf8'));
+  assert.equal(manifest.accounts.length, 20);
+
+  // Three default-retry leasers × two extra attempts = six worst-case retry leases.
+  for (let index = 0; index < 6; index += 1) await reserveAndRelease();
+  manifest = JSON.parse(await readFile(process.env.E2E_ACCOUNT_BUDGET_PATH, 'utf8'));
+  assert.equal(manifest.accounts.length, 26);
+
+  // Four leases of explicit headroom remain, then enforcement still refuses.
+  for (let index = 0; index < 4; index += 1) await reserveAndRelease();
+  manifest = JSON.parse(await readFile(process.env.E2E_ACCOUNT_BUDGET_PATH, 'utf8'));
+  assert.equal(manifest.accounts.length, 30);
+  assert.deepEqual(manifest.accounts.map(({ status }) => status), Array(30).fill('deleted'));
+  await assert.rejects(
+    reserveAccount(workerAddress(0), 'worker', 'full-lease-overflow'),
+    /new-account budget exhausted; deletion does not restore this quota/,
+  );
+});
+
 // #287: a refused teardown retains exactly the identities it attempted. The write resolves by
 // the captured address *and* subject, never by "the latest record for this email".
 const CAPTURED_SUBJECT = '10000000-0000-4000-8000-000000000001';

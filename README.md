@@ -32,8 +32,18 @@ and Beta's Cognito IDs. The deployment workflows load the identity IDs from
 `/anywear/beta/cognito_user_pool_id` and `/anywear/beta/cognito_client_id` in SSM.
 Do not commit `.env` or Playwright authentication state.
 
-The deployed gate profile sets two workers, two active-account slots and sixteen new
-account leases per run for the `full` operation.
+The deployed gate profile sets two workers, two active-account slots and **30** new
+account leases per run for the `full` operation. The 22-test `@regression` selection
+contains 20 account-leasing tests: seventeen declare `retries: 0` (12 `agent-chat`,
+3 `vto`, 2 `wardrobe`) and consume one lease each, while the three default-retry
+leasers (`account-deletion`, `auth-startup`, `worker-smoke`) can take initial + two
+CI retries = three attempts each, at most nine leases. Worst-case demand is
+17 + 9 = 26, leaving four leases of headroom under the cap of 30; the two
+`rejection-contract` probes lease no worker account. Deleted attempts still count
+against the per-run quota (failed run `52234519321` had 19 deleted attempts when
+the twentieth leasing test hit the old cap of 19). `E2E_MAX_ACTIVE_ACCOUNTS` stays
+2 = `E2E_WORKERS`: each attempt leases one worker account, and no scenario holds
+two simultaneous active identities.
 There is no quarantine budget: a teardown that cannot prove deletion
 records the identity `retained` with a reason and a `reconcileBy` bound, and the `reconcile`
 operation resolves it inside 24 hours (#217). Beta registration is gated by the exact

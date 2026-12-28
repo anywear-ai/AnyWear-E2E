@@ -518,6 +518,22 @@ and simultaneous held GETs, idle-before-unroute and idempotent dispose; it runs
 in `pnpm test:core`. This is E2E harness-only coverage: product assertions are
 unchanged and no Client/Service change is claimed.
 
+**Full-selection account-budget cap.** The `full` workflow sets
+`E2E_MAX_NEW_ACCOUNTS_PER_RUN: 30` and keeps
+`E2E_MAX_ACTIVE_ACCOUNTS: 2` (= `E2E_WORKERS`). The 22-test `@regression`
+selection has two `rejection-contract` probes that lease no account and 20 tests
+that each lease one `workerAccount` row. Seventeen are `retries: 0`
+(12 `agent-chat` + 3 `vto` + 2 `wardrobe`), consuming 17 leases; the three
+default-retry leasers (`account-deletion`, `auth-startup`, `worker-smoke`) can
+take initial + two CI retries = three attempts each, adding at most nine. Worst-case
+demand is 17 + 9 = 26; the cap 30 keeps four leases of headroom. Deleted attempts
+still count: failed run `52234519321` showed the old cap of 19 exhausted by its
+twentieth leasing scenario. The two active slots remain sufficient because each
+attempt leases one identity; no scenario concurrently leases two. The authoritative
+workflow comment, `scripts/entry-census.test.mjs` arithmetic pin, and the
+deterministic `scripts/account-budget.test.mjs` 30-lease accounting test (20 clean
+plus 6 retry plus 4 headroom, 31st refused) must stay in step with the selection.
+
 All twelve scenarios declare `retries: 0` (one serial file) and lease one worker-pool
 identity through `useCheckpointChatAttempt()`: `DirectTeardown` is registered before
 the first business side effect, the owner subject is bound after sign-in, every created
