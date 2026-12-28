@@ -59,7 +59,13 @@ captured identity in either worker family stays deletable.
 The operations of the gate entry share a non-cancelling Beta account-pool
 concurrency group. Each run uploads its account-budget manifest, and the `reconcile`
 operation reads the previous seven days of those manifests plus the CloudTrail
-`AdminCreateUser` history to clear a leftover without operator input.
+`AdminCreateUser` history to clear a leftover without operator input. That
+read-only CloudTrail lookup is hard-bounded to **1500 events over at most 30 pages
+of 50** (30 derived as `ceil(1500 / 50)`). The measured seven-day window from
+failed run `52238103056` had 1006 events across 21 pages, so the cap keeps 494
+events (~49.1%) of headroom and still fails closed at the event or page bound.
+Details and the full date-bin volume are in
+[docs/account-reconcile.md](docs/account-reconcile.md).
 
 ## Commands
 

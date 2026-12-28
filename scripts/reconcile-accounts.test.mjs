@@ -15,6 +15,7 @@ import {
   classifyReconcileArchive,
   cleanupGroups,
   cleanupRequest,
+  collectCloudTrailEvents,
   collectLifecycleArtifacts,
   createReconcileIo,
   creationRunScope,
@@ -42,6 +43,9 @@ import {
   LIFECYCLE_WORKFLOW_PATHS,
   RECONCILE_ARTIFACTS_PER_DAY,
   RECONCILE_CLOUDTRAIL_MARGIN_MS,
+  RECONCILE_CLOUDTRAIL_PAGE_SIZE,
+  RECONCILE_MAX_CLOUDTRAIL_PAGES,
+  RECONCILE_MAX_EVENTS,
   RECONCILE_MAX_USERS_PER_REQUEST,
   RECONCILE_MIGRATION_WINDOW_DAYS,
   RECONCILE_RECORD_ARTIFACTS_PER_DAY,
@@ -433,6 +437,63 @@ test('the reconcile window is a closed lookback: seven days, or the one 90-day m
   }), /reviewed lookback/);
 });
 
+test('CloudTrail creation lookup accepts the measured volume and fails closed at its event and page bounds', async () => {
+  assert.equal(RECONCILE_MAX_EVENTS, 1500);
+  assert.equal(RECONCILE_CLOUDTRAIL_PAGE_SIZE, 50);
+  assert.equal(RECONCILE_MAX_CLOUDTRAIL_PAGES, 30);
+  assert.equal(RECONCILE_MAX_CLOUDTRAIL_PAGES, Math.ceil(RECONCILE_MAX_EVENTS / RECONCILE_CLOUDTRAIL_PAGE_SIZE));
+  assert.equal(RECONCILE_MAX_CLOUDTRAIL_PAGES * RECONCILE_CLOUDTRAIL_PAGE_SIZE, 1500);
+  // Failed full run 52238103056: seven-day AdminCreateUser lookup = 1006 events / 21 pages.
+  assert.equal(RECONCILE_MAX_EVENTS - 1006, 494, 'the bound keeps 494 events (~49.1%) of headroom');
+
+  const pageOf = (count, nextToken) => ({
+    Events: Array.from({ length: count }, (_, index) => ({ EventId: `event-${index}` })),
+    ...(nextToken === undefined ? {} : { NextToken: nextToken }),
+  });
+  const tokens = [];
+  const measuredPages = await collectCloudTrailEvents(async (token) => {
+    tokens.push(token);
+    const page = tokens.length - 1;
+    if (page < 20) return pageOf(50, `measured-${page + 1}`);
+    return pageOf(6);
+  });
+  assert.equal(measuredPages.length, 1006);
+  assert.equal(tokens.length, 21);
+  assert.equal(tokens[20], 'measured-20');
+
+  tokens.length = 0;
+  const atMaximum = await collectCloudTrailEvents(async (token) => {
+    tokens.push(token);
+    const page = tokens.length - 1;
+    return pageOf(50, page === RECONCILE_MAX_CLOUDTRAIL_PAGES - 1 ? undefined : `max-${page + 1}`);
+  });
+  assert.equal(atMaximum.length, RECONCILE_MAX_EVENTS);
+  assert.equal(tokens.length, RECONCILE_MAX_CLOUDTRAIL_PAGES);
+  assert.equal(tokens[0], undefined);
+  assert.equal(tokens[RECONCILE_MAX_CLOUDTRAIL_PAGES - 1], 'max-29');
+
+  let overMaxCalls = 0;
+  await assert.rejects(collectCloudTrailEvents(async () => {
+    overMaxCalls += 1;
+    return pageOf(RECONCILE_MAX_EVENTS + 1);
+  }), /CloudTrail read exceeds its bound/);
+  assert.equal(overMaxCalls, 1);
+
+  let beyondLastPageCalls = 0;
+  await assert.rejects(collectCloudTrailEvents(async () => {
+    beyondLastPageCalls += 1;
+    return pageOf(50, `beyond-${beyondLastPageCalls}`);
+  }), /CloudTrail pagination exceeds its bound/);
+  assert.equal(beyondLastPageCalls, RECONCILE_MAX_CLOUDTRAIL_PAGES);
+
+  await assert.rejects(collectCloudTrailEvents(async () => ({ Events: null })), /CloudTrail lookup response is malformed/);
+  await assert.rejects(collectCloudTrailEvents(null), /CloudTrail lookup requires its page transport/);
+  assert.throws(
+    () => parseCreateUserEvents(new Array(RECONCILE_MAX_EVENTS + 1).fill({}), reconcileWindow(NOW)),
+    /CloudTrail read exceeds its bound/,
+  );
+});
+
 test('the address grammar accepts the stable pool and the historical scoped family only', () => {
   assert.ok(isCapturedBetaWorkerEmail(stable(7)));
   assert.ok(isCapturedBetaWorkerEmail(scoped(3)));
@@ -804,6 +865,17 @@ test('the record is a closed contract: sources, origins, reasons and actions are
   const record = buildReconcileRecord(base);
   assert.equal(validateReconcileRecord(record), record);
   assert.deepEqual(Object.keys(record.sources).sort(), ['artifacts', 'artifacts_ignored', 'cloudtrail_events']);
+  assert.doesNotThrow(() => buildReconcileRecord({
+    ...base, sources: { ...base.sources, cloudtrail_events: RECONCILE_MAX_EVENTS },
+  }), 'the record accepts the same CloudTrail event maximum as the lookup');
+  for (const cloudtrailEvents of [-1, RECONCILE_MAX_EVENTS + 1, 1.5]) {
+    assert.throws(() => buildReconcileRecord({
+      ...base, sources: { ...base.sources, cloudtrail_events: cloudtrailEvents },
+    }), /Reconcile CloudTrail count is unbounded/, String(cloudtrailEvents));
+  }
+  assert.throws(() => validateReconcileRecord({
+    ...record, sources: { ...record.sources, cloudtrail_events: RECONCILE_MAX_EVENTS + 1 },
+  }), /Reconcile CloudTrail count is unbounded/);
 
   assert.throws(() => validateReconcileRecord({ ...record, extra: 1 }), /unknown or missing member/);
   assert.throws(() => validateReconcileRecord({ ...record, sources: { artifacts: 1, cloudtrail_events: 0 } }), /unknown or missing member/);

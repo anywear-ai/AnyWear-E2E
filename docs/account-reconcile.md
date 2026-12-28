@@ -88,6 +88,23 @@ rather than truncating.
   record's `origin` carries no role field. A creation by any other principal is reported as
   `unattributable_caller` and **never deleted**.
 
+  **The lookup has a hard headroom bound.** The read-only `LookupEvents` walk is capped at
+  **1500 events over at most 30 pages of 50** (`RECONCILE_MAX_EVENTS=1500`,
+  `RECONCILE_CLOUDTRAIL_PAGE_SIZE=50`, derived
+  `RECONCILE_MAX_CLOUDTRAIL_PAGES=ceil(1500/50)=30`). Failed full run `52238103056`
+  measured the seven-day `AdminCreateUser` window on 2026-12-28 at **1006 events across
+  21 pages** (date-bin counts 17, 59, 170, 154, 252, 56, 219, 79). The cap leaves **494
+  events (~49.1%) of headroom**: about 3.9× the observed eight-date-binned average daily
+  volume (125.75/day), 10.4× the exact seven-day average (143.7/day), and 5.95× the
+  measured peak day (252). Exceeding 1500 events, or receiving a non-empty `NextToken`
+  after the 30th allowed page, fails closed with `CloudTrail read exceeds its bound` /
+  `CloudTrail pagination exceeds its bound`; the lookup is never silently truncated.
+  `parseCreateUserEvents` and the recorded `sources.cloudtrail_events` validation use the
+  same `RECONCILE_MAX_EVENTS` cap. The deterministic tests cover 1006 events/21 pages,
+  exactly 1500 events/30 pages with no next token, the 1501st event, a next token after
+  page 30, and the record-count boundary. This is an E2E read-guard correction only, not
+  a product or deployment change.
+
 The reconcile also reads its own `beta-account-reconcile-<run>-<attempt>` artifact family,
 under the same protected-run binding the lifecycle family uses: `account-reconcile.json` and
 `deployment-evidence.json` are its diagnostics, and every
