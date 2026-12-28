@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  GARMENT_PREVIEW_MAX_ITEMS,
+  GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES,
+  GARMENT_PREVIEW_NAME_MAX_CODE_POINTS,
   LEGACY_MACHINE_FORMATTED_TEXT_DISCLOSURE,
   STRUCTURED_PROPOSAL_TOOL_NAMES,
   TASK_ACTIVITY_MAX_PER_REPLY,
@@ -1045,4 +1048,123 @@ test('#559 task_activity SSE validates live states, tools, order and optional bo
   ]) {
     assert.throws(() => parseReplyStream(frame({ ...base, [field]: value }), 'fixture'), pattern, `${field} invalid`);
   }
+});
+
+function previewUuid(index) {
+  return `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+}
+
+function previewItem(index, overrides = {}) {
+  return {
+    item_id: previewUuid(index),
+    name: `Garment ${index}`,
+    image_id: previewUuid(index + 100),
+    ...overrides,
+  };
+}
+
+function previewPartWith(value) {
+  return parseMessageView({ ...ASSISTANT, parts: [{ ...ACTION_PART, preview: value }] }, 'fixture').parts[0];
+}
+
+test('#563 garment preview is optional ordered data on nonlegacy vto.start only and immutable across states', () => {
+  const first = previewItem(1, { name: 'Navy jacket' });
+  const second = { ...previewItem(2, { name: 'White tee' }), image_id: first.image_id }; // repeated image is allowed
+  const third = previewItem(3, { name: 'Linen shirt' });
+  const preview = { items: [first, second, third] };
+  const original = structuredClone(preview);
+  for (const state of ['open', 'declined', 'allow_intent', 'unknown', 'submitted']) {
+    const part = parseMessageView({
+      ...ASSISTANT,
+      parts: [{ ...ACTION_PART, state, preview }],
+    }, 'fixture').parts[0];
+    assert.equal(part.type, 'action');
+    assert.equal(part.state, state);
+    assert.deepEqual(part.preview, preview);
+    assert.deepEqual(part.preview.items.map((item) => item.item_id), [first.item_id, second.item_id, third.item_id]);
+    assert.equal(part.preview.items[1].image_id, first.image_id);
+  }
+  assert.deepEqual(preview, original, 'parse never mutates the input snapshot or reorders it');
+
+  // Old cards omit the property and remain fully parseable.
+  const oldPart = parseMessageView(ASSISTANT, 'fixture').parts[1];
+  assert.deepEqual(oldPart, ACTION_PART);
+  assert.equal(Object.hasOwn(oldPart, 'preview'), false);
+  // Legacy and wardrobe cards never expose a preview, even when a stray field is present.
+  for (const card of [
+    { ...ACTION_PART, kind: 'wardrobe.add_item', preview },
+    { ...ACTION_PART, state: 'declined', legacy: true, preview },
+    { ...ACTION_PART, state: 'submitted', legacy: true, preview },
+  ]) {
+    const part = parseMessageView({ ...ASSISTANT, parts: [card] }, 'fixture').parts[0];
+    assert.equal(part.type, 'action');
+    assert.equal(Object.hasOwn(part, 'preview'), false);
+  }
+});
+
+test('#563 garment preview validates closed shape, ids, name, bytes and tolerantly drops only the preview', () => {
+  const valid = { items: [previewItem(1)] };
+  assert.deepEqual(previewPartWith(valid).preview, valid);
+  const longMultibyte = { items: [previewItem(1, { name: '😀'.repeat(GARMENT_PREVIEW_NAME_MAX_CODE_POINTS) })] };
+  assert.deepEqual(previewPartWith(longMultibyte).preview, longMultibyte);
+  assert.equal(Array.from(longMultibyte.items[0].name).length, GARMENT_PREVIEW_NAME_MAX_CODE_POINTS);
+
+  const six = Array.from({ length: GARMENT_PREVIEW_MAX_ITEMS + 1 }, (_, index) => previewItem(index + 1));
+  const badValues = [
+    null, 'preview', [], {},
+    { items: null }, { items: [] }, { items: six }, { items: {} },
+    { items: [previewItem(1)], url: 'https://signed.example/secret' },
+    { items: [previewItem(1)], version: 1 },
+    { items: [{ ...previewItem(1), url: 'https://signed.example/secret' }] },
+    { items: [{ ...previewItem(1), object_key: 'wardrobe-items/u/i.jpg' }] },
+    { items: [{ ...previewItem(1), alt: 'alt copy' }] },
+    { items: [{ ...previewItem(1), base64: 'AAAA' }] },
+    { items: [{ ...previewItem(1), secret: 'secret' }] },
+    { items: [{ item_id: previewItem(1).item_id, name: 'missing image' }] },
+    { items: [{ image_id: previewItem(1).image_id, name: 'missing item' }] },
+    { items: [{ ...previewItem(1), image_id: null }] },
+    { items: [{ ...previewItem(1), item_id: null }] },
+    { items: [{ ...previewItem(1), item_id: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }] },
+    { items: [{ ...previewItem(1), image_id: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }] },
+    { items: [previewItem(1), previewItem(1)] },
+    { items: [previewItem(1, { name: '' })] },
+    { items: [previewItem(1, { name: 'x'.repeat(GARMENT_PREVIEW_NAME_MAX_CODE_POINTS + 1) })] },
+    { items: [previewItem(1, { name: '😀'.repeat(GARMENT_PREVIEW_NAME_MAX_CODE_POINTS + 1) })] },
+    { items: [previewItem(1, { name: null })] },
+    { items: [previewItem(1, { name: 42 })] },
+    { items: [null] },
+  ];
+  for (const value of badValues) {
+    const part = previewPartWith(value);
+    assert.equal(part.type, 'action');
+    assert.equal(part.action_id, ACTION_PART.action_id);
+    assert.equal(part.kind, 'vto.start');
+    assert.equal(part.summary, ACTION_PART.summary);
+    assert.equal(Object.hasOwn(part, 'preview'), false, JSON.stringify(value));
+  }
+
+  // The whole serialized preview is capped at 4,096 UTF-8 bytes. These valid
+  // 5×120-code-point fixtures use JSON-escaped controls to hit the exact boundary.
+  const namesFor = (codePoints) => Array.from({ length: GARMENT_PREVIEW_MAX_ITEMS }, (_, index) => (
+    codePoints.slice(index * GARMENT_PREVIEW_NAME_MAX_CODE_POINTS, (index + 1) * GARMENT_PREVIEW_NAME_MAX_CODE_POINTS).join('')
+  ));
+  const atCapNames = namesFor([
+    ...Array.from({ length: 565 }, () => '\u0001'),
+    ...Array.from({ length: 35 }, () => '😀'),
+  ]);
+  const atCap = { items: atCapNames.map((name, index) => previewItem(index + 1, { name })) };
+  assert.equal(Buffer.byteLength(JSON.stringify(atCap), 'utf8'), GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES);
+  assert.deepEqual(previewPartWith(atCap).preview, atCap);
+
+  const overCapNames = namesFor([
+    ...Array.from({ length: 33 }, () => '😀'),
+    '中',
+    ...Array.from({ length: 566 }, () => '\u0001'),
+  ]);
+  const overCap = { items: overCapNames.map((name, index) => previewItem(index + 1, { name })) };
+  assert.equal(Buffer.byteLength(JSON.stringify(overCap), 'utf8'), GARMENT_PREVIEW_MAX_SERIALIZED_UTF8_BYTES + 1);
+  const dropped = previewPartWith(overCap);
+  assert.equal(dropped.type, 'action');
+  assert.equal(dropped.action_id, ACTION_PART.action_id);
+  assert.equal(Object.hasOwn(dropped, 'preview'), false);
 });

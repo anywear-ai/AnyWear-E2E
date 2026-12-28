@@ -85,8 +85,10 @@ import {
  * request key, one active reply exists per conversation, and Stop commits the
  * terminal visible reply before it reports success.
  *
- * An action card is immutable `{action_id, kind, state, disclosed_cost, summary}` in
- * an accepted assistant MessageView. `allow` makes `allow_intent` durable and returns
+ * An action card is immutable `{action_id, kind, state, disclosed_cost, summary,
+ * effect_id, preview?}` in an accepted assistant MessageView; the optional #563
+ * garment preview is data-only on new nonlegacy vto.start cards. `allow` makes
+ * `allow_intent` durable and returns
  * the frozen ordinary Service request; the Client calls that existing Service
  * endpoint directly with its current in-memory bearer and that ordinary
  * `Idempotency-Key`. There is no Service `service_actions` row, no `/chat/actions/**`
@@ -449,6 +451,21 @@ async function actionStateIn(
 }
 
 /**
+ * Candidate-only #563 assertion: the accepted new VTO snapshot carries the frozen
+ * preview in the same order as the saved outfit's response members. Unrun until the
+ * approved tuple is deployed; this is not deployed proof.
+ */
+function expectAcceptedOutfitPreview(part: ActionPart, outfit: Outfit): void {
+  expect(part.kind).toBe('vto.start');
+  expect(part.legacy, 'a new try-on card is not a migrated legacy card').toBeUndefined();
+  expect(part.preview, 'the accepted new VTO card carries the immutable garment preview').toBeDefined();
+  expect(part.preview?.items.map((item) => item.item_id), 'the preview preserves the saved outfit member order').toEqual(
+    outfit.wearableItems.map((item) => item.id),
+  );
+  expect(part.preview?.items.every((item) => item.name.length > 0)).toBe(true);
+}
+
+/**
  * Send a try-on sentence and wait for the accepted assistant message to commit its open
  * action card through the native proposal-tool contract. The reserved proposal tool
  * call and its fixed acknowledgement are suppressed from the public DTO/stream; only
@@ -473,6 +490,7 @@ async function proposeTryOn(
   expect(found.part.kind, 'the card is the accepted try-on proposal').toBe('vto.start');
   expect(found.part.state, 'a fresh accepted card is open').toBe('open');
   expect(found.part.effect_id, 'a non-submitted VTO card exposes effect_id null').toBeNull();
+  expectAcceptedOutfitPreview(found.part, outfit);
   return { receipt: turn.receipt, part: found.part };
 }
 
@@ -1410,6 +1428,7 @@ test.describe('Checkpoint memory action Deny and concurrency qualification @regr
     expect(await actionStateIn(page, serviceUrl, deniedConversation, actionId)).toBe('declined');
     const deniedHistory = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), deniedConversation);
     expect(actionPartOf(deniedHistory, actionId)?.effect_id, 'a non-submitted (declined) VTO card exposes effect_id null').toBeNull();
+    expect(actionPartOf(deniedHistory, actionId)?.preview, 'declined keeps the frozen preview snapshot').toEqual(denied.part.preview);
     expect(deniedHistory.viewCheckpointId).toBe(deniedReceipt.view_checkpoint_id);
     expect(deniedHistory.messages.find((message) => message.message_id === denied.receipt.assistant_message_id)?.status).toBe('complete');
 
@@ -1536,6 +1555,7 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     // change and without dispatching it automatically.
     const afterReload = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId);
     expect(actionPartOf(afterReload, actionId)?.state).toBe('unknown');
+    expect(actionPartOf(afterReload, actionId)?.preview, 'reloading an unknown card keeps the frozen preview').toEqual(proposal.part.preview);
     const allowFromUnknown = await allowAction(page.request, serviceUrl, bearerHeaders(), conversationId, actionId);
     expect(allowFromUnknown.state, 'an allow retry on unknown is an idempotent read of the frozen request').toBe('unknown');
     expect(allowFromUnknown.service_request).toEqual(allowed.service_request);
@@ -1590,6 +1610,7 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
     const submittedPart = actionPartOf(submittedHistory, actionId);
     expect(submittedPart?.state).toBe('submitted');
     expect(submittedPart?.effect_id, 'the submitted VTO action exposes its typed accepted generation id').toBe(generationId);
+    expect(submittedPart?.preview, 'submitted keeps the same preview snapshot').toEqual(proposal.part.preview);
 
     // submitted is terminal: allow/deny never reopen it (the card is still the default branch).
     const allowAfterSubmit = await postCardTransition(page.request, serviceUrl, bearerHeaders(), conversationId, actionId, 'allow');
@@ -1798,6 +1819,7 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     const actionId = found.part.action_id;
     expect(found.part.state).toBe('open');
     expect(found.part.effect_id, 'the open VTO card exposes effect_id null').toBeNull();
+    expectAcceptedOutfitPreview(found.part, outfit);
 
     // Reload so the rendered card comes from the committed accepted history, not a stream.
     await reloadAndOpenStylist(page);
@@ -1868,6 +1890,8 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     expect(submittedPart?.state).toBe('submitted');
     expect(submittedPart?.effect_id, 'the submitted Client Allow card history exposes its typed generation effect_id')
       .toBe(generationId);
+    expect(submittedPart?.preview, 'submitted Client Allow history keeps the frozen preview snapshot')
+      .toEqual(found.part.preview);
 
     // ---- Approved VTO outcome-projection amendment (contract §6.1/§9.1). The
     // immutable submitted card reads the existing owner-scoped generation GET and
@@ -1932,6 +1956,7 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     expect(afterOutcome.viewCheckpointId, 'the outcome projection publishes no checkpoint').toBe(submittedHistory.viewCheckpointId);
     expect(actionPartOf(afterOutcome, actionId)?.state).toBe('submitted');
     expect(actionPartOf(afterOutcome, actionId)?.effect_id).toBe(generationId);
+    expect(actionPartOf(afterOutcome, actionId)?.preview, 'outcome reads never mutate the frozen preview').toEqual(found.part.preview);
     await expect(card).toHaveAttribute('data-action-state', 'submitted');
 
     // A reload re-reads the current accepted card and the current Service outcome
