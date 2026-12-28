@@ -486,6 +486,22 @@ dispatches the authorized full E2E; they are not deployed proof, and Client test
 with mocked/synthetic images are not substituted for them. Old-writer drain/
 replacement is required before preview-bearing cards are minted.
 
+**Candidate preview-route gate lifecycle.** The held result-image and outcome-GET
+route gates in `tests/support/route-gates.ts` track every handler invocation.
+`dispose()` releases the gate, awaits all current handler invocations (including
+the single `route.continue()` of each held request) to settle, and only then calls
+`page.unroute()`; it is idempotent and its `finally` cleanup releases held routes
+on assertion failure. The route-controlled failure test's synthetic outcome
+route and one-shot new-version route use the same tracked installer. Playwright
+1.62 `page.unroute()` auto-continues an in-flight route while its removed handler
+is current, so unroute before handler settlement causes a second continue
+(`Route is already handled!`), the harness failure seen in candidate run
+52227558227. The deterministic fake-route regression in
+`scripts/route-gate-lifecycle.test.mjs` checks one continue per route for single
+and simultaneous held GETs, idle-before-unroute and idempotent dispose; it runs
+in `pnpm test:core`. This is E2E harness-only coverage: product assertions are
+unchanged and no Client/Service change is claimed.
+
 All twelve scenarios declare `retries: 0` (one serial file) and lease one worker-pool
 identity through `useCheckpointChatAttempt()`: `DirectTeardown` is registered before
 the first business side effect, the owner subject is bound after sign-in, every created

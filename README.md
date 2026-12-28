@@ -528,6 +528,22 @@ the worker dispatches the authorized full E2E. Client-owned mocked/synthetic-ima
 tests remain supplemental and are not deployed qualification. Old-writer drain/
 replacement is required before preview-bearing cards are minted.
 
+**Candidate preview-route gate lifecycle.** The held result-image and outcome-GET
+route gates in `tests/support/route-gates.ts` track every handler invocation.
+`dispose()` releases the gate, awaits all current handler invocations (including
+the single `route.continue()` of each held request) to settle, and only then calls
+`page.unroute()`; it is idempotent and its `finally` cleanup releases held routes
+on assertion failure. The route-controlled failure test's synthetic outcome
+route and the one-shot new-version route use the same tracked installer. This
+ordering matters for Playwright 1.62, whose `page.unroute()` auto-continues an
+in-flight route while the removed handler is current; unroute before handler
+settlement causes a second continue (`Route is already handled!`), the harness
+failure seen in candidate run 52227558227. The deterministic fake-route regression
+in `scripts/route-gate-lifecycle.test.mjs` checks one continue per route for
+single and simultaneous held GETs, idle-before-unroute and idempotent dispose; it
+runs in `pnpm test:core`. This is E2E harness-only coverage: product assertions
+are unchanged and no Client/Service change is claimed.
+
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
 platform's stability across the suite is now carried by the identity reads the run made — two,
