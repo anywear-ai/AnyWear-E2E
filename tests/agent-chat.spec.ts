@@ -1,8 +1,8 @@
 import { expect, login, test } from './support/fixtures.js';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
-import type { APIResponse, Locator, Page } from '@playwright/test';
-import { requireEnvironment } from './support/account.js';
+import type { APIResponse, Browser, Locator, Page, Route } from '@playwright/test';
+import { requireEnvironment, type TestAccount } from './support/account.js';
 import { CLIENT_VERSION_HEADER, CLIENT_VERSION_HEADERS } from './support/client-version.js';
 import {
   DirectTeardown,
@@ -122,10 +122,17 @@ const SCENE_SHORT_TIMEOUT_MS = 300_000;
 const SCENE_MEMORY_TIMEOUT_MS = 1_800_000;
 const SCENE_ACTION_TIMEOUT_MS = 2_400_000;
 const SCENE_UI_TIMEOUT_MS = 1_200_000;
+const SCENE_PREVIEW_TIMEOUT_MS = 3_600_000;
+const PREVIEW_VIEWPORTS = [
+  { width: 1024, height: 768, columns: 5 },
+  { width: 390, height: 844, columns: 3 },
+  { width: 320, height: 568, columns: 2 },
+] as const;
 
 interface WardrobeItem {
   id: string;
   name: string | null;
+  images: { imageId: string }[];
   category: string;
   taggingStatus: string;
   taggingStateVersion: number;
@@ -236,6 +243,7 @@ async function getGeneration(
 
 interface TaggedGarment {
   readonly id: string;
+  readonly imageId: string;
   readonly label: string;
   readonly name: string | null;
   readonly category: string | null;
@@ -273,8 +281,13 @@ async function uploadTaggedGarment(
     lastTaggingVersion = latestItem.taggingStateVersion;
     return latestItem.taggingStatus;
   }, { timeout: 600_000, intervals: [1_000, 2_000, 5_000] }).toBe('ready');
+  const imageId = latestItem?.images[0]?.imageId;
+  if (typeof imageId !== 'string' || imageId.length === 0 || latestItem?.images.length === 0) {
+    throw new Error(`Wardrobe item ${accepted.itemId} has no canonical uploaded image after tagging`);
+  }
   return {
     id: accepted.itemId,
+    imageId,
     label: wardrobeItemLabel(latestItem?.name, latestItem?.category),
     name: latestItem?.name ?? null,
     category: latestItem?.category ?? null,
@@ -293,6 +306,64 @@ async function saveOneOutfit(page: Page, serviceUrl: string, garment: TaggedGarm
   expect(outfit.wearableItems.map((item) => item.id)).toEqual([garment.id]);
   expect(outfit.generationCount).toBe(0);
   return outfit;
+}
+
+async function saveOutfit(
+  page: Page,
+  serviceUrl: string,
+  garments: readonly TaggedGarment[],
+): Promise<Outfit> {
+  if (garments.length === 0) throw new Error('Cannot save an empty outfit for preview qualification');
+  const response = await page.request.post(`${serviceUrl}/outfits`, {
+    headers: { ...serviceHeaders(), 'Content-Type': 'application/json' },
+    data: JSON.stringify({ wearable_item_ids: garments.map((garment) => garment.id) }),
+  });
+  expect([200, 201], 'POST /outfits creates or returns the saved outfit').toContain(response.status());
+  const accepted = await readServiceJson<Outfit>(response);
+  expect(accepted.id).toBeTruthy();
+  expect(accepted.generationCount).toBe(0);
+
+  // Preview uses the member order of the owner's GET /outfits response, not a
+  // sorted or client-invented order. Read that response back as the oracle.
+  const listResponse = await page.request.get(`${serviceUrl}/outfits`, { headers: serviceHeaders() });
+  expect(listResponse.status()).toBe(200);
+  const list = await readServiceJson<{ outfits: Outfit[] }>(listResponse);
+  const outfit = list.outfits.find((candidate) => candidate.id === accepted.id);
+  expect(outfit, 'the saved outfit is present in the owner GET /outfits response').toBeDefined();
+  if (outfit === undefined) throw new Error('Saved outfit disappeared from GET /outfits');
+  expect(outfit.wearableItems).toHaveLength(garments.length);
+  expect(
+    outfit.wearableItems.map((member) => member.id).sort(),
+    'the saved outfit contains exactly the selected garments',
+  ).toEqual(garments.map((garment) => garment.id).sort());
+  return outfit;
+}
+
+/** Set a distinct, realistic garment name before proposal so the frozen preview is attributable. */
+async function renameTaggedGarment(
+  page: Page,
+  serviceUrl: string,
+  garment: TaggedGarment,
+  name: string,
+): Promise<TaggedGarment> {
+  const response = await page.request.patch(`${serviceUrl}/wardrobe/items/${garment.id}`, {
+    headers: { ...serviceHeaders(), 'Content-Type': 'application/json' },
+    data: JSON.stringify({ name }),
+  });
+  expect(response.status(), 'PATCH /wardrobe/items/{id} updates the garment name').toBe(200);
+  const updated = await readServiceJson<{ name: string | null; category: string | null }>(response);
+  expect(updated.name).toBe(name);
+  return {
+    ...garment,
+    name: updated.name,
+    category: updated.category,
+    label: wardrobeItemLabel(updated.name, updated.category),
+  };
+}
+
+function tryOnItemsSentence(items: readonly TaggedGarment[]): string {
+  const names = items.map((item) => JSON.stringify(item.name ?? item.label)).join(', ');
+  return `Please try on these individual wardrobe items from my wardrobe, in this exact order: ${names}. Use the individual garment list, not a saved Outfit.`;
 }
 
 function messageInput(page: Page): Locator {
@@ -494,6 +565,779 @@ async function proposeTryOn(
   return { receipt: turn.receipt, part: found.part };
 }
 
+type PreviewItem = NonNullable<ActionPart['preview']>['items'][number];
+
+function previewAccessibleName(item: PreviewItem, index: number, total: number): string {
+  const name = item.name.trim() === '' ? 'Wardrobe item' : item.name;
+  return `Proposed garment ${index + 1} of ${total}: ${name}`;
+}
+
+function previewCaption(item: PreviewItem): string {
+  return item.name.trim() === '' ? 'Wardrobe item' : item.name;
+}
+
+function previewActionCard(page: Page, actionId: string): Locator {
+  return page.locator(`[data-slot="stylist-action-card"][data-action-id="${actionId}"]`);
+}
+
+function assertSignedImageSource(src: string | null, description: string): URL {
+  expect(src, `${description} must carry a transient src`).toBeTruthy();
+  let parsed: URL;
+  try {
+    parsed = new URL(src as string);
+  } catch {
+    throw new Error(`${description}: ${JSON.stringify(src)} is not an absolute URL`);
+  }
+  expect(parsed.protocol, `${description} must be https`).toBe('https:');
+  expect(parsed.username, `${description} must not embed credentials`).toBe('');
+  expect(parsed.password, `${description} must not embed credentials`).toBe('');
+  expect(parsed.hash, `${description} must not carry a fragment`).toBe('');
+  expect(parsed.search.length, `${description} must carry a signed query, not an object key`).toBeGreaterThan(1);
+  expect(
+    [...parsed.searchParams.values()].some((value) => value.length > 0),
+    `${description} must carry a nonempty signature/query value`,
+  ).toBe(true);
+  return parsed;
+}
+
+/**
+ * Direct owner-scoped POST /images/urls, used only as an oracle for the signed
+ * image URLs the real Client painted. This request is APIRequestContext traffic,
+ * not a browser request, so it is not counted in the browser preview fetch log.
+ */
+async function ownerImageRenditionPathnames(
+  page: Page,
+  serviceUrl: string,
+  imageIds: readonly string[],
+): Promise<Map<string, readonly string[]>> {
+  const response = await page.request.post(`${serviceUrl}/images/urls`, {
+    headers: { ...serviceHeaders(), 'Content-Type': 'application/json' },
+    data: JSON.stringify({ imageIds: [...new Set(imageIds)] }),
+  });
+  expect(response.status(), 'the existing owner-scoped image URL read succeeds').toBe(200);
+  const body = await readServiceJson<{
+    items?: { imageId?: unknown; status?: unknown; urls?: Record<string, unknown> }[];
+  }>(response);
+  const paths = new Map<string, readonly string[]>();
+  for (const item of body.items ?? []) {
+    if (typeof item.imageId !== 'string' || item.status !== 'ok' || typeof item.urls !== 'object' || item.urls === null) continue;
+    const renditions: string[] = [];
+    for (const name of ['thumb', 'display', 'original'] as const) {
+      const raw = item.urls[name];
+      if (typeof raw === 'string' && raw.length > 0) {
+        try {
+          renditions.push(new URL(raw).pathname);
+        } catch {
+          // A malformed oracle URL is not an allowed pathname.
+        }
+      }
+    }
+    if (renditions.length > 0) paths.set(item.imageId, renditions);
+  }
+  for (const imageId of new Set(imageIds)) {
+    expect(paths.get(imageId), `the owner image URL read must offer a signed rendition for ${imageId}`).toBeDefined();
+  }
+  return paths;
+}
+
+function trackBrowserImageUrlRequests(page: Page): string[][] {
+  const requests: string[][] = [];
+  page.on('request', (request) => {
+    if (request.method() !== 'POST' || new URL(request.url()).pathname !== '/images/urls') return;
+    try {
+      const body = request.postDataJSON() as { imageIds?: unknown };
+      if (Array.isArray(body.imageIds) && body.imageIds.every((id) => typeof id === 'string')) {
+        requests.push([...body.imageIds]);
+      }
+    } catch {
+      // A non-JSON or unreadable unrelated request is not a preview fetch.
+    }
+  });
+  return requests;
+}
+
+function previewImageUrlRequests(requests: readonly (readonly string[])[], imageIds: readonly string[]): readonly (readonly string[])[] {
+  const ids = new Set(imageIds);
+  return requests.filter((batch) => batch.length > 0 && batch.every((id) => ids.has(id)));
+}
+
+/**
+ * Prove the rendered strip for one accepted ActionPart: frozen item order and
+ * captions, ordinal accessible names, the actual uploaded signed image URLs
+ * (matched by origin-less pathname against a fresh owner POST /images/urls
+ * oracle, never by signature), and genuinely loaded raster `<img>` elements.
+ * No Client harness, synthetic SVG or mocked image is involved.
+ */
+async function expectExpandedRealPreview(
+  card: Locator,
+  part: ActionPart,
+  renditionPaths: ReadonlyMap<string, readonly string[]>,
+): Promise<readonly string[]> {
+  const preview = part.preview;
+  expect(preview, 'the accepted new nonlegacy vto.start card carries a preview').toBeDefined();
+  if (preview === undefined) throw new Error('Accepted try-on card has no preview');
+  const section = card.locator('[data-slot="stylist-proposed-garments"]');
+  const region = section.locator('[data-slot="stylist-proposed-garments-region"]');
+  const tiles = section.locator('[data-slot="stylist-proposed-garment-tile"]');
+  const total = preview.items.length;
+  const labels = preview.items.map((item, index) => previewAccessibleName(item, index, total));
+
+  await expect(section, 'the accepted card owns the Proposed garments section').toBeVisible();
+  await expect(section).toHaveAttribute('aria-label', 'Proposed garments');
+  await expect(
+    card.getByRole('region', { name: 'Proposed garments', exact: true }),
+    'the read-only preview is labelled as the named region',
+  ).toBeVisible();
+  await expect(region).toBeVisible();
+  await expect(region.getByRole('button'), 'the read-only expanded preview has no selection/edit/zoom/remove button').toHaveCount(0);
+  await expect(region.getByRole('link'), 'the read-only expanded preview has no clickable image control').toHaveCount(0);
+  await expect(region.locator('[data-slot*="selection"]'), 'no retired chooser/selection DOM is revived').toHaveCount(0);
+  await expect(tiles).toHaveCount(total);
+  expect(
+    await tiles.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label'))),
+    'tile order and accessible names follow the accepted frozen proposal order',
+  ).toEqual(labels);
+  expect(
+    (await section.locator('[data-slot="stylist-proposed-garment-caption"]').allTextContents()).map((text) => text.trim()),
+    'visible captions are the accepted frozen names in the same order',
+  ).toEqual(preview.items.map(previewCaption));
+
+  const renderedSources: string[] = [];
+  for (const [index, item] of preview.items.entries()) {
+    const tile = tiles.nth(index);
+    const image = section.getByRole('img', { name: labels[index], exact: true });
+    await expect(tile, 'the tile is a named group').toHaveAttribute('role', 'group');
+    await expect(tile).toHaveAttribute('aria-label', labels[index]);
+    await expect(tile).toHaveAttribute('data-item-id', item.item_id);
+    await expect(tile).toHaveAttribute('data-image-id', item.image_id);
+    await expect(image, 'the real signed image has the ordinal accessible name').toHaveCount(1);
+    await expect(image).toBeVisible();
+    await image.scrollIntoViewIfNeeded();
+    expect(await image.getAttribute('alt'), 'alt is derived from the frozen name and ordinal').toBe(labels[index]);
+    await expect(image).toHaveAttribute('loading', 'lazy');
+    await expect(image).toHaveAttribute('decoding', 'async');
+    await expect(image).toHaveAttribute('referrerpolicy', 'no-referrer');
+    await expect.poll(async () => await image.evaluate((node) => {
+      const img = node as HTMLImageElement;
+      return img.complete && img.naturalWidth > 0;
+    }), { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] }).toBe(true);
+    const style = await image.evaluate((node) => ({
+      fit: getComputedStyle(node).objectFit,
+      frame: getComputedStyle(node.parentElement as HTMLElement).aspectRatio,
+    }));
+    expect(style.fit, 'the preview image keeps the whole garment visible').toBe('contain');
+    expect(style.frame, 'the fixed 4:5 frame avoids layout shift').toBe('4 / 5');
+    const rawSrc = await image.getAttribute('src');
+    const src = assertSignedImageSource(rawSrc, `preview item ${index} image`);
+    const paths = renditionPaths.get(item.image_id);
+    expect(paths, `the owner image URL read has the frozen image_id ${item.image_id}`).toBeDefined();
+    expect(paths ?? [], 'the painted signed URL is a Service-signed rendition of the frozen image_id').toContain(src.pathname);
+    renderedSources.push(src.href);
+  }
+  return renderedSources;
+}
+
+async function expectPreviewLayout(
+  page: Page,
+  card: Locator,
+  itemCount: number,
+  expectedColumns: number,
+  viewport: { readonly width: number; readonly height: number },
+): Promise<void> {
+  const tiles = card.locator('[data-slot="stylist-proposed-garment-tile"]');
+  await expect(tiles).toHaveCount(itemCount);
+  const tops = await tiles.evaluateAll((nodes) => [...new Set(nodes.map((node) => (
+    Math.round(node.getBoundingClientRect().top)
+  )))]);
+  expect(tops, `${viewport.width}px preview wraps into ${Math.ceil(itemCount / expectedColumns)} row(s)`).toHaveLength(
+    Math.ceil(itemCount / expectedColumns),
+  );
+  const firstTop = Math.round((await tiles.first().boundingBox())?.y ?? Number.NaN);
+  expect(
+    await tiles.evaluateAll((nodes, top) => nodes.filter((node) => Math.round(node.getBoundingClientRect().top) === top).length, firstTop),
+    `${viewport.width}px preview has ${Math.min(itemCount, expectedColumns)} column(s)`,
+  ).toBe(Math.min(itemCount, expectedColumns));
+  const frame = await card.locator('[data-slot="stylist-proposed-garment-frame"]').first().boundingBox();
+  expect(frame, 'the first preview frame has a measurable bounding box').not.toBeNull();
+  if (frame !== null) expect(Math.abs(frame.width / frame.height - 0.8)).toBeLessThan(0.03);
+  const overflow = await page.evaluate(() => ({
+    documentWidth: document.documentElement.scrollWidth,
+    bodyWidth: document.body.scrollWidth,
+    viewportWidth: window.innerWidth,
+  }));
+  expect(overflow.documentWidth, 'the document has no horizontal overflow').toBeLessThanOrEqual(overflow.viewportWidth + 1);
+  expect(overflow.bodyWidth, 'the body has no horizontal overflow').toBeLessThanOrEqual(overflow.viewportWidth + 1);
+  expect(
+    await card.locator('[data-slot="stylist-proposed-garments"]').evaluate((node) => node.scrollWidth - node.clientWidth),
+    'the accepted preview strip itself has no horizontal overflow',
+  ).toBeLessThanOrEqual(1);
+}
+
+/**
+ * Acceptance requires the disclosure's target to exist in the DOM while
+ * collapsed (hidden appropriately) so aria-controls resolves; the region is
+ * still the same stable id when expanded again. Tiles must be out of the
+ * accessibility tree, not merely visually clipped.
+ */
+async function expectCollapsedPreview(
+  card: Locator,
+  part: ActionPart,
+  expectLiveAnnouncement = true,
+): Promise<Locator> {
+  const preview = part.preview;
+  if (preview === undefined) throw new Error('Accepted try-on card has no preview');
+  const section = card.locator('[data-slot="stylist-proposed-garments"]');
+  const region = section.locator('[data-slot="stylist-proposed-garments-region"]');
+  const disclosure = section.locator('[data-slot="stylist-proposed-garments-disclosure"]');
+  const total = preview.items.length;
+  await expect(disclosure, 'the loaded Complete result exposes one native disclosure').toBeVisible();
+  await expect(disclosure).toHaveText(`Show proposed garments (${total})`);
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+  const controls = await disclosure.getAttribute('aria-controls');
+  expect(controls, 'aria-controls names the stable disclosure target').toBeTruthy();
+  await expect(region, 'the aria-controls target remains in the DOM while collapsed').toHaveCount(1);
+  await expect(region, 'the collapsed target is hidden').toBeHidden();
+  await expect(region).toHaveAttribute('id', controls as string);
+  for (const [index, item] of preview.items.entries()) {
+    const label = previewAccessibleName(item, index, total);
+    await expect(card.getByRole('img', { name: label, exact: true }), 'collapsed tile image is out of the accessibility tree').toHaveCount(0);
+    await expect(card.getByRole('group', { name: label, exact: true }), 'collapsed tile is out of the accessibility tree').toHaveCount(0);
+  }
+  const status = section.locator('[data-slot="stylist-proposed-garments-status"]');
+  await expect(section.locator('[role="status"]'), 'one strip-level status live region').toHaveCount(1);
+  await expect(status).toHaveAttribute('aria-live', 'polite');
+  await expect(status).toHaveAttribute('aria-atomic', 'true');
+  await expect(status).toHaveText(expectLiveAnnouncement
+    ? 'Try-on result loaded. Proposed garments collapsed.'
+    : '');
+  return disclosure;
+}
+
+async function expectCollapsedAfterRealLoad(card: Locator, part: ActionPart): Promise<Locator> {
+  const image = card.locator('[data-slot="stylist-vto-result-image"]');
+  await expect(image, 'the reloaded Complete card paints the real result image').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+  await image.scrollIntoViewIfNeeded();
+  await expect.poll(async () => await image.evaluate((node) => {
+    const img = node as HTMLImageElement;
+    return img.complete && img.naturalWidth > 0;
+  }), { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] }).toBe(true);
+  assertSignedImageSource(await image.getAttribute('src'), 'the reloaded real result image');
+  return await expectCollapsedPreview(card, part, false);
+}
+
+async function expectDisclosureExpanded(card: Locator, part: ActionPart, disclosure: Locator): Promise<void> {
+  const preview = part.preview;
+  if (preview === undefined) throw new Error('Accepted try-on card has no preview');
+  const section = card.locator('[data-slot="stylist-proposed-garments"]');
+  const region = section.locator('[data-slot="stylist-proposed-garments-region"]');
+  await expect(disclosure).toHaveText(`Hide proposed garments (${preview.items.length})`);
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+  await expect(region).toBeVisible();
+  await expect(region).toHaveAttribute('id', (await disclosure.getAttribute('aria-controls')) as string);
+  await expect(section.getByRole('img')).toHaveCount(preview.items.length);
+  for (const [index, item] of preview.items.entries()) {
+    await expect(section.getByRole('img', {
+      name: previewAccessibleName(item, index, preview.items.length), exact: true,
+    })).toBeVisible();
+  }
+}
+
+function signedImageLeakTokens(sources: readonly string[]): readonly string[] {
+  const tokens = new Set<string>();
+  for (const source of sources) {
+    let url: URL;
+    try {
+      url = new URL(source);
+    } catch {
+      continue;
+    }
+    tokens.add(source);
+    tokens.add(url.pathname);
+    if (url.pathname.startsWith('/')) tokens.add(url.pathname.slice(1));
+    try {
+      tokens.add(decodeURIComponent(url.pathname));
+      if (decodeURIComponent(url.pathname).startsWith('/')) tokens.add(decodeURIComponent(url.pathname).slice(1));
+    } catch {
+      // Keep the raw pathname tokens only.
+    }
+    tokens.add(url.search);
+    for (const [name, value] of url.searchParams) {
+      if (name.toLowerCase().includes('signature') && value.length > 0) tokens.add(value);
+    }
+  }
+  return [...tokens].filter((token) => token.length > 0);
+}
+
+async function browserPersistentStorageDump(page: Page): Promise<string> {
+  return await page.evaluate(async () => {
+    const output: {
+      local: Record<string, string>;
+      session: Record<string, string>;
+      indexed: Record<string, unknown>;
+      cache: string[];
+    } = {
+      local: { ...localStorage },
+      session: { ...sessionStorage },
+      indexed: {},
+      cache: [],
+    };
+    const databases = typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
+    for (const info of databases) {
+      if (!info.name) continue;
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(info.name as string);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        const stores: Record<string, unknown[]> = {};
+        for (const storeName of Array.from(db.objectStoreNames)) {
+          const transaction = db.transaction(storeName, 'readonly');
+          const store = transaction.objectStore(storeName);
+          stores[storeName] = await new Promise<unknown[]>((resolve, reject) => {
+            const request = store.getAll();
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+        }
+        output.indexed[info.name] = stores;
+      } finally {
+        db.close();
+      }
+    }
+    if ('caches' in window) {
+      for (const name of await caches.keys()) {
+        const cache = await caches.open(name);
+        for (const request of await cache.keys()) {
+          output.cache.push(request.url);
+          const response = await cache.match(request);
+          if (response !== undefined) output.cache.push(await response.clone().text());
+        }
+      }
+    }
+    return JSON.stringify(output);
+  });
+}
+
+async function expectNoPreviewLeak(
+  page: Page,
+  card: Locator,
+  preview: NonNullable<ActionPart['preview']>,
+  renderedSources: readonly string[],
+): Promise<void> {
+  const idsAndImageIds = preview.items.flatMap((item) => [item.item_id, item.image_id]);
+  const urlTokens = signedImageLeakTokens(renderedSources);
+  const visibleText = await page.locator('body').innerText();
+  for (const token of [...idsAndImageIds, ...urlTokens]) {
+    expect(visibleText.includes(token), 'visible text never leaks a raw preview id, signed URL or object key').toBe(false);
+  }
+  const attrLeaks = await card.evaluate((root, input) => {
+    const leaks: string[] = [];
+    // data-item-id/data-image-id are the component's non-visible DOM test hooks;
+    // src is the one permitted transient signed capability. Every other
+    // attribute (including alt, aria-label, aria-controls and title) must stay
+    // free of raw ids, signed URLs and object keys.
+    const exempt = new Set(['src', 'data-item-id', 'data-image-id']);
+    for (const element of [root, ...Array.from(root.querySelectorAll('*'))]) {
+      for (const attribute of Array.from(element.attributes)) {
+        if (exempt.has(attribute.name)) continue;
+        if ([...input.ids, ...input.tokens].some((token) => attribute.value.includes(token))) {
+          leaks.push(`${element.tagName.toLowerCase()}[${attribute.name}]`);
+        }
+      }
+    }
+    return leaks;
+  }, { ids: idsAndImageIds, tokens: urlTokens });
+  expect(attrLeaks, 'non-visible data hooks are the only attributes carrying the accepted ids; src alone carries the signed URL').toEqual([]);
+  const storage = await browserPersistentStorageDump(page);
+  for (const token of urlTokens) {
+    expect(
+      storage.includes(token),
+      'localStorage/sessionStorage/IndexedDB/CacheStorage never persist a signed preview URL or object key',
+    ).toBe(false);
+  }
+}
+
+function outcomeDetailPattern(generationId: string): RegExp {
+  return new RegExp(`/vto/generations/${generationId}(?:\\?.*)?$`);
+}
+
+function trackOutcomeDetailRequests(page: Page, generationId: string): string[] {
+  const paths: string[] = [];
+  page.on('request', (request) => {
+    if (request.method() !== 'GET') return;
+    const url = new URL(request.url());
+    if (url.pathname === `/vto/generations/${generationId}`) paths.push(url.pathname);
+  });
+  return paths;
+}
+
+interface OutcomeReadGate {
+  readonly held: () => number;
+  readonly release: () => void;
+  readonly dispose: () => Promise<void>;
+}
+
+/** Hold matching generation-detail GETs before they reach Service, so reload/default pre-load UI can be observed. */
+async function holdOutcomeDetailReads(page: Page, generationIds: readonly string[]): Promise<OutcomeReadGate> {
+  const ids = new Set(generationIds);
+  const pattern = /\/vto\/generations\/[0-9a-f-]{36}(?:\?.*)?$/;
+  let releaseAll!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseAll = resolve; });
+  let held = 0;
+  const handler = async (route: Route): Promise<void> => {
+    if (route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    const id = new URL(route.request().url()).pathname.split('/').pop() ?? '';
+    if (!ids.has(id)) {
+      await route.continue();
+      return;
+    }
+    held += 1;
+    await gate;
+    await route.continue();
+  };
+  await page.route(pattern, handler);
+  return {
+    held: () => held,
+    release: () => releaseAll(),
+    dispose: async () => { await page.unroute(pattern, handler); },
+  };
+}
+
+interface ResultImageGate {
+  readonly heldUrl: () => string | null;
+  readonly release: () => void;
+  readonly dispose: () => Promise<void>;
+}
+
+/** Hold the first real result-image GET (the actual bytes) so collapse-before-load is distinguishable. */
+async function holdNextResultImage(page: Page): Promise<ResultImageGate> {
+  const pattern = /\/outfit-generations\//;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let heldUrl: string | null = null;
+  let holding = true;
+  const handler = async (route: Route): Promise<void> => {
+    if (holding) {
+      holding = false;
+      heldUrl = route.request().url();
+      await gate;
+    }
+    await route.continue();
+  };
+  await page.route(pattern, handler);
+  return {
+    heldUrl: () => heldUrl,
+    release,
+    dispose: async () => { await page.unroute(pattern, handler); },
+  };
+}
+
+/**
+ * Route-only renewal simulation for the new-result reset: fetch the real
+ * Service outcome, bump only its version, and fulfill the response with CORS
+ * headers preserved. The actual signed result URL and the real generation
+ * remain in use; this is not a synthetic result image.
+ */
+async function bumpNextOutcomeVersion(page: Page, generationId: string): Promise<void> {
+  const pattern = outcomeDetailPattern(generationId);
+  let handled = false;
+  const handler = async (route: Route): Promise<void> => {
+    if (route.request().method() !== 'GET' || handled) {
+      await route.continue();
+      return;
+    }
+    const fetched = await route.fetch();
+    const raw = await fetched.json() as Record<string, unknown>;
+    expect(typeof raw.state_version, 'the live outcome has a state_version to bump').toBe('number');
+    raw.state_version = (raw.state_version as number) + 1;
+    await route.fulfill({ response: fetched, json: raw });
+    handled = true;
+  };
+  await page.route(pattern, handler);
+  try {
+    const deadline = Date.now() + AGENT_CARD_WAIT_MS;
+    while (!handled && Date.now() < deadline) {
+      await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+      await page.waitForTimeout(250);
+    }
+    expect(handled, 'a focus re-read reaches the one-shot new-version route').toBe(true);
+  } finally {
+    await page.unroute(pattern, handler);
+  }
+}
+
+async function readCompletedGenerationResponse(
+  page: Page,
+  serviceUrl: string,
+  headers: Record<string, string>,
+  generationId: string,
+): Promise<Record<string, unknown>> {
+  let latest: Record<string, unknown> | undefined;
+  await expect.poll(async () => {
+    const response = await page.request.get(`${serviceUrl}/vto/generations/${generationId}`, { headers });
+    if (response.status() !== 200) return `HTTP ${response.status()}`;
+    latest = await readServiceJson<Record<string, unknown>>(response);
+    return latest.status;
+  }, { timeout: AGENT_WORKER_WAIT_MS, intervals: [1_000, 2_000, 5_000] }).toBe('Complete');
+  if (latest === undefined) throw new Error('The live VTO generation never returned a Complete body');
+  return latest;
+}
+
+async function proposeTryOnInBrowser(
+  page: Page,
+  prompt: string,
+  description: string,
+): Promise<{ readonly receipt: AdmissionReceipt; readonly part: ActionPart }> {
+  const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+  const sent = await sendBrowserMessage(page, agentOriginOf(serviceUrl), prompt, description);
+  const reply = await waitForReplyTerminal(page.request, serviceUrl, bearerHeaders(), sent.receipt.reply_id, {
+    timeout: AGENT_REPLY_WAIT_MS,
+    description: `${description}: the Client-admitted reply must settle`,
+  });
+  expect(reply.message.status, 'the try-on reply settles before its action card is accepted').toBe('complete');
+  const found = await waitForActionPart(
+    page.request, serviceUrl, bearerHeaders(), sent.receipt.conversation_id, sent.receipt.assistant_message_id,
+    { timeout: AGENT_REPLY_WAIT_MS, description: `${description}: an accepted action card is committed` },
+  );
+  expect(found.part.kind, 'the accepted proposal is vto.start').toBe('vto.start');
+  expect(found.part.state, 'a fresh accepted card is open').toBe('open');
+  expect(found.part.effect_id, 'an open VTO card has no Service effect yet').toBeNull();
+  expect(found.part.preview, 'the accepted card carries the real optional preview').toBeDefined();
+  return { receipt: sent.receipt, part: found.part };
+}
+
+async function clickPreviewAllow(
+  page: Page,
+  agentOrigin: string,
+  serviceOrigin: string,
+  conversationId: string,
+  actionId: string,
+  card: Locator,
+): Promise<{ readonly generationId: string; readonly serviceBody: Record<string, unknown> }> {
+  const allowResponseWait = page.waitForResponse((response) => {
+    if (response.request().method() !== 'POST') return false;
+    const url = new URL(response.url());
+    return url.origin === agentOrigin
+      && url.pathname === `/chat/threads/${conversationId}/actions/${actionId}/allow`;
+  }, { timeout: AGENT_CARD_WAIT_MS });
+  const serviceResponseWait = page.waitForResponse((response) => {
+    if (response.request().method() !== 'POST') return false;
+    const url = new URL(response.url());
+    return url.origin === serviceOrigin && url.pathname === '/vto/generations';
+  }, { timeout: AGENT_CARD_WAIT_MS });
+
+  await card.getByRole('button', { name: 'Allow', exact: true }).click();
+  const allowResponse = await allowResponseWait;
+  expect(allowResponse.status(), 'the rendered Allow records allow_intent on the Agent').toBe(200);
+  const receipt = parseAllowCardReceipt(await allowResponse.json(), 'the browser Allow receipt');
+  expect(receipt.action_id).toBe(actionId);
+  expect(receipt.conversation_id).toBe(conversationId);
+  expect(receipt.state).toBe('allow_intent');
+  expect(receipt.service_request.path).toBe('/vto/generations');
+
+  const serviceResponse = await serviceResponseWait;
+  expect(serviceResponse.status(), 'the Client calls the existing Service endpoint directly').toBe(202);
+  const serviceRequest = serviceResponse.request();
+  expect(new URL(serviceRequest.url()).pathname, 'the Client uses the frozen Service path').toBe('/vto/generations');
+  expect(serviceRequest.postDataJSON(), 'the Client sends the exact frozen Service body').toEqual(receipt.service_request.body);
+  const serviceBody = await readServiceJson<Record<string, unknown>>(serviceResponse);
+  expect(typeof serviceBody.generation_id, 'the existing Service endpoint returns the generation id').toBe('string');
+  const generationId = serviceBody.generation_id as string;
+  captured.push({ kind: 'outfit_generation', id: generationId });
+  return { generationId, serviceBody };
+}
+
+interface CertifiedRealPreview {
+  readonly generationId: string;
+  readonly serviceBody: Record<string, unknown>;
+  readonly outcome: Locator;
+  readonly outcomeRequests: string[];
+  readonly disclosure: Locator;
+  readonly resultSrc: string;
+  readonly previewRequestCount: number;
+}
+
+/**
+ * Drive one freshly accepted preview card through the real Allow click and real
+ * Service generation: Pending/Processing keeps originals expanded, the real
+ * Complete image is held at the network boundary to prove collapse happens only
+ * after the browser loaded it, then default collapse exposes the disclosure.
+ * Every wait is a convergence bound, not a latency claim.
+ */
+async function certifyRealPreviewAfterAllow(
+  page: Page,
+  card: Locator,
+  part: ActionPart,
+  conversationId: string,
+  actionId: string,
+  agentOrigin: string,
+  serviceOrigin: string,
+  previewRequests: readonly (readonly string[])[],
+): Promise<CertifiedRealPreview> {
+  const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+  const previewRequestCount = previewRequests.length;
+  const resultImageGate = await holdNextResultImage(page);
+  const allowed = await clickPreviewAllow(page, agentOrigin, serviceOrigin, conversationId, actionId, card);
+  const outcome = card.locator('[data-slot="stylist-vto-outcome"]');
+  const outcomeRequests = trackOutcomeDetailRequests(page, allowed.generationId);
+
+  await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+  await expect(outcome, 'the submitted VTO card carries the read-time outcome projection').toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+  const liveGeneration = await getGeneration(page, serviceUrl, serviceHeaders(), allowed.generationId);
+  expect(['Pending', 'Processing'], 'the real generation is still in flight immediately after Service accepts it').toContain(liveGeneration.status);
+  await expect.poll(async () => await outcome.getAttribute('data-phase'), {
+    timeout: AGENT_WORKER_WAIT_MS, intervals: [200, 500, 1_000],
+  }).toMatch(/^(pending|processing)$/);
+  await expect(card.locator('[data-slot="stylist-proposed-garments-region"]'), 'originals stay expanded while the real generation is pending/processing').toBeVisible();
+  await expect(card.getByRole('button', { name: /proposed garments/i }), 'no disclosure exists before a loaded Complete result').toHaveCount(0);
+  expect(previewRequests.length, 'pending/processing does not re-sign valid cached previews').toBe(previewRequestCount);
+
+  const resultImage = card.locator('[data-slot="stylist-vto-result-image"]');
+  await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_WORKER_WAIT_MS });
+  await expect(resultImage, 'Complete paints the result <img> inside the same card').toHaveCount(1);
+  await resultImage.scrollIntoViewIfNeeded();
+  await expect.poll(() => resultImageGate.heldUrl(), {
+    timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000],
+  }).not.toBeNull();
+  expect(
+    await resultImage.evaluate((node) => {
+      const image = node as HTMLImageElement;
+      return image.complete && image.naturalWidth > 0;
+    }),
+    'the Complete outcome alone must not count as a loaded result while its real bytes are still held',
+  ).toBe(false);
+  await expect(card.locator('[data-slot="stylist-proposed-garments-region"]'), 'Complete-before-load still keeps originals expanded').toBeVisible();
+  await expect(card.getByRole('button', { name: /proposed garments/i }), 'no collapse control before the result actually loads').toHaveCount(0);
+
+  resultImageGate.release();
+  await resultImageGate.dispose();
+  await expect.poll(async () => await resultImage.evaluate((node) => {
+    const image = node as HTMLImageElement;
+    return image.complete && image.naturalWidth > 0;
+  }), { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] }).toBe(true);
+  const disclosure = await expectCollapsedPreview(card, part);
+  const resultSrc = await resultImage.getAttribute('src');
+  assertSignedImageSource(resultSrc, 'the real Complete result image');
+  expect(await resultImage.getAttribute('data-image-id'), 'the result image carries its stable Service image id').toBeTruthy();
+  expect(await card.innerText(), 'the completed card shows no refund badge or claim').not.toMatch(/\brefund/i);
+  expect(previewRequests.length, 'after default collapse no hidden preview image is signed again').toBe(previewRequestCount);
+  return {
+    generationId: allowed.generationId,
+    serviceBody: allowed.serviceBody,
+    outcome,
+    outcomeRequests,
+    disclosure,
+    resultSrc: resultSrc as string,
+    previewRequestCount,
+  };
+}
+
+/**
+ * Manual disclosure/keyboard, same-result refresh and new-version reset on a
+ * card whose real result has already loaded and collapsed.
+ */
+async function qualifyPreviewDisclosureAndReset(
+  page: Page,
+  card: Locator,
+  part: ActionPart,
+  outcomeRequests: readonly string[],
+  previewRequests: readonly (readonly string[])[],
+  generationId: string,
+): Promise<Locator> {
+  const preview = part.preview;
+  if (preview === undefined) throw new Error('Accepted try-on card has no preview');
+  const disclosure = card.locator('[data-slot="stylist-proposed-garments-disclosure"]');
+  await expect(disclosure).toBeVisible();
+  await expect(disclosure).toHaveText(`Show proposed garments (${preview.items.length})`);
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+  const countAtCollapse = previewRequests.length;
+
+  const collapsedReads = outcomeRequests.length;
+  await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+  await expect.poll(() => outcomeRequests.length, {
+    timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000],
+  }).toBeGreaterThan(collapsedReads);
+  await page.waitForTimeout(250);
+  expect(previewRequests.length, 'a default-collapsed card does not sign its hidden tiles on outcome refresh').toBe(countAtCollapse);
+
+  await disclosure.focus();
+  await expect(disclosure).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expectDisclosureExpanded(card, part, disclosure);
+  await expect(disclosure, 'keyboard expansion retains focus').toBeFocused();
+  expect(previewRequests.length, 'manual Show uses the still-valid in-memory preview URLs').toBe(countAtCollapse);
+
+  // A same-logical-result refresh re-reads fresh signed URLs. It must not reset
+  // manual expansion or sign preview images again.
+  const manualReads = outcomeRequests.length;
+  await page.waitForTimeout(1_100);
+  await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+  await expect.poll(() => outcomeRequests.length, {
+    timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000],
+  }).toBeGreaterThan(manualReads);
+  await expect(disclosure).toHaveText(`Hide proposed garments (${preview.items.length})`);
+  await expect(card.locator('[data-slot="stylist-proposed-garments-region"]')).toBeVisible();
+  expect(previewRequests.length, 'same-result renewal never re-signs a valid manually expanded preview').toBe(countAtCollapse);
+
+  // A newer result version/image identity is a new logical result: the former
+  // manual expansion must reset to the default collapsed state.
+  await bumpNextOutcomeVersion(page, generationId);
+  const resetDisclosure = await expectCollapsedPreview(card, part);
+  expect(previewRequests.length, 'new-result reset stays collapsed without hidden preview signing').toBe(countAtCollapse);
+  return resetDisclosure;
+}
+
+async function expectPreviewMobileAndDesktop(
+  page: Page,
+  card: Locator,
+  part: ActionPart,
+  renditionPaths: ReadonlyMap<string, readonly string[]>,
+  requestLog: readonly (readonly string[])[],
+  viewports: readonly { readonly width: number; readonly height: number; readonly columns: number }[],
+  singleBatch = true,
+): Promise<void> {
+  const items = part.preview?.items ?? [];
+  const expectedBatch = [...new Set(items.map((item) => item.image_id))];
+  for (const viewport of viewports) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    const before = requestLog.length;
+    await reloadAndOpenStylist(page);
+    await expect(card).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+    await expect(card.locator('[data-slot="stylist-proposed-garments-region"]')).toBeVisible();
+    await expectExpandedRealPreview(card, part, renditionPaths);
+    await expectPreviewLayout(page, card, items.length, viewport.columns, viewport);
+    const batches = previewImageUrlRequests(requestLog.slice(before), expectedBatch);
+    if (singleBatch) {
+      expect(batches, `reload at ${viewport.width}px signs one group-level preview batch`).toEqual([expectedBatch]);
+    } else {
+      expect(batches.length, `reload at ${viewport.width}px resolves the second card's preview images`).toBeGreaterThan(0);
+    }
+  }
+}
+
+/** A fresh browser context/device: separate storage and JS memory, signed in as the same owner. */
+async function openFreshDevicePage(browser: Browser, workerAccount: TestAccount): Promise<{
+  readonly page: Page;
+  readonly close: () => Promise<void>;
+}> {
+  const context = await browser.newContext({
+    baseURL: requireEnvironment('E2E_CLIENT_URL'),
+    viewport: { width: 1024, height: 768 },
+  });
+  try {
+    const freshPage = await context.newPage();
+    await login(freshPage, workerAccount);
+    return { page: freshPage, close: async () => { await context.close(); } };
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
 /**
  * Best-effort capture of every Service effect this account now holds, so a red
  * assertion after a dispatch still lets teardown delete its generation/outfit.
@@ -643,6 +1487,10 @@ const ATTEMPT_SCOPES = new Map([
     'checkpoint-chat.spec.ts::client-runtime-reload-phone'],
   ['clicks the rendered Allow card, sends the frozen direct Service request with the current bearer and never resends on reload',
     'checkpoint-chat.spec.ts::client-ui-allow-direct-service'],
+  ['shows real outfit and garment-list previews and collapses them only after the loaded result',
+    'checkpoint-chat.spec.ts::client-garment-preview-success'],
+  ['keeps garment previews expanded for route-controlled outcome failures, unavailable states and a broken result image',
+    'checkpoint-chat.spec.ts::client-garment-preview-outcome-failures'],
 ]);
 
 let teardown: DirectTeardown | undefined;
@@ -1984,6 +2832,496 @@ test.describe('Checkpoint memory Client Allow qualification @regression @full-st
     await expect.poll(outcomeReadCount, { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] })
       .toBeGreaterThan(readsBeforeFocus);
     expect(serviceAllowPosts, 'focus re-reads the outcome only, never posts Allow again').toBe(1);
+    productResult = 'passed';
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 11. #563 garment preview: real UI/DOM, frozen order, images, lifecycle, a11y,
+//     responsive layout, reload/new page/new device and signed-URL persistence.
+//     Candidate-only; these scenarios execute only on the authorized full E2E.
+// ---------------------------------------------------------------------------------------------
+
+test.describe('Checkpoint memory garment preview qualification @regression @full-stack', () => {
+  useCheckpointChatAttempt();
+
+  test('shows real outfit and garment-list previews and collapses them only after the loaded result', async ({ page, browser, workerAccount }) => {
+    test.setTimeout(SCENE_PREVIEW_TIMEOUT_MS);
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const serviceOrigin = serviceOriginOf(serviceUrl);
+    const headers = serviceHeaders();
+    const serviceJson = serviceJsonFor(serviceUrl);
+
+    const garmentNames = [
+      'Navy linen jacket',
+      'Ivory cotton shirt',
+      'Olive pleated trousers',
+      'Camel wool coat',
+      'Long sleeve charcoal merino turtleneck with a deliberately long descriptive garment name that wraps cleanly without overflowing the phone preview',
+    ];
+    const garments: TaggedGarment[] = [];
+    for (const name of garmentNames) {
+      let garment = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+      captured.push({ kind: 'wardrobe_item', id: garment.id });
+      garment = await renameTaggedGarment(page, serviceUrl, garment, name);
+      garments.push(garment);
+    }
+    expect(new Set(garments.map((garment) => garment.imageId)).size, 'five garments have five real uploaded images').toBe(5);
+    const garmentById = new Map(garments.map((garment) => [garment.id, garment]));
+
+    const outfit = await saveOutfit(page, serviceUrl, garments);
+    captured.push({ kind: 'outfit', id: outfit.id });
+    const requestedList = [garments[3], garments[0], garments[4], garments[1], garments[2]];
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    const baselineGenerations = (await listGenerations(page, serviceUrl, headers)).total;
+    const previewRequests = trackBrowserImageUrlRequests(page);
+
+    await openStylist(page);
+    const outfitProposal = await proposeTryOnInBrowser(
+      page, tryOnOutfitSentence(outfit), 'the real outfit preview proposal',
+    );
+    const outfitPart = outfitProposal.part;
+    expectAcceptedOutfitPreview(outfitPart, outfit);
+    const outfitPreview = outfitPart.preview;
+    if (outfitPreview === undefined) throw new Error('The real outfit proposal carries no accepted preview');
+    expect(
+      outfitPreview.items.map((item) => ({ item_id: item.item_id, image_id: item.image_id })),
+      'outfit preview uses real response member order and each primary-else-first uploaded image',
+    ).toEqual(outfit.wearableItems.map((member) => {
+      const garment = garmentById.get(member.id);
+      if (garment === undefined) throw new Error(`Outfit member ${member.id} is not one of the uploaded garments`);
+      return { item_id: garment.id, image_id: garment.imageId };
+    }));
+    const outfitActionId = outfitPart.action_id;
+    const conversationId = outfitProposal.receipt.conversation_id;
+    const outfitCard = previewActionCard(page, outfitActionId);
+    const outfitRenditionPaths = await ownerImageRenditionPathnames(
+      page, serviceUrl, outfitPreview.items.map((item) => item.image_id),
+    );
+    const outfitImageIds = [...new Set(outfitPreview.items.map((item) => item.image_id))];
+    expect(outfitImageIds, 'the outfit preview has five distinct real uploaded images').toHaveLength(5);
+
+    await expectPreviewMobileAndDesktop(
+      page, outfitCard, outfitPart, outfitRenditionPaths, previewRequests, PREVIEW_VIEWPORTS,
+    );
+    await page.setViewportSize({ width: 1024, height: 768 });
+    const beforeDesktopReload = previewRequests.length;
+    await reloadAndOpenStylist(page);
+    await expect(outfitCard).toHaveAttribute('data-action-state', 'open', { timeout: AGENT_CARD_WAIT_MS });
+    const outfitSources = await expectExpandedRealPreview(outfitCard, outfitPart, outfitRenditionPaths);
+    expect(
+      previewImageUrlRequests(previewRequests.slice(beforeDesktopReload), outfitImageIds),
+      'the expanded five-entry card makes one owner-scoped preview URL batch per mount',
+    ).toEqual([outfitImageIds]);
+    await expectNoPreviewLeak(page, outfitCard, outfitPreview, outfitSources);
+    expect(await outfitCard.innerText(), 'the read-only preview never revives a chooser/Change selection').not.toMatch(
+      /change selection|selection control/i,
+    );
+    const previewCountBeforeAllow = previewRequests.length;
+    await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+    await page.waitForTimeout(250);
+    expect(previewRequests.length, 'focus reuses valid unexpired preview URLs while the card is expanded').toBe(previewCountBeforeAllow);
+
+    const outfitCertified = await certifyRealPreviewAfterAllow(
+      page, outfitCard, outfitPart, conversationId, outfitActionId, agentOrigin, serviceOrigin, previewRequests,
+    );
+    expect(outfitCertified.serviceBody.outfit_id, 'the frozen Service body is still the saved outfit selector').toBe(outfit.id);
+    await expectNoPreviewLeak(page, outfitCard, outfitPreview, [...outfitSources, outfitCertified.resultSrc]);
+    await qualifyPreviewDisclosureAndReset(
+      page, outfitCard, outfitPart, outfitCertified.outcomeRequests, previewRequests, outfitCertified.generationId,
+    );
+
+    // Second real proposal in the same accepted conversation: explicit garment
+    // list in a different requested order from the saved outfit.
+    const previewBeforeList = previewRequests.length;
+    const listProposal = await proposeTryOnInBrowser(
+      page, tryOnItemsSentence(requestedList), 'the real garment-list preview proposal',
+    );
+    expect(listProposal.receipt.conversation_id, 'both proposal forms live in the same real conversation').toBe(conversationId);
+    const listPart = listProposal.part;
+    const listPreview = listPart.preview;
+    if (listPreview === undefined) throw new Error('The real garment-list proposal carries no accepted preview');
+    expect(listPreview.items.map((item) => item.item_id), 'explicit garment-list preview preserves requested order').toEqual(
+      requestedList.map((garment) => garment.id),
+    );
+    expect(
+      listPreview.items.map((item) => ({ item_id: item.item_id, image_id: item.image_id })),
+      'explicit garment-list preview uses the requested items and their real images',
+    ).toEqual(requestedList.map((garment) => ({ item_id: garment.id, image_id: garment.imageId })));
+    const listActionId = listPart.action_id;
+    const listCard = previewActionCard(page, listActionId);
+    await expect(listCard).toHaveAttribute('data-action-state', 'open', { timeout: AGENT_CARD_WAIT_MS });
+    const listRenditionPaths = await ownerImageRenditionPathnames(
+      page, serviceUrl, listPreview.items.map((item) => item.image_id),
+    );
+    const listImageIds = [...new Set(listPreview.items.map((item) => item.image_id))];
+    expect(listImageIds, 'the garment-list preview has five distinct real uploaded images').toHaveLength(5);
+    await expectExpandedRealPreview(listCard, listPart, listRenditionPaths);
+    expect(
+      previewImageUrlRequests(previewRequests.slice(previewBeforeList), listImageIds).length,
+      'the new visible garment-list card resolves its five preview images in at least one batch',
+    ).toBeGreaterThan(0);
+
+    await expectPreviewMobileAndDesktop(
+      page, listCard, listPart, listRenditionPaths, previewRequests, PREVIEW_VIEWPORTS, false,
+    );
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await reloadAndOpenStylist(page);
+    await expect(listCard).toHaveAttribute('data-action-state', 'open', { timeout: AGENT_CARD_WAIT_MS });
+    const listSources = await expectExpandedRealPreview(listCard, listPart, listRenditionPaths);
+
+    const listCertified = await certifyRealPreviewAfterAllow(
+      page, listCard, listPart, conversationId, listActionId, agentOrigin, serviceOrigin, previewRequests,
+    );
+    expect(
+      listCertified.serviceBody.wearable_item_ids,
+      'the frozen Service body is the requested distinct garment list in the accepted order',
+    ).toEqual(requestedList.map((garment) => garment.id));
+    expect(listCertified.serviceBody.outfit_id, 'the explicit garment-list path never becomes an outfit selector').toBeUndefined();
+    await expectNoPreviewLeak(page, listCard, listPreview, [...listSources, listCertified.resultSrc]);
+    await qualifyPreviewDisclosureAndReset(
+      page, listCard, listPart, listCertified.outcomeRequests, previewRequests, listCertified.generationId,
+    );
+    expect((await listGenerations(page, serviceUrl, headers)).total, 'two real Allow clicks create exactly two generations').toBe(
+      baselineGenerations + 2,
+    );
+    expect(await dailyCredits(page, serviceUrl, headers), 'two real Allow clicks spend exactly two credits').toBe(baselineCredits - 2);
+
+    const bothGenerations = [outfitCertified.generationId, listCertified.generationId];
+
+    // Reload: while the outcome GETs are held, both cards show their real
+    // originals; only after the real Complete result images load do they default
+    // to collapsed. This also proves manual state was not persisted.
+    const reloadGate = await holdOutcomeDetailReads(page, bothGenerations);
+    const previewBeforeReload = previewRequests.length;
+    try {
+      await reloadAndOpenStylist(page);
+      await expect(outfitCard).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+      await expect(listCard).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+      await expect.poll(() => reloadGate.held(), {
+        timeout: AGENT_CARD_WAIT_MS, intervals: [100, 250, 500],
+      }).toBeGreaterThanOrEqual(2);
+      await expect(outfitCard.locator('[data-slot="stylist-vto-outcome"]'), 'reload starts from the unresolved read before Complete').toHaveAttribute('data-phase', 'loading');
+      await expect(listCard.locator('[data-slot="stylist-vto-outcome"]'), 'reload starts from the unresolved read before Complete').toHaveAttribute('data-phase', 'loading');
+      const reloadOutfitSources = await expectExpandedRealPreview(outfitCard, outfitPart, outfitRenditionPaths);
+      const reloadListSources = await expectExpandedRealPreview(listCard, listPart, listRenditionPaths);
+      const reloadBatches = previewImageUrlRequests(previewRequests.slice(previewBeforeReload), outfitImageIds);
+      expect(reloadBatches.length, 'both reloaded expanded previews resolve once before their results settle').toBe(2);
+      for (const batch of reloadBatches) {
+        expect([...batch].sort(), 'the reload preview batch contains the same five frozen image ids').toEqual([...outfitImageIds].sort());
+      }
+      await expect(outfitCard.getByRole('button', { name: /proposed garments/i })).toHaveCount(0);
+      await expect(listCard.getByRole('button', { name: /proposed garments/i })).toHaveCount(0);
+      reloadGate.release();
+      await reloadGate.dispose();
+      await expectCollapsedAfterRealLoad(outfitCard, outfitPart);
+      await expectCollapsedAfterRealLoad(listCard, listPart);
+      const reloadOutfitResultSrc = await outfitCard.locator('[data-slot="stylist-vto-result-image"]').getAttribute('src');
+      const reloadListResultSrc = await listCard.locator('[data-slot="stylist-vto-result-image"]').getAttribute('src');
+      assertSignedImageSource(reloadOutfitResultSrc, 'the reloaded outfit result image');
+      assertSignedImageSource(reloadListResultSrc, 'the reloaded list result image');
+      await expectNoPreviewLeak(page, outfitCard, outfitPreview, [...reloadOutfitSources, reloadOutfitResultSrc as string]);
+      await expectNoPreviewLeak(page, listCard, listPreview, [...reloadListSources, reloadListResultSrc as string]);
+      const afterReloadPreviewCount = previewRequests.length;
+      await page.waitForTimeout(300);
+      expect(previewRequests.length, 'the reloaded default-collapsed cards do not sign previews again').toBe(afterReloadPreviewCount);
+    } finally {
+      reloadGate.release();
+      await reloadGate.dispose();
+    }
+
+    // A new page in the same browser context has fresh JS memory but the same
+    // persisted conversation selection. Both real previews resolve while their
+    // outcomes are held; both collapse only after their result images load.
+    const secondPage = await page.context().newPage();
+    try {
+      await secondPage.setViewportSize({ width: 1024, height: 768 });
+      const secondGate = await holdOutcomeDetailReads(secondPage, bothGenerations);
+      const secondPreviewRequests = trackBrowserImageUrlRequests(secondPage);
+      try {
+        await secondPage.goto('/wardrobe');
+        await openStylist(secondPage);
+        const secondOutfitCard = previewActionCard(secondPage, outfitActionId);
+        const secondListCard = previewActionCard(secondPage, listActionId);
+        await expect(secondOutfitCard).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+        await expect(secondListCard).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+        await expect.poll(() => secondGate.held(), {
+          timeout: AGENT_CARD_WAIT_MS, intervals: [100, 250, 500],
+        }).toBeGreaterThanOrEqual(2);
+        await expect(secondOutfitCard.locator('[data-slot="stylist-vto-outcome"]')).toHaveAttribute('data-phase', 'loading');
+        await expect(secondListCard.locator('[data-slot="stylist-vto-outcome"]')).toHaveAttribute('data-phase', 'loading');
+        const secondOutfitSources = await expectExpandedRealPreview(secondOutfitCard, outfitPart, outfitRenditionPaths);
+        const secondListSources = await expectExpandedRealPreview(secondListCard, listPart, listRenditionPaths);
+        expect(previewImageUrlRequests(secondPreviewRequests, outfitImageIds).length).toBeGreaterThanOrEqual(2);
+        secondGate.release();
+        await secondGate.dispose();
+        await expectCollapsedAfterRealLoad(secondOutfitCard, outfitPart);
+        await expectCollapsedAfterRealLoad(secondListCard, listPart);
+        const secondOutfitResultSrc = await secondOutfitCard.locator('[data-slot="stylist-vto-result-image"]').getAttribute('src');
+        const secondListResultSrc = await secondListCard.locator('[data-slot="stylist-vto-result-image"]').getAttribute('src');
+        await expectNoPreviewLeak(secondPage, secondOutfitCard, outfitPreview, [...secondOutfitSources, secondOutfitResultSrc as string]);
+        await expectNoPreviewLeak(secondPage, secondListCard, listPreview, [...secondListSources, secondListResultSrc as string]);
+      } finally {
+        secondGate.release();
+        await secondGate.dispose();
+      }
+    } finally {
+      await secondPage.close();
+    }
+
+    // New device: a fresh BrowserContext with no shared localStorage/IndexedDB/
+    // cache, logs in again as the same owner and restores the single real
+    // conversation from Agent history. No Client fixture or synthetic asset.
+    const freshDevice = await openFreshDevicePage(browser, workerAccount);
+    try {
+      const freshPage = freshDevice.page;
+      const freshGate = await holdOutcomeDetailReads(freshPage, bothGenerations);
+      try {
+        await openStylist(freshPage);
+        const freshOutfitCard = previewActionCard(freshPage, outfitActionId);
+        const freshListCard = previewActionCard(freshPage, listActionId);
+        await expect(freshOutfitCard).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+        await expect(freshListCard).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+        await expect.poll(() => freshGate.held(), {
+          timeout: AGENT_CARD_WAIT_MS, intervals: [100, 250, 500],
+        }).toBeGreaterThanOrEqual(2);
+        await expect(freshOutfitCard.locator('[data-slot="stylist-vto-outcome"]')).toHaveAttribute('data-phase', 'loading');
+        await expect(freshListCard.locator('[data-slot="stylist-vto-outcome"]')).toHaveAttribute('data-phase', 'loading');
+        const freshOutfitSources = await expectExpandedRealPreview(freshOutfitCard, outfitPart, outfitRenditionPaths);
+        const freshListSources = await expectExpandedRealPreview(freshListCard, listPart, listRenditionPaths);
+        freshGate.release();
+        await freshGate.dispose();
+        await expectCollapsedAfterRealLoad(freshOutfitCard, outfitPart);
+        await expectCollapsedAfterRealLoad(freshListCard, listPart);
+        const freshOutfitResultSrc = await freshOutfitCard.locator('[data-slot="stylist-vto-result-image"]').getAttribute('src');
+        const freshListResultSrc = await freshListCard.locator('[data-slot="stylist-vto-result-image"]').getAttribute('src');
+        await expectNoPreviewLeak(freshPage, freshOutfitCard, outfitPreview, [...freshOutfitSources, freshOutfitResultSrc as string]);
+        await expectNoPreviewLeak(freshPage, freshListCard, listPreview, [...freshListSources, freshListResultSrc as string]);
+      } finally {
+        freshGate.release();
+        await freshGate.dispose();
+      }
+    } finally {
+      await freshDevice.close();
+    }
+
+    const finalHistory = await readThreadHistory(page.request, serviceUrl, bearerHeaders(), conversationId);
+    expect(actionPartOf(finalHistory, outfitActionId)?.preview, 'outfit preview stays immutable in accepted history').toEqual(outfitPreview);
+    expect(actionPartOf(finalHistory, listActionId)?.preview, 'garment-list preview stays immutable in accepted history').toEqual(listPreview);
+    productResult = 'passed';
+  });
+
+  test('keeps garment previews expanded for route-controlled outcome failures, unavailable states and a broken result image', async ({ page }) => {
+    test.setTimeout(SCENE_PREVIEW_TIMEOUT_MS);
+    const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
+    const agentOrigin = agentOriginOf(serviceUrl);
+    const serviceOrigin = serviceOriginOf(serviceUrl);
+    const headers = serviceHeaders();
+    const serviceJson = serviceJsonFor(serviceUrl);
+
+    const uploaded = await uploadTaggedGarment(page, serviceUrl, serviceJson, headers);
+    captured.push({ kind: 'wardrobe_item', id: uploaded.id });
+    const garment = await renameTaggedGarment(page, serviceUrl, uploaded, 'Heather grey knit cardigan');
+    const outfit = await saveOneOutfit(page, serviceUrl, garment);
+    captured.push({ kind: 'outfit', id: outfit.id });
+    const baselineCredits = await dailyCredits(page, serviceUrl, headers);
+    const baselineGenerations = (await listGenerations(page, serviceUrl, headers)).total;
+    const previewRequests = trackBrowserImageUrlRequests(page);
+
+    await openStylist(page);
+    const proposal = await proposeTryOnInBrowser(
+      page, tryOnOutfitSentence(outfit), 'the one-entry preview failure-state proposal',
+    );
+    const part = proposal.part;
+    const preview = part.preview;
+    if (preview === undefined) throw new Error('The real one-entry proposal carries no accepted preview');
+    expect(preview.items).toHaveLength(1);
+    const actionId = part.action_id;
+    const conversationId = proposal.receipt.conversation_id;
+    const card = previewActionCard(page, actionId);
+    const renditionPaths = await ownerImageRenditionPathnames(
+      page, serviceUrl, preview.items.map((item) => item.image_id),
+    );
+    await expectPreviewMobileAndDesktop(
+      page, card, part, renditionPaths, previewRequests, PREVIEW_VIEWPORTS,
+    );
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await reloadAndOpenStylist(page);
+    await expect(card).toHaveAttribute('data-action-state', 'open', { timeout: AGENT_CARD_WAIT_MS });
+    const originalSources = await expectExpandedRealPreview(card, part, renditionPaths);
+    await expectNoPreviewLeak(page, card, preview, originalSources);
+    const previewCountBeforeAllow = previewRequests.length;
+
+    type OutcomeMode = 'failed' | 'not_found' | 'unavailable' | 'complete_no_url' | 'complete_broken';
+    let outcomeMode: OutcomeMode = 'failed';
+    let completedRaw: Record<string, unknown> | null = null;
+    const brokenResultUrl = 'https://signed.invalid/outfit-generations/route-controlled-broken-result.png?X-Amz-Signature=route-controlled';
+    const jsonHeaders = { 'access-control-allow-origin': '*', 'content-type': 'application/json' };
+    const outcomePattern = /\/vto\/generations\/[0-9a-f-]{36}(?:\?.*)?$/;
+    const outcomeHandler = async (route: Route): Promise<void> => {
+      if (route.request().method() !== 'GET') {
+        await route.continue();
+        return;
+      }
+      const pathId = new URL(route.request().url()).pathname.split('/').pop() ?? '';
+      if (outcomeMode === 'failed') {
+        await route.fulfill({
+          status: 200,
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            generation_id: pathId,
+            status: 'Failed',
+            state_version: 2,
+            imageId: null,
+            url: null,
+            urls: null,
+            error_message: 'Route-controlled failure for preview qualification',
+            created_at: '2026-12-28T00:00:00.000Z',
+            prompt_used: null,
+            rating: null,
+          }),
+        });
+        return;
+      }
+      if (outcomeMode === 'not_found') {
+        await route.fulfill({ status: 404, headers: jsonHeaders, body: JSON.stringify({ error: 'not_found' }) });
+        return;
+      }
+      if (outcomeMode === 'unavailable') {
+        await route.fulfill({ status: 503, headers: jsonHeaders, body: JSON.stringify({ error: 'temporarily_unavailable' }) });
+        return;
+      }
+      if (completedRaw === null) {
+        await route.continue();
+        return;
+      }
+      if (outcomeMode === 'complete_no_url') {
+        await route.fulfill({
+          status: 200, headers: jsonHeaders, body: JSON.stringify({ ...completedRaw, url: null, urls: null }),
+        });
+        return;
+      }
+      if (outcomeMode === 'complete_broken') {
+        await route.fulfill({
+          status: 200,
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            ...completedRaw,
+            state_version: Number(completedRaw.state_version) + 1,
+            url: brokenResultUrl,
+            urls: null,
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route(outcomePattern, outcomeHandler);
+    await page.route('https://signed.invalid/**', async (route) => {
+      await route.fulfill({ status: 404, headers: jsonHeaders, body: 'missing' });
+    });
+
+    const allowed = await clickPreviewAllow(
+      page, agentOrigin, serviceOrigin, conversationId, actionId, card,
+    );
+    const generationId = allowed.generationId;
+    expect(allowed.serviceBody.outfit_id).toBe(outfit.id);
+    const outcomeReads = trackOutcomeDetailRequests(page, generationId);
+    const outcome = card.locator('[data-slot="stylist-vto-outcome"]');
+    const resultImage = card.locator('[data-slot="stylist-vto-result-image"]');
+    const disclosureName = /proposed garments/i;
+
+    // Route-controlled terminal Failed is still a submitted immutable Agent card:
+    // the preview is unchanged/expanded, copy is the existing safe sentence, no refund.
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toHaveAttribute('data-phase', 'failed', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toContainText('The try-on could not be completed.');
+    await expectExpandedRealPreview(card, part, renditionPaths);
+    await expect(card.getByRole('button', { name: disclosureName })).toHaveCount(0);
+    expect(await card.innerText(), 'Failed shows no refund claim').not.toMatch(/\brefund/i);
+    expect(previewRequests.length, 'a terminal Failed read signs no new preview images').toBe(previewCountBeforeAllow);
+
+    // 404 becomes the existing no-longer-available copy and still keeps originals.
+    outcomeMode = 'not_found';
+    await reloadAndOpenStylist(page);
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toHaveAttribute('data-phase', 'not_found', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toContainText('This try-on result is no longer available.');
+    await expectExpandedRealPreview(card, part, renditionPaths);
+    await expect(card.getByRole('button', { name: disclosureName })).toHaveCount(0);
+    expect(await card.innerText(), '404/no-longer-available shows no refund claim').not.toMatch(/\brefund/i);
+
+    // A transient 503 maps to temporary-unavailable while originals remain shown.
+    outcomeMode = 'unavailable';
+    await reloadAndOpenStylist(page);
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toHaveAttribute('data-phase', 'unavailable', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toContainText('The try-on status is temporarily unavailable. We will check again while this chat is open.');
+    await expectExpandedRealPreview(card, part, renditionPaths);
+    await expect(card.getByRole('button', { name: disclosureName })).toHaveCount(0);
+    expect(await card.innerText(), 'transient unavailable shows no refund claim').not.toMatch(/\brefund/i);
+
+    // The real worker generation still completes in the background; its raw
+    // Complete outcome becomes the oracle for the Complete-without-URL and
+    // broken-result-image states (only the browser's outcome read is routed).
+    completedRaw = await readCompletedGenerationResponse(page, serviceUrl, headers, generationId);
+    expect(completedRaw.status).toBe('Complete');
+    expect(typeof completedRaw.imageId).toBe('string');
+    outcomeMode = 'complete_no_url';
+    await reloadAndOpenStylist(page);
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toContainText('The try-on is complete, but its image is unavailable right now. Return to this chat or reload it to check again.');
+    await expect(resultImage).toHaveCount(0);
+    await expectExpandedRealPreview(card, part, renditionPaths);
+    await expect(card.getByRole('button', { name: disclosureName })).toHaveCount(0);
+    expect(await card.innerText(), 'Complete without a signed URL shows no refund claim').not.toMatch(/\brefund/i);
+
+    // With the real outcome restored, the real result actually loads and the
+    // preview defaults collapsed (same behavior as the plain happy path).
+    await page.unroute(outcomePattern, outcomeHandler);
+    await reloadAndOpenStylist(page);
+    await expect(card).toHaveAttribute('data-action-state', 'submitted', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(outcome).toHaveAttribute('data-phase', 'complete', { timeout: AGENT_CARD_WAIT_MS });
+    await expect(resultImage).toBeVisible({ timeout: AGENT_CARD_WAIT_MS });
+    await resultImage.scrollIntoViewIfNeeded();
+    await expect.poll(async () => await resultImage.evaluate((node) => {
+      const img = node as HTMLImageElement;
+      return img.complete && img.naturalWidth > 0;
+    }), { timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000] }).toBe(true);
+    const realResultSrc = await resultImage.getAttribute('src');
+    assertSignedImageSource(realResultSrc, 'the real Complete result after route states');
+    await expectCollapsedPreview(card, part, false);
+    expect((await listGenerations(page, serviceUrl, headers)).total).toBe(baselineGenerations + 1);
+    expect(await dailyCredits(page, serviceUrl, headers), 'the one real generation spends exactly one credit').toBe(baselineCredits - 1);
+    expect(await card.innerText(), 'the real Complete shows no refund claim').not.toMatch(/\brefund/i);
+
+    // Reinstall the route only for a newer version whose result URL fails to
+    // load. From the previously collapsed card the failed result must restore
+    // the originals, show only the existing safe Complete-unavailable copy and
+    // remain non-refundable. It must not re-sign previews (cache still valid).
+    await page.route(outcomePattern, outcomeHandler);
+    outcomeMode = 'complete_broken';
+    const previewsBeforeBroken = previewRequests.length;
+    const readsBeforeBroken = outcomeReads.length;
+    await page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+    await expect.poll(() => outcomeReads.length, {
+      timeout: AGENT_CARD_WAIT_MS, intervals: [200, 500, 1_000],
+    }).toBeGreaterThan(readsBeforeBroken);
+    await expect(outcome).toContainText(
+      'The try-on is complete, but its image is unavailable right now. Return to this chat or reload it to check again.',
+      { timeout: AGENT_CARD_WAIT_MS },
+    );
+    await expect(resultImage).toHaveCount(0);
+    await expectExpandedRealPreview(card, part, renditionPaths);
+    await expect(card.getByRole('button', { name: disclosureName })).toHaveCount(0);
+    expect(await card.innerText(), 'a broken result image shows no refund claim').not.toMatch(/\brefund/i);
+    expect(previewRequests.length, 'restoring originals from the cached preview signs no new preview image').toBe(previewsBeforeBroken);
+    expect(await card.innerText()).not.toMatch(/\bFailed\b/i);
+    await page.unroute(outcomePattern, outcomeHandler);
+    await page.unroute('https://signed.invalid/**');
+    await page.unroute(outcomePattern);
     productResult = 'passed';
   });
 });
