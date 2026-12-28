@@ -501,11 +501,32 @@ floor, Agent schema/migration, SSE, polling or Service route/DDL is added, and n
 #529 chooser or `try_on_selection` is revived. Candidate assertions on existing
 try-on-card scenarios now require the accepted new card's preview item ids to equal
 the saved outfit response order and to remain identical through declined/unknown/
-submitted/reload/outcome reads (candidate-only, unrun). Client-owned tests cover
-the `Proposed garments` a11y region, image resolution, load-gated collapse and
-phone layout; this E2E PR adds no speculative DOM selector assertions and claims
-no deployed proof. Old-writer drain/replacement is required before preview-bearing
-cards are minted.
+submitted/reload/outcome reads (candidate-only, unrun). Two new candidate deployed
+scenarios in `tests/agent-chat.spec.ts` add actual Client DOM/UI qualification:
+real outfit and garment-list proposals through the deployed model → accepted
+`vto.start` → `Proposed garments` region; frozen order and captions; ordinal
+accessible names/alt; real uploaded images loaded from owner-signed URLs; no raw
+ids/URLs/object keys in visible text or accessibility attributes beyond the
+permitted transient `src` (non-visible `data-*` hooks carry the accepted ids);
+localStorage/sessionStorage/IndexedDB/CacheStorage scan for signed URLs; frozen
+item ids/captions at 1024×768 (5 columns), 390×844 (3) and 320×568 (2); one- and
+five-entry 4:5 frames without overflow; no chooser/clickable preview controls.
+The real Allow path runs for both forms: originals remain expanded while real
+`Pending`/`Processing`, during `Complete` before the real result bytes load, on
+`Failed`/404/503, and on a broken result after a loaded Complete (route-controlled
+outcome/result URL only; real Client/Agent/Service and real generation). A real
+loaded Complete collapses by default; the disclosure target stays in the DOM
+hidden with a stable `aria-controls`, tiles leave the accessibility tree,
+Enter/keyboard expansion retains focus, same-result refresh keeps manual
+expansion, a newer `state_version` resets to default collapsed, and reload/new
+page/new BrowserContext login show originals while the outcome is re-read before
+collapsing after actual load. `/images/urls` browser requests are counted for one
+batch per expanded mount and zero hidden re-signing after default collapse; visible
+text/attributes and persistent storage are scanned for preview/result signed URLs.
+These candidates are unrun, candidate-only and do not claim deployed proof until
+the worker dispatches the authorized full E2E. Client-owned mocked/synthetic-image
+tests remain supplemental and are not deployed qualification. Old-writer drain/
+replacement is required before preview-bearing cards are minted.
 
 #358 removed the third member: the repository's own full-resource platform hash snapshot
 (the platform hash snapshot, #228) existed to seal a run's result into an immutable ledger. The
