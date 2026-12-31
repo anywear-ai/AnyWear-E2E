@@ -25,6 +25,11 @@
  * in a deletion, release or Service decision by itself.
  */
 
+import {
+  CLEANUP_ACKNOWLEDGEMENT_FAILURE_CODES,
+  type CleanupAcknowledgementFailureCode,
+} from './cleanup-acknowledgement-report.ts';
+
 /** The outcome vocabulary of one attempt's business cleanup. */
 export type AttemptTeardownResult = 'passed' | 'failed' | 'partial';
 
@@ -42,6 +47,9 @@ export interface AttemptBusinessCleanupDeclaration {
   teardownResult?: AttemptTeardownResult;
   /** Sanitized, single-line, bounded; safe to carry into a retention record. */
   reason?: string;
+  /** Open-only acknowledgement observation; never present on a closed record. */
+  failureCode?: CleanupAcknowledgementFailureCode;
+  operationId?: string;
 }
 
 /** The lease decision only needs the declaration; the address is already known. */
@@ -56,12 +64,15 @@ export type AttemptKey = object;
 
 /** Bounded so a Service or Cognito message can never enlarge a retention record. */
 const MAX_REASON_LENGTH = 300;
+const MAX_OPERATION_ID_LENGTH = 128;
 
 interface AttemptCleanupRecord {
   email: string;
   state: 'open' | 'closed' | 'none';
   teardownResult?: AttemptTeardownResult;
   reason?: string;
+  failureCode?: CleanupAcknowledgementFailureCode;
+  operationId?: string;
 }
 
 // No mutable module-level Map and no generation key: entries live exactly as
@@ -93,8 +104,35 @@ export function closeAttemptBusinessCleanup(
   if (!existing) return;
   existing.state = 'closed';
   existing.teardownResult = outcome.teardownResult;
+  delete existing.failureCode;
+  delete existing.operationId;
   if (outcome.reason) existing.reason = sanitizedReason(outcome.reason);
   else delete existing.reason;
+}
+
+/**
+ * Rule P: observe an unresolved acknowledgement without creating or changing the
+ * lifecycle of the declaration.
+ *
+ * The failure code and cleanup operation id are appended only to a record that is
+ * already `open`. An absent, `none`, closed or already-resolved record is left
+ * untouched, and the declaration's email, state, teardown result and reason are
+ * never rewritten here.
+ */
+export function annotateOpenAttemptBusinessCleanup(
+  testInfo: AttemptKey,
+  annotation: { failureCode: CleanupAcknowledgementFailureCode; operationId: string },
+): void {
+  const existing = records.get(testInfo);
+  if (!existing || existing.state !== 'open') return;
+  if (!CLEANUP_ACKNOWLEDGEMENT_FAILURE_CODES.includes(annotation.failureCode)) return;
+  if (typeof annotation.operationId !== 'string'
+    || annotation.operationId.length < 1
+    || annotation.operationId.length > MAX_OPERATION_ID_LENGTH) {
+    return;
+  }
+  existing.failureCode = annotation.failureCode;
+  existing.operationId = annotation.operationId;
 }
 
 /**
@@ -126,5 +164,7 @@ export function readAttemptBusinessCleanup(testInfo: AttemptKey): AttemptBusines
     state: record.state,
     ...(record.teardownResult ? { teardownResult: record.teardownResult } : {}),
     ...(record.reason ? { reason: record.reason } : {}),
+    ...(record.state === 'open' && record.failureCode ? { failureCode: record.failureCode } : {}),
+    ...(record.state === 'open' && record.operationId ? { operationId: record.operationId } : {}),
   };
 }

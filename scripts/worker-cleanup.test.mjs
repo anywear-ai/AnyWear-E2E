@@ -6,6 +6,14 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { runCleanupOperation } from '../tests/support/service-cleanup-operation.ts';
 import {
+  annotateOpenAttemptBusinessCleanup,
+  bindAttemptBusinessCleanup,
+  closeAttemptBusinessCleanup,
+  declareNoBusinessCleanup,
+  readAttemptBusinessCleanup,
+} from '../tests/support/attempt-cleanup-registry.ts';
+import { retainAccount } from '../tests/support/account-budget.ts';
+import {
   cleanupWorkerAccounts,
   createServiceCleanupInputs,
   isAdmittedCleanupWorker,
@@ -648,6 +656,146 @@ test('a failure before the Service cleanup is requested is retained with that re
     const refusedLedger = JSON.parse(await readFile(budgetPath, 'utf8'));
     assert.match(refusedLedger.accounts[0].retainedReason, /^service cleanup refused;/);
     assert.equal(refusing.calls.some(call => call.start), true, 'the refusing case did reach the Service start');
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('Rule P annotates only an open declaration and never changes its existing fields', () => {
+  const absent = {};
+  annotateOpenAttemptBusinessCleanup(absent, {
+    failureCode: 'acknowledgement_state_conflict',
+    operationId: 'op-absent',
+  });
+  assert.deepEqual(readAttemptBusinessCleanup(absent), { email: '', state: 'undeclared' });
+
+  const open = {};
+  bindAttemptBusinessCleanup(open, workerEmail);
+  annotateOpenAttemptBusinessCleanup(open, {
+    failureCode: 'acknowledgement_state_conflict',
+    operationId: 'op-open',
+  });
+  assert.deepEqual(readAttemptBusinessCleanup(open), {
+    email: workerEmail,
+    state: 'open',
+    failureCode: 'acknowledgement_state_conflict',
+    operationId: 'op-open',
+  });
+
+  const closed = {};
+  bindAttemptBusinessCleanup(closed, workerEmail);
+  closeAttemptBusinessCleanup(closed, {
+    teardownResult: 'partial',
+    reason: 'teardown partial; undeleted outfit:outfit-1',
+  });
+  const closedBefore = readAttemptBusinessCleanup(closed);
+  annotateOpenAttemptBusinessCleanup(closed, {
+    failureCode: 'acknowledgement_refused',
+    operationId: 'op-closed',
+  });
+  assert.deepEqual(readAttemptBusinessCleanup(closed), closedBefore);
+  assert.deepEqual(closedBefore, {
+    email: workerEmail,
+    state: 'closed',
+    teardownResult: 'partial',
+    reason: 'teardown partial; undeleted outfit:outfit-1',
+  });
+
+  const none = {};
+  declareNoBusinessCleanup(none, {
+    teardownResult: 'passed',
+    reason: 'no business resources',
+  });
+  const noneBefore = readAttemptBusinessCleanup(none);
+  annotateOpenAttemptBusinessCleanup(none, {
+    failureCode: 'acknowledgement_not_persisted',
+    operationId: 'op-none',
+  });
+  assert.deepEqual(readAttemptBusinessCleanup(none), noneBefore);
+  assert.deepEqual(noneBefore, {
+    email: '',
+    state: 'none',
+    teardownResult: 'passed',
+    reason: 'no business resources',
+  });
+});
+
+test('Rule P keeps an unresolved acknowledgement open, retains before Cognito, and carries the note', async () => {
+  const testInfo = {};
+  bindAttemptBusinessCleanup(testInfo, workerEmail);
+  annotateOpenAttemptBusinessCleanup(testInfo, {
+    failureCode: 'acknowledgement_state_conflict',
+    operationId: 'op-observed',
+  });
+  const declaration = readAttemptBusinessCleanup(testInfo);
+  const io = attemptIo();
+  const disposition = await releaseWorkerLease(attempt({ businessCleanup: declaration }), io);
+
+  assert.equal(disposition.scope, 'retained');
+  assert.equal(disposition.teardownResult, 'partial');
+  assert.equal(disposition.reason,
+    'teardown: the attempt\'s business cleanup did not commit; acknowledgement acknowledgement_state_conflict; operation op-observed');
+  assert.match(disposition.reason, /acknowledgement_state_conflict/);
+  assert.match(disposition.reason, /op-observed/);
+  assert.deepEqual(io.calls, [{ retain: workerEmail, reason: disposition.reason }]);
+  assert.equal(io.calls.some((call) => call.get || call.delete || call.release), false);
+  assert.match(workerLeaseGateError(disposition).message, /acknowledgement_state_conflict; operation op-observed/);
+  assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+    email: workerEmail,
+    state: 'open',
+    failureCode: 'acknowledgement_state_conflict',
+    operationId: 'op-observed',
+  });
+});
+
+test('Rule P retained reason reaches the account-budget manifest beside the unchanged reconcileBy bound', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'issue-548-retained-note-'));
+  const budgetPath = path.join(directory, 'account-budget.json');
+  const saved = LEDGER_ENVIRONMENT.map(name => [name, process.env[name]]);
+  try {
+    process.env.E2E_ACCOUNT_BUDGET_PATH = budgetPath;
+    process.env.E2E_ACCOUNT_RUN_SCOPE = runScope;
+    process.env.E2E_WORKERS = '1';
+    process.env.E2E_MAX_ACTIVE_ACCOUNTS = '1';
+    process.env.E2E_MAX_NEW_ACCOUNTS_PER_RUN = '2';
+    await writeFile(budgetPath, `${JSON.stringify(ledgerDocument([
+      ledgerRecord({ status: 'in_use' }),
+    ]), null, 2)}\n`);
+
+    const testInfo = {};
+    bindAttemptBusinessCleanup(testInfo, workerEmail);
+    annotateOpenAttemptBusinessCleanup(testInfo, {
+      failureCode: 'acknowledgement_retry_budget_exhausted',
+      operationId: 'op-budget-548',
+    });
+    const declaration = readAttemptBusinessCleanup(testInfo);
+    const io = attemptIo();
+    const recordRetain = io.retainWorkerAccount;
+    io.retainWorkerAccount = async (email, reason) => {
+      await recordRetain(email, reason);
+      await retainAccount(email, reason);
+    };
+    const disposition = await releaseWorkerLease(attempt({ businessCleanup: declaration }), io);
+
+    assert.equal(disposition.scope, 'retained');
+    assert.equal(disposition.teardownResult, 'partial');
+    const ledger = JSON.parse(await readFile(budgetPath, 'utf8'));
+    assert.equal(ledger.accounts[0].status, 'retained');
+    assert.equal(ledger.accounts[0].retainedReason, disposition.reason);
+    assert.match(ledger.accounts[0].retainedReason,
+      /acknowledgement_retry_budget_exhausted; operation op-budget-548/);
+    assert.equal(ledger.accounts[0].reconcileBy, '2026-10-17T05:03:56.709Z');
+    assert.equal(ledger.accounts[0].status === 'deleted', false);
+    assert.deepEqual(io.calls.map((call) => Object.keys(call)[0]), ['retain']);
+    assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+      email: workerEmail,
+      state: 'open',
+      failureCode: 'acknowledgement_retry_budget_exhausted',
+      operationId: 'op-budget-548',
+    });
   } finally {
     for (const [name, value] of saved) {
       if (value === undefined) delete process.env[name]; else process.env[name] = value;

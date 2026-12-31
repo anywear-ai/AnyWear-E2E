@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import {
   requireEnvironment,
 } from './support/account.js';
+import { createAcknowledgementReporter } from './support/cleanup-acknowledgement-report.js';
 import { DirectTeardown, quarantinesScope, type ProductResult } from './support/cleanup-operation.js';
 import { CLIENT_VERSION_HEADERS } from './support/client-version.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -87,6 +88,7 @@ test.describe('Wardrobe Management @regression @full-stack', () => {
       // This attempt's own key: the worker-lease teardown that runs after
       // `afterEach` reads this attempt's business-cleanup outcome from it.
       testInfo,
+      reportAcknowledgement: createAcknowledgementReporter(testInfo),
     });
     await teardown.register();
     // Obtain the real Client's bearer header without persisting a token or browser

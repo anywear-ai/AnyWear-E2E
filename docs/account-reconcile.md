@@ -14,6 +14,20 @@ cannot prove deletion records the identity `retained` with a reason and a `recon
 (24 hours after the account record's own `createdAt`), fails its own run exactly as before, and
 is resolved by this operation.
 
+## Shared cleanup acknowledgement note
+
+The bounded acknowledgement recovery protocol is documented in
+[cleanup-acknowledgement.md](cleanup-acknowledgement.md). An acknowledgement that remains
+unresolved after its bounded POST/state-read flow leaves the attempt's business-cleanup
+declaration `open`; the Playwright report carries the cleanup operation id and closed failure
+code, and the account-budget manifest carries the same note in `retainedReason` beside its
+unchanged `reconcileBy` bound. This operation remains the independent resolver of that
+retained identity and reports only its own identity, action, and outcome. Its record carries
+no acknowledgement failure code or cleanup operation id, and this change makes no
+reconcile-record change. The cleanup operation id is the report-to-manifest join key; the
+account ledger's `leaseGeneration` and `leaseId` are unrelated identifiers and are not used
+as that key.
+
 ## How an identity is attributed
 
 Attribution follows the creator, not the address. Every attempt leases one of the eight stable

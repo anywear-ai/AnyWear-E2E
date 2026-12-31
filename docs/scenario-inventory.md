@@ -12,6 +12,18 @@ evidence levels. This document owns which class each scenario here is, and what 
 result means. Where the two could disagree, the policy governs and this document is
 wrong.
 
+## Shared cleanup acknowledgement note
+
+Every scenario whose cleanup contract uses `DirectTeardown` shares the bounded
+acknowledgement protocol in [cleanup-acknowledgement.md](cleanup-acknowledgement.md). A clean
+validated HTTP 200 closes the business-cleanup declaration; an uncertain acknowledgement
+attaches the exact request, reads operation state, and may replay the identical body at most
+once while the operation remains eligible. An unresolved acknowledgement leaves the
+declaration `open`, retains the identity and lease, and is resolved later by `reconcile`. The
+cleanup contract rows below inherit this shared note; their `finalize` descriptions cover the
+resource deletes, absence read-backs, and acknowledgement that precede the existing worker
+lease path.
+
 ## Deployed invocations
 
 Each invocation below carries its own trigger and its own verdict. The verdicts are

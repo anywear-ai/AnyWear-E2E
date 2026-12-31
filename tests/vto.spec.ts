@@ -5,6 +5,7 @@ import type { Page, Request } from '@playwright/test';
 import { assertE2EExecution } from '../scripts/execution-guard.mjs';
 import { requireEnvironment } from './support/account.js';
 import { CLIENT_VERSION_HEADERS } from './support/client-version.js';
+import { createAcknowledgementReporter } from './support/cleanup-acknowledgement-report.js';
 import {
   DirectTeardown,
   quarantinesScope,
@@ -333,6 +334,7 @@ test.describe('Virtual try-on @regression @full-stack', () => {
       // This attempt's own key: the worker-lease teardown that runs after
       // `afterEach` reads this attempt's business-cleanup outcome from it.
       testInfo,
+      reportAcknowledgement: createAcknowledgementReporter(testInfo),
     });
     await teardown.register();
     // Obtain the real Client's bearer header without persisting a token or browser

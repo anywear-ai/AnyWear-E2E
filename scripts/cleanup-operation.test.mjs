@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  CleanupAcknowledgementUnresolvedError,
   DirectTeardown,
   QUARANTINE_REASON_MAX_BYTES,
   RESOURCE_KINDS,
@@ -11,6 +14,7 @@ import {
   schemaDeleteOrder,
   structuralOwnerKind,
 } from '../tests/support/cleanup-operation.ts';
+import { createAcknowledgementReporter } from '../tests/support/cleanup-acknowledgement-report.ts';
 import { readAttemptBusinessCleanup } from '../tests/support/attempt-cleanup-registry.ts';
 
 const SECRET = { CLEANUP_MACHINE_AUTH_SECRET: 'test-secret' };
@@ -41,6 +45,7 @@ function harness(options = {}) {
   const deletes = [];
   const reads = [];
   const archives = [];
+  const reports = [];
   // One ordered record of every request this teardown made, so the
   // delete -> read-back -> acknowledge order is assertable without wall-clock time.
   const timeline = [];
@@ -58,6 +63,11 @@ function harness(options = {}) {
     environment: SECRET,
     request: {},
     testInfo: options.testInfo ?? fakeTestInfo(),
+    reportAcknowledgement: async (attachment) => {
+      reports.push(attachment);
+      timeline.push({ kind: 'report', name: attachment.name });
+      if (options.reportAcknowledgement) await options.reportAcknowledgement(attachment);
+    },
     io: async (path, init) => {
       calls.push({ path, ...init });
       timeline.push({ kind: 'machine', path });
@@ -67,7 +77,28 @@ function harness(options = {}) {
       if (path.endsWith('/owner-binding')) {
         return options.bind ?? { status: 200, body: { operation_id: 'op-1', state_version: 2, phase: 'owner_bound', product_result: null, teardown_result: null, scope_state: null, active_tasks: 0, pending_outbox: 0 } };
       }
-      return options.acknowledge ?? { status: 200, body: { operation_id: 'op-1', state_version: 9, phase: 'lease_terminal', product_result: 'passed', teardown_result: 'passed', scope_state: 'released', active_tasks: 0, pending_outbox: 0 } };
+      if (path.endsWith('/state')) {
+        if (typeof options.state === 'function') return await options.state({ path, init, calls });
+        return options.state ?? { status: 503, body: {} };
+      }
+      const acknowledgementBody = init.data === undefined ? undefined : JSON.parse(init.data);
+      if (typeof options.acknowledge === 'function') {
+        return await options.acknowledge({ path, init, body: acknowledgementBody, calls });
+      }
+      if (options.acknowledge) return options.acknowledge;
+      return {
+        status: 200,
+        body: {
+          operation_id: acknowledgementBody?.operation_id ?? 'op-1',
+          state_version: 9,
+          phase: 'lease_terminal',
+          product_result: acknowledgementBody?.product_result ?? 'passed',
+          teardown_result: acknowledgementBody?.teardown_result ?? 'passed',
+          scope_state: acknowledgementBody?.scope_state ?? 'released',
+          active_tasks: 0,
+          pending_outbox: 0,
+        },
+      };
     },
     deleteIo: async (url, authorization) => {
       deletes.push({ url, authorization });
@@ -92,7 +123,7 @@ function harness(options = {}) {
       return defaultRead(url);
     },
   });
-  return { teardown, calls, deletes, reads, archives, timeline };
+  return { teardown, calls, deletes, reads, archives, reports, timeline };
 }
 
 function attempt(retryIndex, leaseGeneration, payloads, testInfo = fakeTestInfo()) {
@@ -102,6 +133,7 @@ function attempt(retryIndex, leaseGeneration, payloads, testInfo = fakeTestInfo(
     expectedUsername: 'u', expectedEmail: 'u@anywear.local',
     serviceUrl: 'https://service.invalid', request: {}, environment: SECRET,
     testInfo,
+    reportAcknowledgement: async () => {},
     io: async (_path, init) => {
       payloads.push(JSON.parse(init.data));
       return { status: 201, body: { operation_id: 'op-' + retryIndex, state_version: 1, phase: 'registered', intent_hash: 'hash', replayed: false } };
@@ -619,10 +651,18 @@ test('a refused acknowledgement leaves the declaration open, so the lease cannot
   const testInfo = fakeTestInfo();
   const { teardown } = harness({ testInfo, acknowledge: { status: 409, body: { error: 'LEASE_FENCED' } } });
   await teardown.register();
-  await assert.rejects(() => teardown.finalize('passed', 'Bearer token'), /acknowledgement refused with 409/);
+  await teardown.bindOwner(OWNER_SUB);
+  await assert.rejects(() => teardown.finalize('passed', 'Bearer token'), (error) => {
+    assert.ok(error instanceof CleanupAcknowledgementUnresolvedError);
+    assert.equal(error.operationId, 'op-1');
+    assert.equal(error.failureCode, 'acknowledgement_refused');
+    return true;
+  });
   assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
     email: scopedWorkerEmail,
     state: 'open',
+    failureCode: 'acknowledgement_refused',
+    operationId: 'op-1',
   });
 });
 
@@ -965,4 +1005,962 @@ test('archives nothing for a kind that has no Storage Box layer', async () => {
   await teardown.finalize('passed', 'Bearer token');
 
   assert.deepEqual(archives, []);
+});
+
+const ACK_POST_PATH = '/cleanup-operations/acknowledge';
+const ACK_STATE_PATH = '/cleanup-operations/op-1/state';
+
+function eligibleResponse(overrides = {}) {
+  return {
+    status: 200,
+    body: {
+      operation_id: 'op-1',
+      state_version: 2,
+      phase: 'owner_bound',
+      product_result: null,
+      teardown_result: null,
+      scope_state: null,
+      active_tasks: 0,
+      pending_outbox: 0,
+      ...overrides,
+    },
+  };
+}
+
+function terminalResponse(overrides = {}) {
+  return {
+    status: 200,
+    body: {
+      operation_id: 'op-1',
+      state_version: 9,
+      phase: 'lease_terminal',
+      product_result: 'passed',
+      teardown_result: 'passed',
+      scope_state: 'released',
+      active_tasks: 0,
+      pending_outbox: 0,
+      ...overrides,
+    },
+  };
+}
+
+function acknowledgementResponse(body, overrides = {}) {
+  return {
+    status: 200,
+    body: {
+      operation_id: body.operation_id,
+      state_version: 9,
+      phase: 'lease_terminal',
+      product_result: body.product_result,
+      teardown_result: body.teardown_result,
+      scope_state: body.scope_state,
+      active_tasks: 0,
+      pending_outbox: 0,
+      ...overrides,
+    },
+  };
+}
+
+function exactAcknowledgementBody(overrides = {}) {
+  return JSON.stringify({
+    operation_id: 'op-1',
+    lease_generation: 7,
+    product_result: 'passed',
+    teardown_result: 'passed',
+    scope_state: 'released',
+    resource_refs: [],
+    quarantine_reason: null,
+    ...overrides,
+  });
+}
+
+function acknowledgementPosts(calls) {
+  return calls.filter((call) => call.path === ACK_POST_PATH && call.method === 'post');
+}
+
+function stateReadCalls(calls) {
+  return calls.filter((call) => call.path === ACK_STATE_PATH && call.method === 'get');
+}
+
+function reportWithName(reports, name) {
+  return reports.find((entry) => entry.name === name);
+}
+
+function assertFreshMachineAuthorization(calls) {
+  const acknowledgementCalls = calls.filter((call) => call.path === ACK_POST_PATH || call.path === ACK_STATE_PATH);
+  assert.ok(acknowledgementCalls.length > 0);
+  for (const call of acknowledgementCalls) {
+    const body = call.method === 'post' ? call.data : '';
+    assert.equal(typeof body, 'string');
+    const headers = call.headers;
+    assert.ok(headers['X-AnyWear-Machine-Signature'], 'signature present');
+    assert.ok(headers['X-Request-Id'], 'request id present');
+    const expiresAt = Number(headers['X-AnyWear-Machine-Expires-At']);
+    assert.ok(expiresAt > Date.now() && expiresAt <= Date.now() + 180_000, 'fresh short-lived authorization');
+    const signatureInput = [
+      headers['X-AnyWear-Machine-Caller'],
+      'operation:acknowledge',
+      headers['X-Request-Id'],
+      String(expiresAt),
+      createHash('sha256').update(body, 'utf8').digest('hex'),
+    ].join('\n');
+    const expectedSignature = createHmac('sha256', SECRET.CLEANUP_MACHINE_AUTH_SECRET)
+      .update(signatureInput)
+      .digest('hex');
+    assert.equal(headers['X-AnyWear-Machine-Signature'], expectedSignature, 'authorization binds the exact body');
+    assert.equal(headers.Authorization, undefined, 'no bearer credential is attached');
+  }
+  assert.equal(new Set(acknowledgementCalls.map((call) => call.headers['X-Request-Id'])).size, acknowledgementCalls.length,
+    'every actual request has a fresh request id');
+  assert.equal(new Set(acknowledgementCalls.map((call) => call.headers['X-AnyWear-Machine-Signature'])).size, acknowledgementCalls.length,
+    'every actual request has a fresh signature');
+}
+
+async function rejectedBy(promise) {
+  let caught;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught, 'the operation must reject');
+  return caught;
+}
+
+async function registerAndBind(teardown) {
+  await teardown.register();
+  await teardown.bindOwner(OWNER_SUB);
+}
+
+function assertUnresolvedError(error, failureCode) {
+  assert.ok(error instanceof CleanupAcknowledgementUnresolvedError);
+  assert.equal(error.name, 'CleanupAcknowledgementUnresolvedError');
+  assert.equal(error.operationId, 'op-1');
+  assert.equal(error.failureCode, failureCode);
+  assert.equal(error.message, `Cleanup acknowledgement unresolved for operation op-1: ${failureCode}`);
+}
+
+const REQUEST_RECORD_KEYS = [
+  'schema_version',
+  'record_type',
+  'operation_id',
+  'lease_generation',
+  'recorded_state_version',
+  'acknowledgement_body',
+  'body_sha256',
+].sort();
+
+const OUTCOME_RECORD_KEYS = [
+  'schema_version',
+  'record_type',
+  'operation_id',
+  'lease_generation',
+  'outcome',
+  'post_attempts',
+  'state_reads',
+  'failure_code',
+  'last_phase',
+  'last_state_version',
+  'last_active_tasks',
+  'last_pending_outbox',
+  'business_cleanup',
+].sort();
+
+test('a validated matching direct 200 closes without a report call or state read', async () => {
+  const testInfo = fakeTestInfo();
+  const { teardown, calls, reports } = harness({ testInfo });
+  await registerAndBind(teardown);
+  const result = await teardown.finalize('passed', 'Bearer token');
+
+  assert.equal(result.teardown_result, 'passed');
+  assert.equal(result.scope_state, 'released');
+  assert.deepEqual(calls.map((call) => `${call.method} ${call.path}`), [
+    'post /cleanup-operations/register',
+    'post /cleanup-operations/owner-binding',
+    `post ${ACK_POST_PATH}`,
+  ]);
+  assert.equal(stateReadCalls(calls).length, 0);
+  assert.deepEqual(reports, []);
+  assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+    email: scopedWorkerEmail,
+    state: 'closed',
+    teardownResult: 'passed',
+  });
+  assertFreshMachineAuthorization(calls);
+});
+
+test('a transient 5xx persists the frozen request and replays the exact bytes once into success', async () => {
+  const testInfo = fakeTestInfo();
+  let acknowledgements = 0;
+  const { teardown, calls, reports, timeline } = harness({
+    testInfo,
+    acknowledge: ({ body }) => {
+      acknowledgements += 1;
+      return acknowledgements === 1
+        ? { status: 503, body: { error: 'edge unavailable' } }
+        : acknowledgementResponse(body);
+    },
+    state: () => eligibleResponse(),
+  });
+  await registerAndBind(teardown);
+  teardown.capture('wardrobe_item', 'item-1');
+  const result = await teardown.finalize('passed', 'Bearer token');
+
+  const expectedBody = exactAcknowledgementBody({
+    resource_refs: [{ kind: 'wardrobe_item', id: 'item-1' }],
+  });
+  const posts = acknowledgementPosts(calls);
+  assert.equal(posts.length, 2);
+  assert.equal(stateReadCalls(calls).length, 1);
+  assert.deepEqual(posts.map((call) => call.data), [expectedBody, expectedBody]);
+  assertFreshMachineAuthorization(calls);
+  assert.equal(result.teardown_result, 'passed');
+
+  const requestReport = reportWithName(reports, 'cleanup-acknowledgement-request');
+  assert.ok(requestReport);
+  assert.deepEqual(Object.keys(requestReport.record).sort(), REQUEST_RECORD_KEYS);
+  assert.deepEqual(requestReport.record, {
+    schema_version: 1,
+    record_type: 'anywear_e2e_cleanup_acknowledgement_request',
+    operation_id: 'op-1',
+    lease_generation: 7,
+    recorded_state_version: 2,
+    acknowledgement_body: expectedBody,
+    body_sha256: createHash('sha256').update(expectedBody, 'utf8').digest('hex'),
+  });
+
+  const outcomeReport = reportWithName(reports, 'cleanup-acknowledgement-outcome');
+  assert.ok(outcomeReport);
+  assert.deepEqual(Object.keys(outcomeReport.record).sort(), OUTCOME_RECORD_KEYS);
+  assert.deepEqual(outcomeReport.record, {
+    schema_version: 1,
+    record_type: 'anywear_e2e_cleanup_acknowledgement_outcome',
+    operation_id: 'op-1',
+    lease_generation: 7,
+    outcome: 'committed_after_replay',
+    post_attempts: 2,
+    state_reads: 1,
+    failure_code: null,
+    last_phase: 'lease_terminal',
+    last_state_version: 9,
+    last_active_tasks: 0,
+    last_pending_outbox: 0,
+    business_cleanup: 'closed',
+  });
+
+  const firstAckAt = timeline.findIndex((entry) => entry.kind === 'machine' && entry.path === ACK_POST_PATH);
+  const requestReportAt = timeline.findIndex((entry) => entry.kind === 'report' && entry.name === 'cleanup-acknowledgement-request');
+  const stateAt = timeline.findIndex((entry) => entry.kind === 'machine' && entry.path === ACK_STATE_PATH);
+  const replayAt = timeline.findLastIndex((entry) => entry.kind === 'machine' && entry.path === ACK_POST_PATH);
+  assert.ok(firstAckAt < requestReportAt && requestReportAt < stateAt && stateAt < replayAt,
+    'the request record is awaited before the state read and the replay');
+  assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+    email: scopedWorkerEmail,
+    state: 'closed',
+    teardownResult: 'passed',
+  });
+});
+
+test('a thrown transport failure confirms from a matching terminal state without replay', async () => {
+  const testInfo = fakeTestInfo();
+  const { teardown, calls, reports } = harness({
+    testInfo,
+    acknowledge: () => { throw new Error('CANARY_TRANSPORT_SECRET'); },
+    state: () => terminalResponse(),
+  });
+  await registerAndBind(teardown);
+  const result = await teardown.finalize('passed', 'Bearer token');
+
+  assert.equal(result.teardown_result, 'passed');
+  assert.equal(acknowledgementPosts(calls).length, 1);
+  assert.equal(stateReadCalls(calls).length, 1);
+  assert.deepEqual(calls.map((call) => call.path).filter((path) => path === ACK_POST_PATH || path === ACK_STATE_PATH),
+    [ACK_POST_PATH, ACK_STATE_PATH]);
+  assertFreshMachineAuthorization(calls);
+  assert.deepEqual(reportWithName(reports, 'cleanup-acknowledgement-outcome').record, {
+    schema_version: 1,
+    record_type: 'anywear_e2e_cleanup_acknowledgement_outcome',
+    operation_id: 'op-1',
+    lease_generation: 7,
+    outcome: 'confirmed_by_state',
+    post_attempts: 1,
+    state_reads: 1,
+    failure_code: null,
+    last_phase: 'lease_terminal',
+    last_state_version: 9,
+    last_active_tasks: 0,
+    last_pending_outbox: 0,
+    business_cleanup: 'closed',
+  });
+  assert.equal(JSON.stringify(reports).includes('CANARY_TRANSPORT_SECRET'), false);
+  assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+    email: scopedWorkerEmail,
+    state: 'closed',
+    teardownResult: 'passed',
+  });
+});
+
+test('a lost response after commit confirms from terminal state without another POST', async () => {
+  const { teardown, calls, reports } = harness({
+    acknowledge: () => ({ status: 200, body: '{"truncated": "CANARY_LOST_RESPONSE"' }),
+    state: () => terminalResponse(),
+  });
+  await registerAndBind(teardown);
+  const result = await teardown.finalize('passed', 'Bearer token');
+
+  assert.equal(result.teardown_result, 'passed');
+  assert.equal(acknowledgementPosts(calls).length, 1);
+  assert.equal(stateReadCalls(calls).length, 1);
+  assert.equal(reportWithName(reports, 'cleanup-acknowledgement-outcome').record.outcome, 'confirmed_by_state');
+  assert.equal(JSON.stringify(reports).includes('CANARY_LOST_RESPONSE'), false);
+});
+
+test('a definite 409 generation conflict leaves the declaration open and never replays', async () => {
+  const testInfo = fakeTestInfo();
+  const { teardown, calls, reports } = harness({
+    testInfo,
+    acknowledge: { status: 409, body: { error: 'LEASE_FENCED', detail: 'CANARY_RAW_RESPONSE' } },
+    state: () => eligibleResponse(),
+  });
+  await registerAndBind(teardown);
+  const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+
+  assertUnresolvedError(error, 'acknowledgement_refused');
+  assert.equal(acknowledgementPosts(calls).length, 1);
+  assert.equal(stateReadCalls(calls).length, 1);
+  assert.deepEqual(reportWithName(reports, 'cleanup-acknowledgement-outcome').record, {
+    schema_version: 1,
+    record_type: 'anywear_e2e_cleanup_acknowledgement_outcome',
+    operation_id: 'op-1',
+    lease_generation: 7,
+    outcome: 'unresolved',
+    post_attempts: 1,
+    state_reads: 1,
+    failure_code: 'acknowledgement_refused',
+    last_phase: 'owner_bound',
+    last_state_version: 2,
+    last_active_tasks: 0,
+    last_pending_outbox: 0,
+    business_cleanup: 'left_open',
+  });
+  assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+    email: scopedWorkerEmail,
+    state: 'open',
+    failureCode: 'acknowledgement_refused',
+    operationId: 'op-1',
+  });
+  assert.equal(JSON.stringify(reports).includes('CANARY_RAW_RESPONSE'), false);
+});
+
+test('a definite 4xx still allows only an authoritative terminal state confirmation', async () => {
+  const { teardown, calls, reports } = harness({
+    acknowledge: { status: 409, body: { error: 'ALREADY_COMMITTED' } },
+    state: () => terminalResponse(),
+  });
+  await registerAndBind(teardown);
+  const result = await teardown.finalize('passed', 'Bearer token');
+
+  assert.equal(result.teardown_result, 'passed');
+  assert.equal(acknowledgementPosts(calls).length, 1);
+  assert.equal(stateReadCalls(calls).length, 1);
+  assert.equal(reportWithName(reports, 'cleanup-acknowledgement-outcome').record.outcome, 'confirmed_by_state');
+});
+
+test('two POSTs and two state reads stop at the retry budget while the baseline stays eligible', async () => {
+  const testInfo = fakeTestInfo();
+  const { teardown, calls, reports } = harness({
+    testInfo,
+    acknowledge: () => ({ status: 502, body: { error: 'CANARY_TWO_POSTS' } }),
+    state: () => eligibleResponse(),
+  });
+  await registerAndBind(teardown);
+  const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+
+  assertUnresolvedError(error, 'acknowledgement_retry_budget_exhausted');
+  assert.equal(acknowledgementPosts(calls).length, 2);
+  assert.equal(stateReadCalls(calls).length, 2);
+  assert.deepEqual(calls.map((call) => call.path).filter((path) => path === ACK_POST_PATH || path === ACK_STATE_PATH), [
+    ACK_POST_PATH,
+    ACK_STATE_PATH,
+    ACK_POST_PATH,
+    ACK_STATE_PATH,
+  ]);
+  assertFreshMachineAuthorization(calls);
+  assert.equal(reports.filter((entry) => entry.name === 'cleanup-acknowledgement-request').length, 1);
+  assert.deepEqual(reportWithName(reports, 'cleanup-acknowledgement-outcome').record, {
+    schema_version: 1,
+    record_type: 'anywear_e2e_cleanup_acknowledgement_outcome',
+    operation_id: 'op-1',
+    lease_generation: 7,
+    outcome: 'unresolved',
+    post_attempts: 2,
+    state_reads: 2,
+    failure_code: 'acknowledgement_retry_budget_exhausted',
+    last_phase: 'owner_bound',
+    last_state_version: 2,
+    last_active_tasks: 0,
+    last_pending_outbox: 0,
+    business_cleanup: 'left_open',
+  });
+  assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+    email: scopedWorkerEmail,
+    state: 'open',
+    failureCode: 'acknowledgement_retry_budget_exhausted',
+    operationId: 'op-1',
+  });
+  assert.equal(JSON.stringify(reports).includes('CANARY_TWO_POSTS'), false);
+});
+
+test('unavailable, thrown, and malformed state reads stop without replay and stay sanitized', async () => {
+  const cases = [
+    { name: 'non-200', state: { status: 503, body: { error: 'CANARY_STATE_RESPONSE' } } },
+    { name: 'thrown', state: () => { throw new Error('CANARY_STATE_THROW'); } },
+    { name: 'missing fields', state: { status: 200, body: { operation_id: 'op-1', phase: 'owner_bound' } } },
+    { name: 'non-JSON', state: { status: 200, body: 'not json CANARY_STATE_BODY' } },
+  ];
+  for (const scenario of cases) {
+    const testInfo = fakeTestInfo();
+    const { teardown, calls, reports } = harness({
+      testInfo,
+      acknowledge: { status: 502, body: { error: 'CANARY_ACK_BODY' } },
+      state: scenario.state,
+    });
+    await registerAndBind(teardown);
+    const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+    assertUnresolvedError(error, 'acknowledgement_state_unavailable');
+    assert.equal(acknowledgementPosts(calls).length, 1, scenario.name);
+    assert.equal(stateReadCalls(calls).length, 1, scenario.name);
+    const outcome = reportWithName(reports, 'cleanup-acknowledgement-outcome').record;
+    assert.equal(outcome.failure_code, 'acknowledgement_state_unavailable', scenario.name);
+    assert.equal(outcome.last_phase, null, scenario.name);
+    assert.equal(outcome.last_state_version, null, scenario.name);
+    assert.equal(outcome.business_cleanup, 'left_open', scenario.name);
+    assert.equal(readAttemptBusinessCleanup(testInfo).state, 'open', scenario.name);
+    assert.equal(JSON.stringify(reports).includes('CANARY'), false, scenario.name);
+    assert.equal(error.message.includes('CANARY'), false, scenario.name);
+  }
+});
+
+test('a non-confirming replay followed by an unavailable second read stops at two POSTs and two GETs', async () => {
+  let posts = 0;
+  let reads = 0;
+  const { teardown, calls, reports } = harness({
+    acknowledge: () => {
+      posts += 1;
+      return { status: 503, body: { error: 'CANARY_SECOND_POST' } };
+    },
+    state: () => {
+      reads += 1;
+      return reads === 1 ? eligibleResponse() : { status: 503, body: { error: 'CANARY_SECOND_READ' } };
+    },
+  });
+  await registerAndBind(teardown);
+  const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+
+  assert.equal(posts, 2);
+  assertUnresolvedError(error, 'acknowledgement_state_unavailable');
+  assert.equal(acknowledgementPosts(calls).length, 2);
+  assert.equal(stateReadCalls(calls).length, 2);
+  assert.equal(reportWithName(reports, 'cleanup-acknowledgement-outcome').record.failure_code,
+    'acknowledgement_state_unavailable');
+  assert.equal(JSON.stringify(reports).includes('CANARY'), false);
+});
+
+test('operation, phase, version, result, and count conflicts stop replay and fail closed', async () => {
+  const cases = [
+    { name: 'different operation id', state: eligibleResponse({ operation_id: 'op-2' }).body, phase: 'owner_bound' },
+    { name: 'ineligible phase', state: eligibleResponse({ phase: 'registered' }).body, phase: 'registered' },
+    { name: 'changed baseline version', state: eligibleResponse({ state_version: 3 }).body, phase: 'owner_bound' },
+    { name: 'non-null nonterminal result', state: eligibleResponse({ product_result: 'passed' }).body, phase: 'owner_bound' },
+    { name: 'active tasks', state: eligibleResponse({ active_tasks: 1 }).body, phase: 'owner_bound' },
+    { name: 'pending outbox', state: eligibleResponse({ pending_outbox: 1 }).body, phase: 'owner_bound' },
+    { name: 'terminal result mismatch', state: terminalResponse({ teardown_result: 'failed' }).body, phase: 'lease_terminal' },
+    { name: 'terminal version not forward', state: terminalResponse({ state_version: 2 }).body, phase: 'lease_terminal' },
+  ];
+  for (const scenario of cases) {
+    const testInfo = fakeTestInfo();
+    const { teardown, calls, reports } = harness({
+      testInfo,
+      acknowledge: { status: 503, body: { error: 'CANARY_CONFLICT_ACK' } },
+      state: { status: 200, body: scenario.state },
+    });
+    await registerAndBind(teardown);
+    const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+    assertUnresolvedError(error, 'acknowledgement_state_conflict');
+    assert.equal(acknowledgementPosts(calls).length, 1, scenario.name);
+    assert.equal(stateReadCalls(calls).length, 1, scenario.name);
+    const outcome = reportWithName(reports, 'cleanup-acknowledgement-outcome').record;
+    assert.equal(outcome.failure_code, 'acknowledgement_state_conflict', scenario.name);
+    assert.equal(outcome.last_phase, scenario.phase, scenario.name);
+    assert.equal(outcome.last_state_version, scenario.state.state_version, scenario.name);
+    assert.equal(outcome.last_active_tasks, scenario.state.active_tasks, scenario.name);
+    assert.equal(outcome.last_pending_outbox, scenario.state.pending_outbox, scenario.name);
+    assert.equal(outcome.business_cleanup, 'left_open', scenario.name);
+    assert.equal(readAttemptBusinessCleanup(testInfo).state, 'open', scenario.name);
+    assert.equal(readAttemptBusinessCleanup(testInfo).failureCode, 'acknowledgement_state_conflict', scenario.name);
+    assert.equal(JSON.stringify(reports).includes('CANARY'), false, scenario.name);
+  }
+});
+
+test('a generation conflict on the replay stops at two POSTs and two state reads', async () => {
+  let posts = 0;
+  const { teardown, calls, reports } = harness({
+    acknowledge: () => {
+      posts += 1;
+      return posts === 1
+        ? { status: 503, body: { error: 'edge unavailable' } }
+        : { status: 409, body: { error: 'LEASE_FENCED', detail: 'CANARY_REPLAY_CONFLICT' } };
+    },
+    state: () => eligibleResponse(),
+  });
+  await registerAndBind(teardown);
+  const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+
+  assertUnresolvedError(error, 'acknowledgement_refused');
+  assert.equal(acknowledgementPosts(calls).length, 2);
+  assert.equal(stateReadCalls(calls).length, 2);
+  assert.equal(reportWithName(reports, 'cleanup-acknowledgement-outcome').record.failure_code,
+    'acknowledgement_refused');
+  assert.equal(JSON.stringify(reports).includes('CANARY_REPLAY_CONFLICT'), false);
+});
+
+test('malformed or mismatched direct 200 responses never succeed and never replay', async () => {
+  const cases = [
+    { name: 'non-JSON', body: 'not json CANARY_DIRECT_BODY' },
+    {
+      name: 'missing fields',
+      body: {
+        operation_id: 'op-1',
+        phase: 'lease_terminal',
+        product_result: 'passed',
+        teardown_result: 'passed',
+        scope_state: 'released',
+      },
+    },
+    { name: 'wrong operation id', body: terminalResponse({ operation_id: 'op-2' }).body },
+    { name: 'wrong phase', body: terminalResponse({ phase: 'owner_bound' }).body },
+    { name: 'wrong result triple', body: terminalResponse({ teardown_result: 'failed' }).body },
+  ];
+  for (const scenario of cases) {
+    const testInfo = fakeTestInfo();
+    const { teardown, calls, reports } = harness({
+      testInfo,
+      acknowledge: { status: 200, body: scenario.body },
+      state: () => eligibleResponse(),
+    });
+    await registerAndBind(teardown);
+    const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+    assertUnresolvedError(error, 'acknowledgement_refused');
+    assert.equal(acknowledgementPosts(calls).length, 1, scenario.name);
+    assert.equal(stateReadCalls(calls).length, 1, scenario.name);
+    assert.equal(reportWithName(reports, 'cleanup-acknowledgement-request') !== undefined, true, scenario.name);
+    assert.equal(reportWithName(reports, 'cleanup-acknowledgement-outcome').record.failure_code,
+      'acknowledgement_refused', scenario.name);
+    assert.equal(readAttemptBusinessCleanup(testInfo).state, 'open', scenario.name);
+    assert.equal(JSON.stringify(reports).includes('CANARY'), false, scenario.name);
+    assert.equal(error.message.includes('CANARY'), false, scenario.name);
+  }
+});
+
+test('non-200 2xx and 3xx statuses never authorize a replay', async () => {
+  const cases = [
+    { status: 201, body: terminalResponse().body },
+    { status: 204, body: undefined },
+    { status: 301, body: { location: 'https://CANARY_URL.invalid/redirect' } },
+  ];
+  for (const scenario of cases) {
+    const testInfo = fakeTestInfo();
+    const { teardown, calls, reports } = harness({
+      testInfo,
+      acknowledge: { status: scenario.status, body: scenario.body },
+      state: () => eligibleResponse(),
+    });
+    await registerAndBind(teardown);
+    const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+    assertUnresolvedError(error, 'acknowledgement_refused');
+    assert.equal(acknowledgementPosts(calls).length, 1, String(scenario.status));
+    assert.equal(stateReadCalls(calls).length, 1, String(scenario.status));
+    assert.equal(reportWithName(reports, 'cleanup-acknowledgement-outcome').record.post_attempts, 1);
+    assert.equal(reportWithName(reports, 'cleanup-acknowledgement-outcome').record.failure_code,
+      'acknowledgement_refused');
+    assert.equal(readAttemptBusinessCleanup(testInfo).state, 'open', String(scenario.status));
+    assert.equal(JSON.stringify(reports).includes('CANARY'), false, String(scenario.status));
+  }
+});
+
+test('Rule C confirms an exact terminal state with nonzero counts and records them as diagnostics', async () => {
+  const { teardown, calls, reports } = harness({
+    acknowledge: () => { throw new Error('transport lost'); },
+    state: () => terminalResponse({ active_tasks: 3, pending_outbox: 2 }),
+  });
+  await registerAndBind(teardown);
+  const result = await teardown.finalize('passed', 'Bearer token');
+
+  assert.equal(result.teardown_result, 'passed');
+  assert.equal(acknowledgementPosts(calls).length, 1);
+  assert.equal(stateReadCalls(calls).length, 1);
+  assert.deepEqual(reportWithName(reports, 'cleanup-acknowledgement-outcome').record, {
+    schema_version: 1,
+    record_type: 'anywear_e2e_cleanup_acknowledgement_outcome',
+    operation_id: 'op-1',
+    lease_generation: 7,
+    outcome: 'confirmed_by_state',
+    post_attempts: 1,
+    state_reads: 1,
+    failure_code: null,
+    last_phase: 'lease_terminal',
+    last_state_version: 9,
+    last_active_tasks: 3,
+    last_pending_outbox: 2,
+    business_cleanup: 'closed',
+  });
+});
+
+test('Rule C keeps a direct matching 200 terminal even with nonzero diagnostic counts', async () => {
+  const { teardown, calls, reports } = harness({
+    acknowledge: ({ body }) => acknowledgementResponse(body, { active_tasks: 4, pending_outbox: 1 }),
+  });
+  await registerAndBind(teardown);
+  const result = await teardown.finalize('passed', 'Bearer token');
+  assert.equal(result.teardown_result, 'passed');
+  assert.equal(acknowledgementPosts(calls).length, 1);
+  assert.equal(stateReadCalls(calls).length, 0);
+  assert.deepEqual(reports, []);
+});
+
+test('owner binding validates the baseline operation identity', async () => {
+  const cases = [
+    { name: 'malformed', bind: { status: 200, body: { operation_id: 'op-1', state_version: 2, phase: 'owner_bound' } }, message: /malformed/ },
+    {
+      name: 'different operation',
+      bind: eligibleResponse({ operation_id: 'op-2' }),
+      message: /does not match the registered operation/,
+    },
+    {
+      name: 'ineligible phase',
+      bind: eligibleResponse({ phase: 'registered' }),
+      message: /does not match the registered operation/,
+    },
+    {
+      name: 'non-null result',
+      bind: eligibleResponse({ product_result: 'passed' }),
+      message: /does not match the registered operation/,
+    },
+  ];
+  for (const scenario of cases) {
+    const testInfo = fakeTestInfo();
+    const { teardown, calls } = harness({ testInfo, bind: scenario.bind });
+    await teardown.register();
+    await assert.rejects(() => teardown.bindOwner(OWNER_SUB), scenario.message, scenario.name);
+    assert.equal(calls.length, 2, scenario.name);
+    assert.equal(acknowledgementPosts(calls).length, 0, scenario.name);
+    assert.equal(stateReadCalls(calls).length, 0, scenario.name);
+    assert.deepEqual(readAttemptBusinessCleanup(testInfo), {
+      email: scopedWorkerEmail,
+      state: 'open',
+    }, scenario.name);
+  }
+});
+
+test('a request-record persistence failure still permits terminal confirmation but forbids replay', async () => {
+  const confirmedInfo = fakeTestInfo();
+  const confirmed = harness({
+    testInfo: confirmedInfo,
+    acknowledge: () => { throw new Error('transport lost'); },
+    state: () => terminalResponse(),
+    reportAcknowledgement: (attachment) => {
+      if (attachment.name === 'cleanup-acknowledgement-request') throw new Error('CANARY_REQUEST_ATTACH');
+    },
+  });
+  await registerAndBind(confirmed.teardown);
+  const result = await confirmed.teardown.finalize('passed', 'Bearer token');
+  assert.equal(result.teardown_result, 'passed');
+  assert.equal(acknowledgementPosts(confirmed.calls).length, 1);
+  assert.equal(stateReadCalls(confirmed.calls).length, 1);
+  assert.deepEqual(confirmed.reports.map((entry) => entry.name), [
+    'cleanup-acknowledgement-request',
+    'cleanup-acknowledgement-outcome',
+  ]);
+  assert.equal(reportWithName(confirmed.reports, 'cleanup-acknowledgement-outcome').record.outcome,
+    'confirmed_by_state');
+  assert.deepEqual(readAttemptBusinessCleanup(confirmedInfo), {
+    email: scopedWorkerEmail,
+    state: 'closed',
+    teardownResult: 'passed',
+  });
+  assert.equal(JSON.stringify(confirmed.reports).includes('CANARY_REQUEST_ATTACH'), false);
+
+  const unresolvedInfo = fakeTestInfo();
+  const unresolved = harness({
+    testInfo: unresolvedInfo,
+    acknowledge: { status: 503, body: { error: 'edge unavailable' } },
+    state: () => eligibleResponse(),
+    reportAcknowledgement: (attachment) => {
+      if (attachment.name === 'cleanup-acknowledgement-request') throw new Error('CANARY_REQUEST_ATTACH');
+    },
+  });
+  await registerAndBind(unresolved.teardown);
+  const error = await rejectedBy(unresolved.teardown.finalize('passed', 'Bearer token'));
+  assertUnresolvedError(error, 'acknowledgement_not_persisted');
+  assert.equal(acknowledgementPosts(unresolved.calls).length, 1);
+  assert.equal(stateReadCalls(unresolved.calls).length, 1);
+  assert.deepEqual(unresolved.reports.map((entry) => entry.name), [
+    'cleanup-acknowledgement-request',
+    'cleanup-acknowledgement-outcome',
+  ]);
+  assert.equal(reportWithName(unresolved.reports, 'cleanup-acknowledgement-outcome').record.failure_code,
+    'acknowledgement_not_persisted');
+  assert.equal(readAttemptBusinessCleanup(unresolvedInfo).failureCode, 'acknowledgement_not_persisted');
+  assert.equal(JSON.stringify(unresolved.reports).includes('CANARY_REQUEST_ATTACH'), false);
+  assert.equal(error.message.includes('CANARY_REQUEST_ATTACH'), false);
+
+  const unavailableInfo = fakeTestInfo();
+  const unavailable = harness({
+    testInfo: unavailableInfo,
+    acknowledge: { status: 503, body: { error: 'edge unavailable' } },
+    state: { status: 503, body: { error: 'state unavailable' } },
+    reportAcknowledgement: (attachment) => {
+      if (attachment.name === 'cleanup-acknowledgement-request') throw new Error('CANARY_REQUEST_ATTACH');
+    },
+  });
+  await registerAndBind(unavailable.teardown);
+  const unavailableError = await rejectedBy(unavailable.teardown.finalize('passed', 'Bearer token'));
+  assertUnresolvedError(unavailableError, 'acknowledgement_not_persisted');
+  assert.equal(acknowledgementPosts(unavailable.calls).length, 1);
+  assert.equal(stateReadCalls(unavailable.calls).length, 1);
+  assert.equal(reportWithName(unavailable.reports, 'cleanup-acknowledgement-outcome').record.failure_code,
+    'acknowledgement_not_persisted');
+  assert.equal(readAttemptBusinessCleanup(unavailableInfo).failureCode, 'acknowledgement_not_persisted');
+});
+
+test('an outcome-attachment failure never overrides confirmation or masks an unresolved error', async () => {
+  const confirmedInfo = fakeTestInfo();
+  const confirmed = harness({
+    testInfo: confirmedInfo,
+    acknowledge: { status: 503, body: { error: 'edge unavailable' } },
+    state: () => terminalResponse(),
+    reportAcknowledgement: (attachment) => {
+      if (attachment.name === 'cleanup-acknowledgement-outcome') throw new Error('CANARY_OUTCOME_ATTACH');
+    },
+  });
+  await registerAndBind(confirmed.teardown);
+  const result = await confirmed.teardown.finalize('passed', 'Bearer token');
+  assert.equal(result.teardown_result, 'passed');
+  assert.deepEqual(confirmed.reports.map((entry) => entry.name), [
+    'cleanup-acknowledgement-request',
+    'cleanup-acknowledgement-outcome',
+  ]);
+  assert.deepEqual(readAttemptBusinessCleanup(confirmedInfo), {
+    email: scopedWorkerEmail,
+    state: 'closed',
+    teardownResult: 'passed',
+  });
+
+  const unresolvedInfo = fakeTestInfo();
+  const unresolved = harness({
+    testInfo: unresolvedInfo,
+    acknowledge: { status: 409, body: { error: 'LEASE_FENCED' } },
+    state: { status: 503, body: { error: 'unavailable' } },
+    reportAcknowledgement: (attachment) => {
+      if (attachment.name === 'cleanup-acknowledgement-outcome') throw new Error('CANARY_OUTCOME_ATTACH');
+    },
+  });
+  await registerAndBind(unresolved.teardown);
+  const error = await rejectedBy(unresolved.teardown.finalize('passed', 'Bearer token'));
+  assertUnresolvedError(error, 'acknowledgement_refused');
+  assert.equal(error.message.includes('CANARY_OUTCOME_ATTACH'), false);
+  assert.deepEqual(unresolved.reports.map((entry) => entry.name), [
+    'cleanup-acknowledgement-request',
+    'cleanup-acknowledgement-outcome',
+  ]);
+  assert.equal(readAttemptBusinessCleanup(unresolvedInfo).failureCode, 'acknowledgement_refused');
+});
+
+test('concurrent and repeated finalize calls share one latched success', async () => {
+  const { teardown, calls, deletes, reads } = harness();
+  await registerAndBind(teardown);
+  teardown.capture('wardrobe_item', 'item-1');
+  const first = teardown.finalize('passed', 'Bearer token');
+  const second = teardown.finalize('passed', 'Bearer token');
+  assert.strictEqual(first, second, 'concurrent callers share the same promise');
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.strictEqual(firstResult, secondResult);
+  const callsAfterSuccess = calls.length;
+  const deletesAfterSuccess = deletes.length;
+  const readsAfterSuccess = reads.length;
+  assert.equal(deletesAfterSuccess, 1);
+  assert.equal(readsAfterSuccess, 1);
+  assert.equal(acknowledgementPosts(calls).length, 1);
+
+  const later = await teardown.finalize('failed', 'Bearer token');
+  assert.strictEqual(later, firstResult);
+  assert.equal(calls.length, callsAfterSuccess);
+  assert.equal(deletes.length, deletesAfterSuccess);
+  assert.equal(reads.length, readsAfterSuccess);
+});
+
+test('concurrent and repeated finalize calls share one latched unresolved rejection', async () => {
+  const { teardown, calls, deletes, reads } = harness({
+    acknowledge: { status: 409, body: { error: 'LEASE_FENCED' } },
+    state: { status: 503, body: { error: 'unavailable' } },
+  });
+  await registerAndBind(teardown);
+  teardown.capture('wardrobe_item', 'item-1');
+  const first = teardown.finalize('passed', 'Bearer token');
+  const second = teardown.finalize('passed', 'Bearer token');
+  assert.strictEqual(first, second);
+  const [firstSettled, secondSettled] = await Promise.allSettled([first, second]);
+  assert.equal(firstSettled.status, 'rejected');
+  assert.equal(secondSettled.status, 'rejected');
+  assert.strictEqual(firstSettled.reason, secondSettled.reason);
+  assertUnresolvedError(firstSettled.reason, 'acknowledgement_refused');
+  const callsAfterRejection = calls.length;
+  const deletesAfterRejection = deletes.length;
+  const readsAfterRejection = reads.length;
+  assert.equal(deletesAfterRejection, 1);
+  assert.equal(readsAfterRejection, 1);
+  assert.equal(acknowledgementPosts(calls).length, 1);
+
+  const later = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+  assert.strictEqual(later, firstSettled.reason);
+  assert.equal(calls.length, callsAfterRejection);
+  assert.equal(deletes.length, deletesAfterRejection);
+  assert.equal(reads.length, readsAfterRejection);
+});
+
+test('registration and owner binding failures are never retried by the acknowledgement flow', async () => {
+  const registration = harness({
+    register: { status: 503, body: { error: 'CANARY_REGISTER' } },
+  });
+  await assert.rejects(() => registration.teardown.register(), /refused with 503/);
+  assert.equal(registration.calls.length, 1);
+  assert.equal(acknowledgementPosts(registration.calls).length, 0);
+  assert.equal(stateReadCalls(registration.calls).length, 0);
+
+  const bindingInfo = fakeTestInfo();
+  const binding = harness({
+    testInfo: bindingInfo,
+    bind: { status: 503, body: { error: 'CANARY_BIND' } },
+  });
+  await binding.teardown.register();
+  await assert.rejects(() => binding.teardown.bindOwner(OWNER_SUB), /refused with 503/);
+  assert.equal(binding.calls.length, 2);
+  assert.equal(acknowledgementPosts(binding.calls).length, 0);
+  assert.equal(stateReadCalls(binding.calls).length, 0);
+  assert.deepEqual(readAttemptBusinessCleanup(bindingInfo), {
+    email: scopedWorkerEmail,
+    state: 'open',
+  });
+});
+
+test('the request and outcome records never serialize raw transport, response, identity, or credential data', async () => {
+  const canaries = {
+    transport: 'CANARY_TRANSPORT_MESSAGE',
+    response: 'CANARY_RAW_RESPONSE',
+    stack: 'CANARY_RAW_STACK',
+    url: 'CANARY_RAW_URL',
+    email: 'CANARY_EMAIL',
+    subject: 'CANARY_SUBJECT',
+    secret: 'CANARY_SECRET',
+  };
+  const { teardown, reports } = harness({
+    acknowledge: {
+      status: 409,
+      body: {
+        error: canaries.response,
+        stack: canaries.stack,
+        url: canaries.url,
+        detail: canaries.transport,
+      },
+    },
+    state: eligibleResponse({
+      email: canaries.email,
+      subject: canaries.subject,
+      authorization: canaries.secret,
+    }),
+  });
+  await registerAndBind(teardown);
+  const error = await rejectedBy(teardown.finalize('passed', 'Bearer token'));
+  assertUnresolvedError(error, 'acknowledgement_refused');
+  const serialized = JSON.stringify(reports);
+  for (const canary of Object.values(canaries)) {
+    assert.equal(serialized.includes(canary), false);
+    assert.equal(error.message.includes(canary), false);
+  }
+  assert.equal(serialized.includes('X-AnyWear-Machine-Signature'), false);
+  assert.equal(serialized.includes('X-Request-Id'), false);
+  assert.equal(serialized.includes('Bearer'), false);
+  assert.equal(serialized.includes(SECRET.CLEANUP_MACHINE_AUTH_SECRET), false);
+});
+
+test('the real Playwright report adapter attaches both allowlisted records and propagates attach failure', async () => {
+  const attachments = [];
+  const testInfo = {
+    async attach(name, options) {
+      attachments.push({
+        name,
+        contentType: options.contentType,
+        body: JSON.parse(options.body),
+      });
+    },
+  };
+  let acknowledgements = 0;
+  const teardown = new DirectTeardown({
+    runScope: RUN_SCOPE,
+    testScope: 'wardrobe.spec.ts::scenario',
+    retryIndex: 0,
+    leaseId: 'lease-1',
+    leaseGeneration: 7,
+    expectedUsername: scopedWorkerEmail,
+    expectedEmail: scopedWorkerEmail,
+    serviceUrl: 'https://service.invalid',
+    request: {},
+    environment: SECRET,
+    testInfo,
+    reportAcknowledgement: createAcknowledgementReporter(testInfo),
+    io: async (path, init) => {
+      if (path.endsWith('/register')) {
+        return { status: 201, body: { operation_id: 'op-1', state_version: 1, phase: 'registered', intent_hash: 'hash', replayed: false } };
+      }
+      if (path.endsWith('/owner-binding')) return eligibleResponse();
+      if (path.endsWith('/state')) return eligibleResponse();
+      acknowledgements += 1;
+      if (acknowledgements === 1) return { status: 503, body: { error: 'edge unavailable' } };
+      return acknowledgementResponse(JSON.parse(init.data));
+    },
+  });
+  await registerAndBind(teardown);
+  const result = await teardown.finalize('passed', 'Bearer token');
+  assert.equal(result.teardown_result, 'passed');
+  assert.deepEqual(attachments.map((entry) => entry.name), [
+    'cleanup-acknowledgement-request',
+    'cleanup-acknowledgement-outcome',
+  ]);
+  assert.ok(attachments.every((entry) => entry.contentType === 'application/json'));
+  assert.deepEqual(Object.keys(attachments[0].body).sort(), REQUEST_RECORD_KEYS);
+  assert.deepEqual(Object.keys(attachments[1].body).sort(), OUTCOME_RECORD_KEYS);
+  assert.equal(attachments[0].body.acknowledgement_body, exactAcknowledgementBody());
+  assert.equal(attachments[0].body.body_sha256,
+    createHash('sha256').update(exactAcknowledgementBody(), 'utf8').digest('hex'));
+  assert.equal(attachments[1].body.outcome, 'committed_after_replay');
+  assert.equal(attachments[1].body.business_cleanup, 'closed');
+
+  const failingReporter = createAcknowledgementReporter({
+    async attach() { throw new Error('CANARY_ATTACH_FAILURE'); },
+  });
+  await assert.rejects(
+    () => failingReporter({
+      name: 'cleanup-acknowledgement-request',
+      record: attachments[0].body,
+    }),
+    /CANARY_ATTACH_FAILURE/,
+  );
+});
+
+test('the three production constructors wire the required acknowledgement report adapter', () => {
+  for (const spec of ['wardrobe.spec.ts', 'vto.spec.ts', 'agent-chat.spec.ts']) {
+    const source = readFileSync(new URL(`../tests/${spec}`, import.meta.url), 'utf8');
+    assert.match(source, /from '\.\/support\/cleanup-acknowledgement-report\.js'/);
+    assert.match(source, /reportAcknowledgement: createAcknowledgementReporter\(testInfo\)/);
+  }
 });
