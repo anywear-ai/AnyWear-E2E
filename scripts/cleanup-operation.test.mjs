@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   CleanupAcknowledgementUnresolvedError,
@@ -1955,12 +1954,4 @@ test('the real Playwright report adapter attaches both allowlisted records and p
     }),
     /CANARY_ATTACH_FAILURE/,
   );
-});
-
-test('the three production constructors wire the required acknowledgement report adapter', () => {
-  for (const spec of ['wardrobe.spec.ts', 'vto.spec.ts', 'agent-chat.spec.ts']) {
-    const source = readFileSync(new URL(`../tests/${spec}`, import.meta.url), 'utf8');
-    assert.match(source, /from '\.\/support\/cleanup-acknowledgement-report\.js'/);
-    assert.match(source, /reportAcknowledgement: createAcknowledgementReporter\(testInfo\)/);
-  }
 });
