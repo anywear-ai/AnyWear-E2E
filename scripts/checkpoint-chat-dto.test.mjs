@@ -50,17 +50,7 @@ const CAPABILITIES = {
   structured_proposals: { version: 1, min_client_version: 28 },
   task_activity: { version: 1, min_client_version: 28 },
   conversations: { version: 1, enabled: true },
-  image_input: {
-    available: true,
-    types: ['image/jpeg', 'image/png', 'image/webp'],
-    max_bytes: 10_485_760,
-    min_side_px: 64,
-    max_side_px: 8192,
-    max_pixels: 50_000_000,
-    max_images_per_message: 4,
-    vision_model_configured: true,
-  },
-  image_output: { max_images_per_message: 4 },
+  image_input: { available: true },
 };
 
 const ACTION_PART = {
@@ -109,7 +99,7 @@ test('#559 parser reads the exact durable-checkpoint capabilities and rejects Op
   assert.deepEqual(parsed.checkpointMemory, { version: 1, minClientVersion: 28 });
   assert.deepEqual(parsed.structuredProposals, { version: 1, minClientVersion: 28 });
   assert.deepEqual(parsed.taskActivity, { version: 1, minClientVersion: 28 });
-  assert.equal(parsed.imageInput.maxImagesPerMessage, 4);
+  assert.equal(parsed.imageInput.available, true);
   assert.throws(
     () => parseAgentCapabilities({ ...CAPABILITIES, durable_messages: { version: 1, min_client_version: 26 } }, 'fixture'),
     /not exactly/,
@@ -121,8 +111,8 @@ test('#559 parser reads the exact durable-checkpoint capabilities and rejects Op
   );
   assert.throws(() => parseAgentCapabilities({ ...CAPABILITIES, chat_protocol: 'durable-messages-v1' }, 'fixture'), /chat_protocol/);
   assert.throws(
-    () => parseAgentCapabilities({ ...CAPABILITIES, image_input: { ...CAPABILITIES.image_input, max_bytes: 1 } }, 'fixture'),
-    /image_input bounds/,
+    () => parseAgentCapabilities({ ...CAPABILITIES, image_input: { available: 'true' } }, 'fixture'),
+    /image_input\.available is not a boolean/,
   );
 });
 

@@ -242,17 +242,6 @@ export async function assertAgentHealthy(
 
 export interface AgentImageInputCapability {
   readonly available: boolean;
-  readonly visionModelConfigured: boolean;
-  readonly types: readonly string[];
-  readonly maxBytes: number;
-  readonly minSidePx: number;
-  readonly maxSidePx: number;
-  readonly maxPixels: number;
-  readonly maxImagesPerMessage: number;
-}
-
-export interface AgentImageOutputCapability {
-  readonly maxImagesPerMessage: number;
 }
 
 export interface AgentCapabilityGate {
@@ -270,7 +259,6 @@ export interface AgentCapabilities {
   readonly taskActivity: AgentCapabilityGate;
   readonly conversations: { readonly version: number; readonly enabled: boolean };
   readonly imageInput: AgentImageInputCapability;
-  readonly imageOutput: AgentImageOutputCapability;
 }
 
 /**
@@ -285,37 +273,9 @@ export function parseAgentCapabilities(body: unknown, where: string): AgentCapab
   if (imageInputRaw.available !== true && imageInputRaw.available !== false) {
     throw new Error(`${where}: image_input.available is not a boolean`);
   }
-  if (typeof imageInputRaw.vision_model_configured !== 'boolean') {
-    throw new Error(`${where}: image_input.vision_model_configured is not a boolean`);
-  }
-  if (!Array.isArray(imageInputRaw.types)
-    || imageInputRaw.types.length !== 3
-    || imageInputRaw.types[0] !== 'image/jpeg'
-    || imageInputRaw.types[1] !== 'image/png'
-    || imageInputRaw.types[2] !== 'image/webp') {
-    throw new Error(`${where}: image_input.types is not exactly image/jpeg, image/png, image/webp`);
-  }
   const imageInput: AgentImageInputCapability = {
     available: imageInputRaw.available,
-    visionModelConfigured: imageInputRaw.vision_model_configured,
-    types: imageInputRaw.types as string[],
-    maxBytes: assertInteger(imageInputRaw.max_bytes, where, 'image_input.max_bytes', 1),
-    minSidePx: assertInteger(imageInputRaw.min_side_px, where, 'image_input.min_side_px', 0),
-    maxSidePx: assertInteger(imageInputRaw.max_side_px, where, 'image_input.max_side_px', 1),
-    maxPixels: assertInteger(imageInputRaw.max_pixels, where, 'image_input.max_pixels', 1),
-    maxImagesPerMessage: assertInteger(imageInputRaw.max_images_per_message, where, 'image_input.max_images_per_message', 1),
   };
-  if (imageInput.maxBytes !== 10_485_760 || imageInput.minSidePx !== 64 || imageInput.maxSidePx !== 8192
-    || imageInput.maxPixels !== 50_000_000 || imageInput.maxImagesPerMessage !== 4) {
-    throw new Error(`${where}: image_input bounds are not the contracted 10485760/64/8192/50000000/4`);
-  }
-  const imageOutputRaw = assertRecord(record.image_output, where, 'image_output');
-  const imageOutput: AgentImageOutputCapability = {
-    maxImagesPerMessage: assertInteger(imageOutputRaw.max_images_per_message, where, 'image_output.max_images_per_message', 1),
-  };
-  if (imageOutput.maxImagesPerMessage !== 4) {
-    throw new Error(`${where}: image_output.max_images_per_message is not 4`);
-  }
   const conversationsRaw = assertRecord(record.conversations, where, 'conversations');
   if (conversationsRaw.version !== 1 || conversationsRaw.enabled !== true) {
     throw new Error(`${where}: conversations is not the contracted {version: 1, enabled: true}`);
@@ -337,7 +297,6 @@ export function parseAgentCapabilities(body: unknown, where: string): AgentCapab
     taskActivity: validated.taskActivity,
     conversations: { version: conversationsRaw.version, enabled: conversationsRaw.enabled },
     imageInput,
-    imageOutput,
   };
 }
 

@@ -136,7 +136,7 @@ function sortedUnique(values, where, field) {
 export const CHECKPOINT_CAPABILITY_KEYS = Object.freeze([
   'chat_protocol', 'min_client_version', 'durable_checkpoint', 'checkpoint_memory',
   'structured_proposals', 'task_activity',
-  'conversations', 'image_input', 'image_output',
+  'conversations', 'image_input',
 ]);
 
 function assertExactKeys(value, expected, where, field) {
@@ -201,12 +201,9 @@ export function validateCheckpointCapabilities(body, where = 'GET /chat/capabili
     throw new Error(`${where}: conversations is not {version: 1, enabled: true} (${JSON.stringify(conversations)})`);
   }
   const imageInput = assertObject(value.image_input, where, 'image_input');
+  assertExactKeys(imageInput, ['available'], where, 'image_input');
   if (imageInput.available !== true && imageInput.available !== false) {
     throw new Error(`${where}: image_input.available is not a boolean`);
-  }
-  const imageOutput = assertObject(value.image_output, where, 'image_output');
-  if (imageOutput.max_images_per_message !== 4) {
-    throw new Error(`${where}: image_output.max_images_per_message is not 4`);
   }
   return {
     chatProtocol: CHECKPOINT_MEMORY_PROTOCOL,

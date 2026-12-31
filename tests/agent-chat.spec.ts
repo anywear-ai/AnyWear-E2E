@@ -1482,9 +1482,8 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
     expect(capabilities.structuredProposals, 'positive native structured-proposal capability').toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.taskActivity, 'positive O7 compact task-activity capability').toEqual({ version: 1, minClientVersion: 28 });
     expect(capabilities.conversations).toEqual({ version: 1, enabled: true });
-    expect(capabilities.imageInput.maxImagesPerMessage).toBe(4);
-    expect(typeof capabilities.imageInput.visionModelConfigured).toBe('boolean');
-    expect(capabilities.imageOutput.maxImagesPerMessage).toBe(4);
+    expect(capabilities.imageInput, 'image_input advertises only its availability gate').toEqual({ available: expect.any(Boolean) });
+    expect(typeof capabilities.imageInput.available, 'image availability is a boolean, never required true').toBe('boolean');
 
     // The Service's own statement: global compiled floor 27 and Recovery-A schema 34.
     const deployment = await readServiceDeployment(page.request, serviceUrl);
