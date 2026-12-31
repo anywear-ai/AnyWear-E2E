@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { APIResponse, Browser, Locator, Page, Route } from '@playwright/test';
 import { requireEnvironment, type TestAccount } from './support/account.js';
 import { CLIENT_VERSION_HEADER, CLIENT_VERSION_HEADERS } from './support/client-version.js';
+import { createAcknowledgementReporter } from './support/cleanup-acknowledgement-report.js';
 import {
   DirectTeardown,
   quarantinesScope,
@@ -1361,6 +1362,7 @@ function useCheckpointChatAttempt(): void {
       serviceUrl,
       request: page.request,
       testInfo,
+      reportAcknowledgement: createAcknowledgementReporter(testInfo),
     });
     await teardown.register();
     const health = await assertAgentHealthy(page.request, serviceUrl);

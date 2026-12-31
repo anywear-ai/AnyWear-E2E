@@ -1,10 +1,17 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import type { APIRequestContext } from '@playwright/test';
 import {
+  annotateOpenAttemptBusinessCleanup,
   bindAttemptBusinessCleanup,
   closeAttemptBusinessCleanup,
   type AttemptKey,
 } from './attempt-cleanup-registry.ts';
+import type {
+  CleanupAcknowledgementFailureCode,
+  CleanupAcknowledgementOutcomeRecord,
+  CleanupAcknowledgementRequestRecord,
+  ReportAcknowledgement,
+} from './cleanup-acknowledgement-report.ts';
 import { CLIENT_VERSION_HEADERS } from './client-version.ts';
 
 /**
@@ -126,9 +133,47 @@ const DEFAULT_TTL_MS = 120_000;
 const MAX_ID_LENGTH = 128;
 const RUN_SCOPE = /^[1-9][0-9]{0,19}-[1-9][0-9]{0,5}-[a-f0-9]{16}$/;
 const SUBJECT = /^[a-f0-9-]{36}$/;
+const MAX_ACKNOWLEDGEMENT_POSTS = 2;
+const MAX_ACKNOWLEDGEMENT_STATE_READS = 2;
+
+/** The Service phases from which a terminal acknowledgement may still commit. */
+export const ACKNOWLEDGEMENT_ELIGIBLE_PHASES = [
+  'owner_bound',
+  'resource_capture_open',
+  'teardown_claimed',
+  'business_cleanup_committed',
+  'identity_delete_pending',
+  'identity_absence_verified',
+] as const;
+
+const ACKNOWLEDGEMENT_ELIGIBLE_PHASE_SET = new Set<string>(ACKNOWLEDGEMENT_ELIGIBLE_PHASES);
+const OBSERVED_ACKNOWLEDGEMENT_PHASES = new Set<string>([
+  'registered',
+  ...ACKNOWLEDGEMENT_ELIGIBLE_PHASES,
+  'lease_terminal',
+]);
 
 function bodyDigest(body: string): string {
   return createHash('sha256').update(body, 'utf8').digest('hex');
+}
+
+function operationStateOf(body: unknown): OperationState | undefined {
+  if (body === null || typeof body !== 'object') return undefined;
+  const candidate = body as Partial<OperationState>;
+  if (typeof candidate.operation_id !== 'string' || candidate.operation_id.length < 1 || candidate.operation_id.length > MAX_ID_LENGTH) return undefined;
+  if (!Number.isInteger(candidate.state_version) || (candidate.state_version as number) < 1) return undefined;
+  if (typeof candidate.phase !== 'string' || candidate.phase.length < 1) return undefined;
+  for (const key of ['product_result', 'teardown_result', 'scope_state'] as const) {
+    const value = candidate[key];
+    if (value !== null && typeof value !== 'string') return undefined;
+  }
+  if (!Number.isInteger(candidate.active_tasks) || (candidate.active_tasks as number) < 0) return undefined;
+  if (!Number.isInteger(candidate.pending_outbox) || (candidate.pending_outbox as number) < 0) return undefined;
+  return candidate as OperationState;
+}
+
+function recordedPhase(phase: string): string | null {
+  return OBSERVED_ACKNOWLEDGEMENT_PHASES.has(phase) ? phase : null;
 }
 
 function machineAuthSignatureInput(fields: {
@@ -222,6 +267,11 @@ export interface DirectTeardownOptions {
    * only used as the per-attempt key.
    */
   testInfo: AttemptKey;
+  /**
+   * Required compile-time seam for the two acknowledgement attachments. The
+   * production adapter keeps Playwright's `TestInfo` opaque to this class.
+   */
+  reportAcknowledgement: ReportAcknowledgement;
   environment?: NodeJS.ProcessEnv;
   /** Overrides for tests; the Playwright request context is used otherwise. */
   io?: DirectTeardownIo;
@@ -276,6 +326,32 @@ export interface DirectTeardownResult {
 export interface DirectTeardownCall {
   status: number;
   body: unknown;
+}
+
+type MachineCallOutcome =
+  | { kind: 'response'; status: number; body: unknown }
+  | { kind: 'transport' };
+
+interface OwnerBindingBaseline {
+  stateVersion: number;
+}
+
+/**
+ * A sanitized unresolved-acknowledgement failure.
+ *
+ * It names only the registered cleanup operation and the closed failure code:
+ * no response body, transport message, request header, URL, email or subject.
+ */
+export class CleanupAcknowledgementUnresolvedError extends Error {
+  readonly operationId: string;
+  readonly failureCode: CleanupAcknowledgementFailureCode;
+
+  constructor(operationId: string, failureCode: CleanupAcknowledgementFailureCode) {
+    super(`Cleanup acknowledgement unresolved for operation ${operationId}: ${failureCode}`);
+    this.name = 'CleanupAcknowledgementUnresolvedError';
+    this.operationId = operationId;
+    this.failureCode = failureCode;
+  }
 }
 
 /** Injected transport for the machine-authenticated operation surface. */
@@ -419,7 +495,8 @@ export class DirectTeardown {
   private readonly environment: NodeJS.ProcessEnv;
   private readonly refs: ResourceRef[] = [];
   private operationId: string | undefined;
-  private finalized: DirectTeardownResult | undefined;
+  private ownerBindingBaseline: OwnerBindingBaseline | undefined;
+  private finalizePromise: Promise<DirectTeardownResult> | undefined;
 
   constructor(options: DirectTeardownOptions) {
     if (!RUN_SCOPE.test(options.runScope)) throw new Error('Cleanup operation run scope is invalid');
@@ -446,8 +523,12 @@ export class DirectTeardown {
     return headers;
   }
 
-  async call(capability: MachineAuthCapability, method: 'post' | 'get', path: string, payload?: unknown): Promise<DirectTeardownCall> {
-    const body = payload === undefined ? '' : JSON.stringify(payload);
+  private async send(
+    capability: MachineAuthCapability,
+    method: 'post' | 'get',
+    path: string,
+    body: string,
+  ): Promise<DirectTeardownCall> {
     const { request, serviceUrl } = this.options;
     if (this.options.io) {
       return this.options.io(path, { method, headers: this.headers(capability, body), ...(method === 'get' ? {} : { data: body }) });
@@ -460,6 +541,11 @@ export class DirectTeardown {
     let parsed: unknown;
     try { parsed = await response.json(); } catch { parsed = undefined; }
     return { status: response.status(), body: parsed };
+  }
+
+  async call(capability: MachineAuthCapability, method: 'post' | 'get', path: string, payload?: unknown): Promise<DirectTeardownCall> {
+    const body = payload === undefined ? '' : JSON.stringify(payload);
+    return this.send(capability, method, path, body);
   }
 
   /** Register before the first identity provisioning or business side effect. */
@@ -495,7 +581,19 @@ export class DirectTeardown {
       owner_sub: ownerSub,
     });
     if (status !== 200) throw new Error('Cleanup owner binding refused with ' + status);
-    return body as OperationState;
+    const state = operationStateOf(body);
+    if (!state) throw new Error('Cleanup owner binding response is malformed');
+    if (state.operation_id !== operationId
+      || !ACKNOWLEDGEMENT_ELIGIBLE_PHASE_SET.has(state.phase)
+      || state.product_result !== null
+      || state.teardown_result !== null
+      || state.scope_state !== null) {
+      throw new Error('Cleanup owner binding response does not match the registered operation');
+    }
+    this.ownerBindingBaseline = {
+      stateVersion: state.state_version,
+    };
+    return state;
   }
 
   /** Record one exact created resource ID. Duplicate refs collapse. */
@@ -505,11 +603,28 @@ export class DirectTeardown {
     if (!this.refs.some((existing) => existing.kind === kind && existing.id === id)) this.refs.push(ref);
   }
 
-  async readState(): Promise<OperationState> {
+  private async requestOperationState(): Promise<MachineCallOutcome> {
     const operationId = this.requireOperation();
-    const { status, body } = await this.call('operation:acknowledge', 'get', '/cleanup-operations/' + encodeURIComponent(operationId) + '/state');
-    if (status !== 200) throw new Error('Cleanup operation state read refused with ' + status);
-    return body as OperationState;
+    try {
+      const response = await this.send(
+        'operation:acknowledge',
+        'get',
+        '/cleanup-operations/' + encodeURIComponent(operationId) + '/state',
+        '',
+      );
+      return { kind: 'response', status: response.status, body: response.body };
+    } catch {
+      return { kind: 'transport' };
+    }
+  }
+
+  async readState(): Promise<OperationState> {
+    const outcome = await this.requestOperationState();
+    if (outcome.kind === 'transport') throw new Error('Cleanup operation state read failed');
+    if (outcome.status !== 200) throw new Error('Cleanup operation state read refused with ' + outcome.status);
+    const state = operationStateOf(outcome.body);
+    if (!state) throw new Error('Cleanup operation state read response is malformed');
+    return state;
   }
 
   /**
@@ -676,24 +791,224 @@ export class DirectTeardown {
    * it, so a refused acknowledgement leaves the attempt's declaration open and
    * its lease fails closed.
    */
+  private async postAcknowledgement(body: string): Promise<MachineCallOutcome> {
+    try {
+      const response = await this.send(
+        'operation:acknowledge',
+        'post',
+        '/cleanup-operations/acknowledge',
+        body,
+      );
+      return { kind: 'response', status: response.status, body: response.body };
+    } catch {
+      return { kind: 'transport' };
+    }
+  }
+
+  private retryableAcknowledgementOutcome(outcome: MachineCallOutcome): boolean {
+    return outcome.kind === 'transport'
+      || (outcome.kind === 'response' && outcome.status >= 500 && outcome.status <= 599);
+  }
+
+  private async reportAcknowledgementOutcome(record: CleanupAcknowledgementOutcomeRecord): Promise<void> {
+    try {
+      await this.options.reportAcknowledgement({
+        name: 'cleanup-acknowledgement-outcome',
+        record,
+      });
+    } catch {
+      // Best effort: an outcome-report failure never changes the teardown result
+      // and never masks the unresolved acknowledgement error.
+    }
+  }
+
   private async acknowledge(productResult: ProductResult, teardownResult: TeardownResult, quarantineReason?: string): Promise<OperationState> {
     const operationId = this.requireOperation();
     const scopeState: ScopeState = teardownResult === 'passed' ? 'released' : 'quarantined';
-    const { status, body } = await this.call('operation:acknowledge', 'post', '/cleanup-operations/acknowledge', {
+    // Freeze the seven-field body once. Every POST below carries these exact bytes,
+    // and the digest is over the UTF-8 bytes of this one serialization.
+    const acknowledgementBody = JSON.stringify({
       operation_id: operationId,
       lease_generation: this.options.leaseGeneration,
       product_result: productResult,
       teardown_result: teardownResult,
       scope_state: scopeState,
-      resource_refs: this.refs,
+      resource_refs: this.refs.map((ref) => ({ ...ref })),
       quarantine_reason: quarantineReason ?? null,
     });
-    if (status !== 200) throw new Error('Cleanup acknowledgement refused with ' + status);
-    closeAttemptBusinessCleanup(this.options.testInfo, {
-      teardownResult,
-      ...(quarantineReason ? { reason: quarantineReason } : {}),
+    const acknowledgementBodySha256 = bodyDigest(acknowledgementBody);
+    const baseline = this.ownerBindingBaseline;
+    const requestRecord: CleanupAcknowledgementRequestRecord | undefined = baseline ? {
+      schema_version: 1,
+      record_type: 'anywear_e2e_cleanup_acknowledgement_request',
+      operation_id: operationId,
+      lease_generation: this.options.leaseGeneration,
+      recorded_state_version: baseline.stateVersion,
+      acknowledgement_body: acknowledgementBody,
+      body_sha256: acknowledgementBodySha256,
+    } : undefined;
+    const counts = { postAttempts: 0, stateReads: 0 };
+    let lastState: OperationState | undefined;
+
+    const rememberState = (outcome: MachineCallOutcome): OperationState | undefined => {
+      if (outcome.kind !== 'response') return undefined;
+      const state = operationStateOf(outcome.body);
+      if (state) lastState = state;
+      return state;
+    };
+
+    const matchesIntendedResult = (state: OperationState): boolean => (
+      state.product_result === productResult
+      && state.teardown_result === teardownResult
+      && state.scope_state === scopeState
+    );
+
+    const directConfirmation = (outcome: MachineCallOutcome, state: OperationState | undefined): state is OperationState => (
+      outcome.kind === 'response'
+      && outcome.status === 200
+      && state !== undefined
+      && state.operation_id === operationId
+      && state.phase === 'lease_terminal'
+      && matchesIntendedResult(state)
+      && (baseline === undefined || state.state_version > baseline.stateVersion)
+    );
+
+    const terminalConfirmation = (state: OperationState): boolean => (
+      baseline !== undefined
+      && state.operation_id === operationId
+      && state.phase === 'lease_terminal'
+      && state.state_version > baseline.stateVersion
+      && matchesIntendedResult(state)
+    );
+
+    const outcomeRecord = (
+      outcome: CleanupAcknowledgementOutcomeRecord['outcome'],
+      failureCode: CleanupAcknowledgementFailureCode | null,
+      state: OperationState | undefined,
+    ): CleanupAcknowledgementOutcomeRecord => ({
+      schema_version: 1,
+      record_type: 'anywear_e2e_cleanup_acknowledgement_outcome',
+      operation_id: operationId,
+      lease_generation: this.options.leaseGeneration,
+      outcome,
+      post_attempts: counts.postAttempts,
+      state_reads: counts.stateReads,
+      failure_code: failureCode,
+      last_phase: state ? recordedPhase(state.phase) : null,
+      last_state_version: state?.state_version ?? null,
+      last_active_tasks: state?.active_tasks ?? null,
+      last_pending_outbox: state?.pending_outbox ?? null,
+      business_cleanup: outcome === 'unresolved' ? 'left_open' : 'closed',
     });
-    return body as OperationState;
+
+    const confirm = async (
+      outcome: 'confirmed_by_state' | 'committed_after_replay',
+      state: OperationState,
+    ): Promise<OperationState> => {
+      await this.reportAcknowledgementOutcome(outcomeRecord(outcome, null, state));
+      closeAttemptBusinessCleanup(this.options.testInfo, {
+        teardownResult,
+        ...(quarantineReason ? { reason: quarantineReason } : {}),
+      });
+      return state;
+    };
+
+    const unresolved = async (
+      failureCode: CleanupAcknowledgementFailureCode,
+      state: OperationState | undefined = lastState,
+    ): Promise<never> => {
+      await this.reportAcknowledgementOutcome(outcomeRecord('unresolved', failureCode, state));
+      annotateOpenAttemptBusinessCleanup(this.options.testInfo, { failureCode, operationId });
+      throw new CleanupAcknowledgementUnresolvedError(operationId, failureCode);
+    };
+
+    const post = async (): Promise<MachineCallOutcome> => {
+      counts.postAttempts += 1;
+      return this.postAcknowledgement(acknowledgementBody);
+    };
+
+    const readStateOnce = async (): Promise<
+      | { kind: 'unavailable' }
+      | { kind: 'terminal'; state: OperationState }
+      | { kind: 'eligible'; state: OperationState }
+      | { kind: 'conflict'; state: OperationState }
+    > => {
+      if (counts.stateReads >= MAX_ACKNOWLEDGEMENT_STATE_READS) return { kind: 'unavailable' };
+      counts.stateReads += 1;
+      const outcome = await this.requestOperationState();
+      const state = rememberState(outcome);
+      if (outcome.kind !== 'response' || outcome.status !== 200) return { kind: 'unavailable' };
+      if (!state) return { kind: 'unavailable' };
+      if (terminalConfirmation(state)) return { kind: 'terminal', state };
+      if (state.operation_id !== operationId) return { kind: 'conflict', state };
+      if (!ACKNOWLEDGEMENT_ELIGIBLE_PHASE_SET.has(state.phase)) return { kind: 'conflict', state };
+      if (baseline === undefined || state.state_version !== baseline.stateVersion) return { kind: 'conflict', state };
+      if (state.product_result !== null || state.teardown_result !== null || state.scope_state !== null) {
+        return { kind: 'conflict', state };
+      }
+      if (state.active_tasks !== 0 || state.pending_outbox !== 0) return { kind: 'conflict', state };
+      return { kind: 'eligible', state };
+    };
+
+    const firstOutcome = await post();
+    const firstState = rememberState(firstOutcome);
+    if (directConfirmation(firstOutcome, firstState)) {
+      // A validated matching 200 is authoritative: no state GET and no report call.
+      closeAttemptBusinessCleanup(this.options.testInfo, {
+        teardownResult,
+        ...(quarantineReason ? { reason: quarantineReason } : {}),
+      });
+      return firstState;
+    }
+
+    // Persist the exact request before any read or replay can be used to resolve
+    // the uncertainty. A persistence failure forbids replay but not read-only
+    // terminal confirmation.
+    let persisted = false;
+    if (requestRecord) {
+      try {
+        await this.options.reportAcknowledgement({
+          name: 'cleanup-acknowledgement-request',
+          record: requestRecord,
+        });
+        persisted = true;
+      } catch {
+        persisted = false;
+      }
+    }
+
+    const firstRead = await readStateOnce();
+    if (firstRead.kind === 'terminal') return confirm('confirmed_by_state', firstRead.state);
+    if (!this.retryableAcknowledgementOutcome(firstOutcome)) {
+      return unresolved('acknowledgement_refused');
+    }
+    if (!persisted) return unresolved('acknowledgement_not_persisted');
+
+    if (firstRead.kind === 'eligible') {
+      if (counts.postAttempts >= MAX_ACKNOWLEDGEMENT_POSTS) {
+        return unresolved('acknowledgement_retry_budget_exhausted', firstRead.state);
+      }
+
+      // Exactly one replay with the identical bytes and fresh machine authorization.
+      const replayOutcome = await post();
+      const replayState = rememberState(replayOutcome);
+      if (directConfirmation(replayOutcome, replayState)) {
+        return confirm('committed_after_replay', replayState);
+      }
+
+      // One read after each non-confirmed POST, never retried on its own.
+      const secondRead = await readStateOnce();
+      if (secondRead.kind === 'terminal') return confirm('committed_after_replay', secondRead.state);
+      if (!this.retryableAcknowledgementOutcome(replayOutcome)) {
+        return unresolved('acknowledgement_refused');
+      }
+      if (secondRead.kind === 'unavailable') return unresolved('acknowledgement_state_unavailable');
+      if (secondRead.kind === 'conflict') return unresolved('acknowledgement_state_conflict', secondRead.state);
+      return unresolved('acknowledgement_retry_budget_exhausted', secondRead.state);
+    }
+
+    if (firstRead.kind === 'unavailable') return unresolved('acknowledgement_state_unavailable');
+    return unresolved('acknowledgement_state_conflict', firstRead.state);
   }
 
   /**
@@ -711,8 +1026,7 @@ export class DirectTeardown {
    * The acknowledgement still carries the refs in capture order, because it
    * reports what the attempt created rather than how teardown released it.
    */
-  async finalize(productResult: ProductResult, authorization?: string): Promise<DirectTeardownResult> {
-    if (this.finalized) return this.finalized;
+  private async finalizeOnce(productResult: ProductResult, authorization?: string): Promise<DirectTeardownResult> {
     const operationId = this.requireOperation();
     const captured = schemaDeleteOrder(this.refs);
 
@@ -743,7 +1057,7 @@ export class DirectTeardown {
 
     const scopeState: ScopeState = teardownResult === 'passed' ? 'released' : 'quarantined';
     await this.acknowledge(productResult, teardownResult, quarantineReason);
-    this.finalized = {
+    return {
       operation_id: operationId,
       product_result: productResult,
       teardown_result: teardownResult,
@@ -751,7 +1065,13 @@ export class DirectTeardown {
       ...(quarantineReason ? { quarantine_reason: quarantineReason } : {}),
       evidence,
     };
-    return this.finalized;
+  }
+
+  finalize(productResult: ProductResult, authorization?: string): Promise<DirectTeardownResult> {
+    if (!this.finalizePromise) {
+      this.finalizePromise = this.finalizeOnce(productResult, authorization);
+    }
+    return this.finalizePromise;
   }
 }
 
