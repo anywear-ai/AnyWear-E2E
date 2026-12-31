@@ -104,17 +104,7 @@ const CAPABILITIES = {
   structured_proposals: { version: 1, min_client_version: 28 },
   task_activity: { version: 1, min_client_version: 28 },
   conversations: { version: 1, enabled: true },
-  image_input: {
-    available: true,
-    types: ['image/jpeg', 'image/png', 'image/webp'],
-    max_bytes: 10_485_760,
-    min_side_px: 64,
-    max_side_px: 8192,
-    max_pixels: 50_000_000,
-    max_images_per_message: 4,
-    vision_model_configured: true,
-  },
-  image_output: { max_images_per_message: 4 },
+  image_input: { available: true },
 };
 
 test('#559 tuple is Client 28 / Agent chat floor 28 / Service global floor 27', () => {
@@ -198,6 +188,16 @@ test('#559 capability JSON rejects the retired Option S members and any changed 
   assert.throws(
     () => validateCheckpointCapabilities({ ...CAPABILITIES, try_on_selection: { version: 1, min_client_version: 28 } }, 'fixture'),
     /not exactly/,
+  );
+});
+
+test('#559 image_input is exactly its availability gate and rejects an extra nested member', () => {
+  assert.throws(
+    () => validateCheckpointCapabilities({
+      ...CAPABILITIES,
+      image_input: { available: true, future_limit: 4 },
+    }, 'fixture'),
+    /image_input carries the keys \[available, future_limit\], not exactly \[available\]/,
   );
 });
 
