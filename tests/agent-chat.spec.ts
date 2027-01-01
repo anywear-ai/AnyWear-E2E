@@ -2398,7 +2398,7 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
 
     // While Pending/Processing the existing DELETE stays terminal-only (409). The
     // retired `/chat/actions/**` caller paths answer 404 at the deployed edge; the
-    // Service's own route removal is Service-owned evidence, not claimed here.
+    // Service's own route removal is Service/Infra-owned evidence, not claimed here.
     const refusedDelete = await page.request.delete(`${serviceUrl}/vto/generations/${generationId}`, { headers });
     expect(refusedDelete.status(), 'DELETE /vto/generations refuses a Pending/Processing generation').toBe(409);
     for (const retired of [
