@@ -139,8 +139,9 @@ rather than truncating.
   a product or deployment change.
 
 The reconcile also reads its own `beta-account-reconcile-<run>-<attempt>` artifact family,
-under the same protected-run binding the lifecycle family uses: `account-reconcile.json` and
-`deployment-evidence.json` are its diagnostics, and every
+under the same protected-run binding the lifecycle family uses: `account-reconcile.json`,
+`deployment-evidence.json` and the new `service-cleanup-selector.json` are its diagnostics,
+and every
 `service-cleanup-<index>-<scope>.json` is one per-scope Service cleanup operation record. A
 cleanup is proved by the strongest evidence that survives: first the live ECS tasks and the
 unique `ANYWEAR_BETA_CLEANUP_RESULT=` completion marker, then the marker alone once a stopped

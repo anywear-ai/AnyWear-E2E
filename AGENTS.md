@@ -211,8 +211,8 @@ Run install and build commands from this repository.
   `E2E_TEST_CONTROL_VERSION_ARN` and re-reads it before the suite; never invoke `$LATEST`
   or fall back to it, never call an HTTP provisioning route, and accept only the strict
   `{action:"provision",subject,email}` request and typed success/failure result.
-- The exact captured-subject Service-cleanup selector is the E2E-local
-  `service-cleanup-selector.json` record (version 1): entries are
+- The exact captured-subject Service-cleanup selector, newly implemented as E2E-local scope
+  in #566, is the `service-cleanup-selector.json` record (version 1): entries are
   `{runScope, sub, email, state}` with `pending`/`cleared` state, keyed by the exact
   captured identity and independent of account status, slot release and login deletion.
   Suite-end cleanup and `reconcile` send pending exact subjects to the existing

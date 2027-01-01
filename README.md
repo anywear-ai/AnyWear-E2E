@@ -71,7 +71,8 @@ Details and the full date-bin volume are in
 
 Per-test cleanup is ordinary owner-authorized DELETE/readback in `DirectTeardown`, including
 owner DELETE of every captured Agent conversation. The acknowledgement protocol and its
-machine-auth surface are retired. A separate exact captured-subject Service-cleanup selector
+machine-auth surface are retired. A separate exact captured-subject Service-cleanup selector,
+newly implemented as E2E-local scope in #566,
 (`service-cleanup-selector.json`, version 1) records each captured `{runScope, sub, email}`
 as `pending` or `cleared`; suite-end cleanup and `reconcile` send its exact pending subjects to
 the existing bulk cleanup job and clear an entry only after a verified result.
