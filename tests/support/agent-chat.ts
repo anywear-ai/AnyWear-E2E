@@ -43,8 +43,9 @@ import {
  * only records transitions: `allow` returns the frozen Service request, and the Client
  * calls that existing Service endpoint directly with its current bearer and the
  * ordinary Service `Idempotency-Key` in that request. There is no Service
- * `service_actions` row, `/chat/actions/**` route, approval id, gate sequence or
- * expiry after Recovery-A.
+ * `service_actions` table, `/chat/actions/**` route, approval id, gate sequence or
+ * expiry: the delivered Service has no action surface because #559 removed it and
+ * #566 did not restore it.
  *
  * This module imports no Client, Service or Agent implementation code: every helper
  * reads the published HTTP/SSE shapes structurally, exactly as the deployed Client
@@ -368,8 +369,8 @@ export async function readAgentCapabilities(
 
 /**
  * Resolve the direct-Agent floor from the deployed capability at the exact compiled
- * Client 28. The approved tuple is exact: Client compiled 28, Agent chat floor 28 and
- * Service global floor 27. A changed tuple fails by name instead of guessing.
+ * Client 29. The current qualification tuple is exact: Client compiled 29, Agent chat
+ * floor 28 and Service global floor 27. A changed tuple fails by name instead of guessing.
  */
 export async function resolveAndAdoptAgentClientVersionFloor(
   request: APIRequestContext,
@@ -380,8 +381,8 @@ export async function resolveAndAdoptAgentClientVersionFloor(
   const clientVersion = await readLiveClientVersion(request, clientUrl);
   if (clientVersion !== CLIENT_COMPILED_VERSION) {
     throw new Error(
-      `The deployed Client compiled version ${clientVersion} is not the approved #559 tuple's `
-      + `Client compiled ${CLIENT_COMPILED_VERSION}`,
+      `The deployed Client compiled version ${clientVersion} is not the delivered Client compiled `
+      + `version ${CLIENT_COMPILED_VERSION}`,
     );
   }
   const url = agentURLOf(serviceUrl, '/capabilities');
@@ -409,7 +410,7 @@ export async function resolveAndAdoptAgentClientVersionFloor(
   if (capabilities.minClientVersion !== CHAT_CLIENT_FLOOR) {
     throw new Error(
       `The deployed Agent capability states min_client_version ${capabilities.minClientVersion}; `
-      + `the approved #559 tuple is ${CHAT_CLIENT_FLOOR}`,
+      + `the Agent chat floor is ${CHAT_CLIENT_FLOOR}`,
     );
   }
   if (clientVersion < capabilities.minClientVersion
@@ -418,7 +419,8 @@ export async function resolveAndAdoptAgentClientVersionFloor(
     || clientVersion < capabilities.structuredProposals.minClientVersion
     || clientVersion < capabilities.taskActivity.minClientVersion) {
     throw new Error(
-      `The deployed Client version ${clientVersion} is below a capability floor the #559 tuple requires`,
+      `The deployed Client version ${clientVersion} is below a capability floor `
+      + 'the checkpoint-memory contract requires',
     );
   }
   agentClientVersionFloor = capabilities.minClientVersion;
@@ -434,8 +436,12 @@ export interface ServiceDeployment {
 
 /**
  * Read the Service's own deployment statement: `/health` floor 27, `/readyz`
- * schema version 34 (journal 41 is Service-owned; `/readyz` exposes the schema
- * version only). A `minimum_client_version` other than 27 refuses the tuple.
+ * `schema_version` 35. E2E reads only `schema_version` from `/readyz`, which exposes
+ * no journal or catalog; the delivered journal 42 ending at
+ * `0041_e2e_cleanup_protocol_removal` is Service/Infra-owned offline contract evidence.
+ * The delivered Service has no action surface because #559 removed it and #566 did not
+ * restore it. A `minimum_client_version` other than 27 or a `schema_version` other than
+ * 35 refuses the current qualification tuple.
  */
 export async function readServiceDeployment(
   request: APIRequestContext,
@@ -451,7 +457,8 @@ export async function readServiceDeployment(
   const minimumClientVersion = assertInteger(health.minimum_client_version, `GET ${healthUrl}`, 'minimum_client_version');
   if (minimumClientVersion !== SERVICE_GLOBAL_FLOOR) {
     throw new Error(
-      `The Service global compiled floor is ${minimumClientVersion}; the approved #559 tuple is ${SERVICE_GLOBAL_FLOOR}`,
+      `The Service global compiled floor is ${minimumClientVersion}; `
+      + `the delivered Service global compiled floor is ${SERVICE_GLOBAL_FLOOR}`,
     );
   }
   const readyUrl = `${origin}/readyz`;
@@ -463,7 +470,7 @@ export async function readServiceDeployment(
   const schemaVersion = assertInteger(ready.schema_version, `GET ${readyUrl}`, 'schema_version');
   if (schemaVersion !== SERVICE_SCHEMA_VERSION) {
     throw new Error(
-      `The Service schema_version is ${schemaVersion}; the approved #559 Recovery-A target is ${SERVICE_SCHEMA_VERSION}`,
+      `The Service schema_version is ${schemaVersion}; the delivered Service schema is ${SERVICE_SCHEMA_VERSION}`,
     );
   }
   return {

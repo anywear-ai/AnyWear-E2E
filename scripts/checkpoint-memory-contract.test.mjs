@@ -83,18 +83,19 @@ import {
   validateCheckpointTupleDeclaration,
   validateCheckpointerDeclaration,
   validateCheckpointerRoleWaiver,
+  validateDeliveredServiceSchema,
   validateMigratedMemoryMessages,
   validateNoSaverTablesInAgentSchema,
   validateReplyAttemptColumns,
   validateSaverPackagePin,
   validateSaverReadiness,
-  validateServiceRecoveryPreconditions,
-  validateServiceRecoveryTarget,
 } from './checkpoint-memory-contract.mjs';
 
-// #559 offline contract tests. These pin the approved checkpoint-memory qualification
-// tuple and the pure decision rules the deployed candidate scenarios will assert. They
-// read no deployed system and stand in for no deployed result.
+// Offline contract tests. These pin the current qualification tuple (Client compiled 29,
+// Agent chat floor 28, Service global compiled floor 27, delivered Service schema 35 /
+// journal 42 ending at 0041_e2e_cleanup_protocol_removal) and the pure decision rules the
+// deployed candidate scenarios will assert. They read no deployed system and stand in for
+// no deployed result.
 
 const CAPABILITIES = {
   chat_protocol: 'durable-checkpoint-v1',
@@ -107,15 +108,15 @@ const CAPABILITIES = {
   image_input: { available: true },
 };
 
-test('#559 tuple is Client 28 / Agent chat floor 28 / Service global floor 27', () => {
-  assert.equal(CLIENT_COMPILED_VERSION, 28);
+test('current qualification tuple is Client 29 / Agent chat floor 28 / Service global floor 27', () => {
+  assert.equal(CLIENT_COMPILED_VERSION, 29);
   assert.equal(AGENT_CHAT_FLOOR, 28);
   assert.equal(SERVICE_GLOBAL_FLOOR, 27);
   assert.equal(CHECKPOINT_MEMORY_PROTOCOL, 'durable-checkpoint-v1');
   assert.equal(AGENT_CHAT_SCHEMA_VERSION, 8);
-  assert.equal(SERVICE_SCHEMA_VERSION, 34);
-  assert.equal(SERVICE_JOURNAL_VERSION, 41);
-  assert.equal(SERVICE_LAST_MIGRATION, '0040_weather_snapshot_cache_leases');
+  assert.equal(SERVICE_SCHEMA_VERSION, 35);
+  assert.equal(SERVICE_JOURNAL_VERSION, 42);
+  assert.equal(SERVICE_LAST_MIGRATION, '0041_e2e_cleanup_protocol_removal');
   assert.deepEqual(AGENT_CHAT_TABLES, ['chat.conversations', 'chat.reply_attempts']);
 });
 
@@ -400,41 +401,166 @@ test('#559 Option A Beta waiver: one shared anywear_agent login, runtime not DML
   assert.equal(SAVER_PACKAGE_VERSION, '1.2.0');
 });
 
-test('#559 Recovery-A preconditions require the 35/42 state, zero action rows and zero non-null links', () => {
-  assert.deepEqual(validateServiceRecoveryPreconditions({
-    schemaVersion: 35, journalVersion: 42, actionRowCount: 0, actionLinkCount: 0,
-  }, 'fixture'), { schemaVersion: 35, journalVersion: 42, actionRowCount: 0, actionLinkCount: 0 });
-  assert.throws(() => validateServiceRecoveryPreconditions({
-    schemaVersion: 35, journalVersion: 42, actionRowCount: 1, actionLinkCount: 0,
-  }, 'fixture'), /1 row\(s\).*blocks the reverse/);
-  assert.throws(() => validateServiceRecoveryPreconditions({
-    schemaVersion: 35, journalVersion: 42, actionRowCount: 0, actionLinkCount: 1,
-  }, 'fixture'), /non-null service_action_id/);
-  assert.throws(() => validateServiceRecoveryPreconditions({
-    schemaVersion: 34, journalVersion: 41, actionRowCount: 0, actionLinkCount: 0,
-  }, 'fixture'), /not the #554 partial state/);
-  assert.throws(() => validateServiceRecoveryPreconditions({
-    schemaVersion: 35, journalVersion: 42, actionRowCount: -1, actionLinkCount: 0,
-  }, 'fixture'), /actionRowCount/);
+const DELIVERED_SERVICE_SCHEMA = {
+  schemaVersion: 35,
+  journalVersion: 42,
+  lastMigration: '0041_e2e_cleanup_protocol_removal',
+  tables: ['wardrobe_items', 'outfit_generations', 'users'],
+  actionLinkColumns: [],
+  migrations: [
+    '0040_weather_snapshot_cache_leases',
+    '0041_e2e_cleanup_protocol_removal',
+  ],
+};
+
+const deliveredSchemaWith = (changes) => ({ ...DELIVERED_SERVICE_SCHEMA, ...changes });
+const DELIVERED_SCHEMA_RESULT = {
+  schemaVersion: 35,
+  journalVersion: 42,
+  lastMigration: '0041_e2e_cleanup_protocol_removal',
+};
+
+test('delivered Service schema 35 / journal 42 ending at 0041_e2e_cleanup_protocol_removal is accepted', () => {
+  assert.deepEqual(validateDeliveredServiceSchema(DELIVERED_SERVICE_SCHEMA, 'fixture'), DELIVERED_SCHEMA_RESULT);
+  // actionLinkColumns: [] is the delivered empty action-link set.
+  assert.equal(DELIVERED_SERVICE_SCHEMA.actionLinkColumns.length, 0);
+  // The supplied migration list need not contain all 42 entries; journal 42 is the count pin.
+  assert.deepEqual(
+    validateDeliveredServiceSchema(deliveredSchemaWith({ migrations: ['0041_e2e_cleanup_protocol_removal'] }), 'fixture'),
+    DELIVERED_SCHEMA_RESULT,
+  );
+  // Unsorted input keeps its original order: the delivered tag is the ordered tail even
+  // though 0042_synthetic_later sorts after it. A sorted-copy tail check would refuse.
+  assert.deepEqual(
+    validateDeliveredServiceSchema(deliveredSchemaWith({
+      migrations: ['0042_synthetic_later', '0039_previous', '0041_e2e_cleanup_protocol_removal'],
+    }), 'fixture'),
+    DELIVERED_SCHEMA_RESULT,
+  );
 });
 
-test('#559 Recovery-A target is schema 34 / journal 41 ending at 0040 with no service action surface', () => {
-  const target = {
-    schemaVersion: 34,
-    journalVersion: 41,
-    lastMigration: '0040_weather_snapshot_cache_leases',
-    tables: ['wardrobe_items', 'outfit_generations'],
-    actionLinkColumns: [],
-    migrations: ['0039_previous', '0040_weather_snapshot_cache_leases'],
-  };
-  assert.deepEqual(validateServiceRecoveryTarget(target, 'fixture'), {
-    schemaVersion: 34, journalVersion: 41, lastMigration: '0040_weather_snapshot_cache_leases',
-  });
-  assert.throws(() => validateServiceRecoveryTarget({ ...target, schemaVersion: 35, journalVersion: 42 }, 'fixture'), /34\/41/);
-  assert.throws(() => validateServiceRecoveryTarget({ ...target, lastMigration: '0041_service_actions' }, 'fixture'), /lastMigration/);
-  assert.throws(() => validateServiceRecoveryTarget({ ...target, tables: ['service_actions'] }, 'fixture'), /service_actions/);
-  assert.throws(() => validateServiceRecoveryTarget({ ...target, actionLinkColumns: ['outfit_generations.service_action_id'] }, 'fixture'), /service_action_id/);
-  assert.throws(() => validateServiceRecoveryTarget({ ...target, migrations: ['0040_weather_snapshot_cache_leases', '0041_service_actions'] }, 'fixture'), /0041_service_actions/);
+test('delivered Service schema refuses 34 / 41 and every other wrong schema or journal value', () => {
+  for (const [schemaVersion, journalVersion] of [
+    [34, 41], [34, 42], [35, 41], [36, 42], [35, 43], [0, 42], ['35', 42], [35, null],
+  ]) {
+    assert.throws(
+      () => validateDeliveredServiceSchema(deliveredSchemaWith({ schemaVersion, journalVersion }), 'fixture'),
+      /schema\/journal/,
+      `${schemaVersion}/${journalVersion}`,
+    );
+  }
+  assert.throws(
+    () => validateDeliveredServiceSchema(deliveredSchemaWith({ schemaVersion: 34, journalVersion: 41 }), 'fixture'),
+    /schema\/journal is 34\/41, expected 35\/42/,
+  );
+});
+
+test('delivered Service schema refuses a wrong last migration, the action surface and the forbidden tag', () => {
+  for (const lastMigration of ['0040_weather_snapshot_cache_leases', '0041_service_actions', '0041_other']) {
+    assert.throws(
+      () => validateDeliveredServiceSchema(deliveredSchemaWith({ lastMigration }), 'fixture'),
+      /lastMigration/,
+      lastMigration,
+    );
+  }
+  assert.throws(
+    () => validateDeliveredServiceSchema(
+      deliveredSchemaWith({ tables: ['wardrobe_items', 'outfit_generations', 'service_actions'] }),
+      'fixture',
+    ),
+    /service_actions table is present/,
+  );
+  assert.throws(
+    () => validateDeliveredServiceSchema(
+      deliveredSchemaWith({ actionLinkColumns: ['outfit_generations.service_action_id'] }),
+      'fixture',
+    ),
+    /service_action_id columns are present/,
+  );
+  // The rejected #554 tag is refused anywhere in the migration array, even when the
+  // delivered tag is the tail and lastMigration names it.
+  assert.throws(
+    () => validateDeliveredServiceSchema(
+      deliveredSchemaWith({
+        migrations: ['0041_service_actions', '0039_previous', '0041_e2e_cleanup_protocol_removal'],
+      }),
+      'fixture',
+    ),
+    /0041_service_actions.*rejected #554 action migration/,
+  );
+  // The delivered tag must be the original ordered tail, not merely present: the first
+  // fixture has the delivered tag earlier and a later-sorting tag last, and the second
+  // sorts the delivered tag to the tail, so a sorted-copy check would wrongly accept it.
+  for (const migrations of [
+    ['0041_e2e_cleanup_protocol_removal', '0042_synthetic_later'],
+    ['0041_e2e_cleanup_protocol_removal', '0039_previous'],
+    ['0040_weather_snapshot_cache_leases'],
+  ]) {
+    assert.throws(
+      () => validateDeliveredServiceSchema(deliveredSchemaWith({ migrations }), 'fixture'),
+      /ordered migrations tail/,
+      JSON.stringify(migrations),
+    );
+  }
+});
+
+test('delivered Service schema requires unique non-empty tables, actionLinkColumns and migrations arrays', () => {
+  for (const field of ['tables', 'actionLinkColumns', 'migrations']) {
+    const missing = { ...DELIVERED_SERVICE_SCHEMA };
+    delete missing[field];
+    assert.throws(
+      () => validateDeliveredServiceSchema(missing, 'fixture'),
+      /is not an array of non-empty strings/,
+      `missing ${field}`,
+    );
+    for (const malformed of ['wardrobe_items', 42, null, [42], [''], ['wardrobe_items', null]]) {
+      assert.throws(
+        () => validateDeliveredServiceSchema(deliveredSchemaWith({ [field]: malformed }), 'fixture'),
+        /is not an array of non-empty strings/,
+        `${field}=${JSON.stringify(malformed)}`,
+      );
+    }
+  }
+  assert.throws(
+    () => validateDeliveredServiceSchema(
+      deliveredSchemaWith({ actionLinkColumns: ['users.service_action_id'] }),
+      'fixture',
+    ),
+    /service_action_id columns are present/,
+  );
+  // Duplicates are refused in original order, without sorting the array first.
+  assert.throws(
+    () => validateDeliveredServiceSchema(
+      deliveredSchemaWith({ tables: ['wardrobe_items', 'outfit_generations', 'wardrobe_items'] }),
+      'fixture',
+    ),
+    /tables repeats "wardrobe_items"/,
+  );
+  assert.throws(
+    () => validateDeliveredServiceSchema(
+      deliveredSchemaWith({ actionLinkColumns: ['users.service_action_id', 'users.service_action_id'] }),
+      'fixture',
+    ),
+    /actionLinkColumns repeats/,
+  );
+  assert.throws(
+    () => validateDeliveredServiceSchema(
+      deliveredSchemaWith({
+        migrations: ['0041_e2e_cleanup_protocol_removal', '0039_previous', '0039_previous'],
+      }),
+      'fixture',
+    ),
+    /migrations repeats/,
+  );
+  // actionLinkColumns: [] passes while empty migrations fails.
+  assert.deepEqual(
+    validateDeliveredServiceSchema(deliveredSchemaWith({ actionLinkColumns: [] }), 'fixture'),
+    DELIVERED_SCHEMA_RESULT,
+  );
+  assert.throws(
+    () => validateDeliveredServiceSchema(deliveredSchemaWith({ migrations: [] }), 'fixture'),
+    /migrations is empty/,
+  );
 });
 
 test('#559 Agent schema v8 has exactly two chat tables and no retired transcript or saver DDL', () => {
