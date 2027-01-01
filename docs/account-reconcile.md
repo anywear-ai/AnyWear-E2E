@@ -14,19 +14,37 @@ cannot prove deletion records the identity `retained` with a reason and a `recon
 (24 hours after the account record's own `createdAt`), fails its own run exactly as before, and
 is resolved by this operation.
 
-## Shared cleanup acknowledgement note
+## Shared cleanup selector note
 
-The bounded acknowledgement recovery protocol is documented in
-[cleanup-acknowledgement.md](cleanup-acknowledgement.md). An acknowledgement that remains
-unresolved after its bounded POST/state-read flow leaves the attempt's business-cleanup
-declaration `open`; the Playwright report carries the cleanup operation id and closed failure
-code, and the account-budget manifest carries the same note in `retainedReason` beside its
-unchanged `reconcileBy` bound. This operation remains the independent resolver of that
-retained identity and reports only its own identity, action, and outcome. Its record carries
-no acknowledgement failure code or cleanup operation id, and this change makes no
-reconcile-record change. The cleanup operation id is the report-to-manifest join key; the
-account ledger's `leaseGeneration` and `leaseId` are unrelated identifiers and are not used
-as that key.
+Issue #566 retires the acknowledgement protocol. Per-test teardown is ordinary
+owner-authorized product DELETE/readback in `DirectTeardown`; the attempt-keyed `WeakMap` in
+`tests/support/attempt-cleanup-registry.ts` is normal fixture wiring that hands the terminal
+teardown outcome to the worker-lease fixture. It holds no retryable server state and provides
+no crash or cross-process recovery. A teardown that is not `passed` leaves the attempt's
+declaration closed with the failure and retains the account in the manifest.
+
+The separate exact captured-subject Service-cleanup selector is a new E2E-local record
+(`service-cleanup-selector.json`, version 1). It is not an acknowledgement service:
+
+- Each entry is exactly `{runScope, sub, email, state}` with `state` `pending` or `cleared`,
+  keyed by the captured `{runScope, sub, email}`. Subjects are lowercase and unique; an address
+  reused by a different subject is a different obligation.
+- The run-level file lives beside `account-budget.json`, is written under its own lock when a
+  confirmed identity's subject is captured, and is uploaded as a lifecycle artifact. Recording
+  the same exact subject again does not duplicate or reopen a cleared entry; the same subject
+  under another address or run scope refuses.
+- The obligation is independent of account status, pool-slot release and Cognito/login
+  deletion. Suite end and `reconcile` send its pending exact subjects to the existing
+  `beta-anywear-tester-cleanup` job; only a verified result with object proof clears an entry.
+  Reconcile writes the merged cumulative state beside its record and reuses an earlier
+  recorded clear instead of cleaning that subject again.
+- It never deletes or reads a Cognito identity, never scans a database and never authorizes a
+  broad sweep. The existing `deleted`-account email reconcile filter is unchanged: the
+  selector revisits a released or deleted subject only through its exact entry.
+
+The `reconcile` record schema stays `anywear_e2e_account_reconcile` v1 and reports identity
+actions and outcomes as before. Selector obligations are recorded in the selector state file;
+those that remain pending are reported in the run log and retried by the next reconcile.
 
 ## How an identity is attributed
 
@@ -85,8 +103,9 @@ rather than truncating.
   the lookback window holds no pre-rename artifact.
 
 - **The upload set is closed** — `account-budget.json`, the historical
-  `account-budget-oldest-client.json`, `service-cleanup-operation.json` and
-  `service-cleanup-run.json`. The smoke artifact carries the first, third and fourth. Every
+  `account-budget-oldest-client.json`, `service-cleanup-operation.json`,
+  `service-cleanup-run.json` and `service-cleanup-selector.json`. A `full` artifact carries
+  the selector record; a `smoke` artifact carries it when the run captured an identity. Every
   `account-budget*.json` present is read as a manifest, so the addresses feed one identity
   set; `service-cleanup-operation.json` is indexed as a durable cleanup witness source, and
   `service-cleanup-run.json` is not read. The oldest-client manifest is no longer
@@ -167,6 +186,22 @@ migration dispatch additionally carries the migration allowance below.
 
 The identity set and its unresolved entries are proven against the record's closed contract
 **before the first mutation**, so no input can throw after a deletion and lose the record.
+
+### Exact captured-subject selector
+
+After the identity groups, `reconcile` merges the selector records from the bound lifecycle
+artifacts with every manifest's captured `{runScope, sub, email}` facts (any account status,
+including `deleted`). A historical artifact with no selector record contributes no selector
+entries, so its existing identity path is unchanged. The merged state is compared with the
+newest cumulative selector records in up to seven bound reconcile artifacts; a prior
+`cleared` wins over a pending source, and prior entries outside the current captured set are
+pruned.
+
+Pending entries are grouped by their captured run scope and sent in exact requests of at
+most eight unique subjects and unique email addresses. Entries are deduplicated by lowercase
+subject. A verified result with object proof records the clear; a refused, unavailable,
+deadline-stopped or proof-less result leaves every entry in that batch pending and is logged.
+The selector never calls `AdminGetUser` or `AdminDeleteUser`.
 
 ## Outcomes that are reported, never resolved
 

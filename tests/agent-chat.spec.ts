@@ -4,10 +4,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { APIResponse, Browser, Locator, Page, Route } from '@playwright/test';
 import { requireEnvironment, type TestAccount } from './support/account.js';
 import { CLIENT_VERSION_HEADER, CLIENT_VERSION_HEADERS } from './support/client-version.js';
-import { createAcknowledgementReporter } from './support/cleanup-acknowledgement-report.js';
 import {
   DirectTeardown,
-  quarantinesScope,
+  retainsScope,
   type ProductResult,
   type ResourceRef,
 } from './support/cleanup-operation.js';
@@ -447,6 +446,7 @@ async function sendBrowserMessage(
   const recorded = body as { conversation_id?: unknown };
   const conversationId = typeof recorded.conversation_id === 'string' ? recorded.conversation_id : undefined;
   if (conversationId === undefined) throw new Error(`${description}: the admission receipt names no conversation`);
+  captureConversation(conversationId);
   const receipt = parseAdmissionReceipt(body, description, conversationId);
   const request = response.request();
   const requestBody = request.postDataJSON() as { parent_id?: unknown; parts?: unknown };
@@ -478,6 +478,7 @@ async function sendTurn(
   text: string,
   parentId: string | null,
 ): Promise<{ readonly receipt: AdmissionReceipt; readonly reply: ReplyView }> {
+  captureConversation(conversationId);
   const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
   const admitted = await postUserMessage(page.request, serviceUrl, bearerHeaders(), conversationId, {
     idempotencyKey: randomUUID(),
@@ -1333,10 +1334,10 @@ async function captureAllServiceEffectsBestEffort(
 }
 
 /**
- * One attempt's setup and teardown. Setup registers the attempt-scoped cleanup
- * operation, asserts the deployed checkpoint-memory tuple (Agent health, readiness,
- * Service floor 27 / schema 34), signs in and binds the owner subject, then resolves
- * the direct-Agent chat floor from the capability at the live Client's compiled 28.
+ * One attempt's setup and teardown. Setup binds the attempt's local cleanup
+ * declaration, asserts the deployed checkpoint-memory tuple (Agent health, readiness,
+ * Service floor 27 / schema 34), signs in, then resolves the direct-Agent chat floor
+ * from the capability at the live Client's compiled 28.
  */
 function useCheckpointChatAttempt(): void {
   test.beforeEach(async ({ page, workerAccount }, testInfo) => {
@@ -1362,9 +1363,7 @@ function useCheckpointChatAttempt(): void {
       serviceUrl,
       request: page.request,
       testInfo,
-      reportAcknowledgement: createAcknowledgementReporter(testInfo),
     });
-    await teardown.register();
     const health = await assertAgentHealthy(page.request, serviceUrl);
     expect(health.chatProtocol, 'the Agent advertises durable-checkpoint-v1').toBe(CHAT_PROTOCOL);
     expect(health.schemaVersion, 'the Agent chat schema is v8').toBe(AGENT_SCHEMA_VERSION);
@@ -1378,8 +1377,6 @@ function useCheckpointChatAttempt(): void {
     await login(page, workerAccount);
     authorization = (await authorized).headers().authorization;
     if (!authorization) throw new Error('Sign-in did not capture the bearer session the agent reads require');
-    if (!workerAccount.subject) throw new Error('Login did not capture the confirmed Cognito subject');
-    await teardown.bindOwner(workerAccount.subject);
     const chatFloor = await resolveAndAdoptAgentClientVersionFloor(
       page.request,
       serviceUrl,
@@ -1421,9 +1418,9 @@ function useCheckpointChatAttempt(): void {
       }
     }
     const result = await teardown.finalize(productResult, authorization);
-    if (quarantinesScope(result.teardown_result)) {
-      expect(result.scope_state, result.quarantine_reason ?? 'teardown quarantined its scope').toBe('quarantined');
-      throw new Error(`Teardown gate failed (${result.teardown_result}): ${result.quarantine_reason ?? 'unknown'}`);
+    if (retainsScope(result.teardown_result)) {
+      expect(result.scope_state, result.retention_reason ?? 'teardown retained its scope').toBe('retained');
+      throw new Error(`Teardown gate failed (${result.teardown_result}): ${result.retention_reason ?? 'unknown'}`);
     }
   });
 }
@@ -1460,6 +1457,11 @@ let authorization: string | undefined;
 let captured: ResourceRef[] = [];
 let productResult: ProductResult = 'skipped';
 const leaseGenerationFor = (seed: string) => (parseInt(createHash('sha256').update(seed).digest('hex').slice(0, 6), 16) % 2_000_000) + 1;
+
+/** Record one Agent conversation this attempt created, so its owner DELETE runs in finalize. */
+function captureConversation(conversationId: string): void {
+  captured.push({ kind: 'agent_conversation', id: conversationId });
+}
 
 // ---------------------------------------------------------------------------------------------
 // 1. Tuple, capability, artifact declarations and refusals.
@@ -1875,6 +1877,7 @@ test.describe('Checkpoint memory reply request key qualification @regression @fu
     test.setTimeout(SCENE_MEMORY_TIMEOUT_MS);
     const serviceUrl = requireEnvironment('E2E_SERVICE_URL');
     const conversation = randomUUID();
+    captureConversation(conversation);
     const requestKey = randomUUID();
     const text = 'Turn one for the owner-wide request-key scenario.';
 
@@ -1914,6 +1917,7 @@ test.describe('Checkpoint memory reply request key qualification @regression @fu
     // Any reuse of that owner/key in another conversation is 409 regardless of
     // fingerprint and never replays the original receipt.
     const other = randomUUID();
+    captureConversation(other);
     for (const bodyText of [text, 'A different body in another conversation.']) {
       const reused = await attemptUserMessage(page.request, serviceUrl, bearerHeaders(), other, {
         idempotencyKey: requestKey, parentId: null, parts: [{ type: 'text', text: bodyText }],
@@ -1946,6 +1950,7 @@ test.describe('Checkpoint memory reply request key qualification @regression @fu
     let activeReplyId: string | undefined;
     for (let attempt = 0; attempt < 4 && !observedConflict; attempt += 1) {
       const activeConversation = randomUUID();
+      captureConversation(activeConversation);
       const first = await postUserMessage(page.request, serviceUrl, bearerHeaders(), activeConversation, {
         idempotencyKey: randomUUID(),
         parentId: null,
@@ -2018,6 +2023,7 @@ test.describe('Checkpoint memory Stop and retry qualification @regression @full-
       | undefined;
     for (let attempt = 0; attempt < 4 && stopped === undefined; attempt += 1) {
       const conversationId = randomUUID();
+      captureConversation(conversationId);
       const admitted = await postUserMessage(page.request, serviceUrl, bearerHeaders(), conversationId, {
         idempotencyKey: randomUUID(),
         parentId: null,

@@ -44,7 +44,7 @@ const ENVIRONMENT_SCOPED = Object.freeze([
   'BETA_CLEANUP_STATE_MACHINE_VERSION_ARN',
   'E2E_CLEANUP_SERVICE_IMAGE_DIGEST',
   'E2E_CLEANUP_SERVICE_SOURCE_SHA',
-  'CLEANUP_MACHINE_AUTH_SECRET',
+  'E2E_TEST_CONTROL_VERSION_ARN',
 ]);
 
 // Every string a parsed value carries, freed of the shape that holds it. A reference claim reads
@@ -202,6 +202,55 @@ test('the retired E2E_CLEANUP_SERVICE_SHA variable is removed', () => {
   }
   const cleanupOp = readFileSync(join(repositoryRoot, 'tests', 'support', 'service-cleanup-operation.ts'), 'utf8');
   assert.doesNotMatch(cleanupOp, /E2E_CLEANUP_SERVICE_SHA/, `tests/support/service-cleanup-operation.ts must not contain the retired variable`);
+});
+
+test('the test-control version is read from the Platform deployment, never a repository variable', () => {
+  // #566: the value is `AnyWearPlatformStack-beta`'s `E2eTestControlVersionArn` output. A
+  // workflow or shipped script that read it from a repository variable would reintroduce a
+  // stale copy, so the read is refused here.
+  const readVariable = /\$\{\{\s*vars\.E2E_TEST_CONTROL_VERSION_ARN\s*\}\}/;
+  for (const file of files) {
+    assert.doesNotMatch(read(file), readVariable, `${file} must not read a repository test-control version`);
+    assert.doesNotMatch(read(file), /E2E_TEST_CONTROL_VERSION_ARN:\s*\$\{\{/,
+      `${file} must not declare the test-control version from a workflow expression`);
+  }
+  const scripts = readdirSync(join(repositoryRoot, 'scripts'))
+    .filter((name) => /\.mjs$/.test(name) && !/\.test\.mjs$/.test(name)).sort();
+  assert.ok(scripts.includes('test-control-capability.mjs'), 'the Platform output resolver must exist');
+  for (const name of scripts) {
+    const text = readFileSync(join(repositoryRoot, 'scripts', name), 'utf8');
+    assert.doesNotMatch(text, readVariable, `scripts/${name} must not read a repository test-control version`);
+  }
+  // Only the resolver's own job steps write the name, and each writes the resolved value.
+  for (const file of files) {
+    for (const job of parsed(file).jobs) {
+      for (const step of job.steps) {
+        for (const match of (step.run ?? '').matchAll(/E2E_TEST_CONTROL_VERSION_ARN=("?)([^\s"]*)\1/g)) {
+          assert.equal(match[2], '$test_control_version_arn',
+            `${file}:${job.id}/${step.name} must set the test-control version only from the resolved value`);
+        }
+      }
+    }
+  }
+});
+
+test('the retired machine-auth secret and headers are removed from workflows, scripts and helpers', () => {
+  for (const file of files) {
+    assert.doesNotMatch(read(file), /CLEANUP_MACHINE_AUTH_SECRET|E2E_MACHINE_CALLER_ID/,
+      `${file} must not reference the retired machine auth`);
+  }
+  const scripts = readdirSync(join(repositoryRoot, 'scripts'))
+    .filter((name) => /\.mjs$/.test(name) && !/\.test\.mjs$/.test(name)).sort();
+  for (const name of scripts) {
+    const text = readFileSync(join(repositoryRoot, 'scripts', name), 'utf8');
+    assert.doesNotMatch(text, /CLEANUP_MACHINE_AUTH_SECRET|X-AnyWear-Machine-(Caller|Signature|Expires-At)/,
+      `scripts/${name} must not reference the retired machine auth`);
+  }
+  for (const name of ['cleanup-operation.ts', 'account.ts', 'test-control.ts']) {
+    const text = readFileSync(join(repositoryRoot, 'tests', 'support', name), 'utf8');
+    assert.doesNotMatch(text, /X-AnyWear-Machine-(Caller|Signature|Expires-At)|CLEANUP_MACHINE_AUTH_SECRET/,
+      `tests/support/${name} must not reference the retired machine auth`);
+  }
 });
 
 test('preflight publishes the reviewed cleanup pair for full and smoke only, and reconcile proves it alone', () => {

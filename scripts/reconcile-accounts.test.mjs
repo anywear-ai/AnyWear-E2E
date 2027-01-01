@@ -515,16 +515,18 @@ test('the lifecycle artifact name keeps the historical shape and rejects anythin
 
 test('the reader accepts exactly the closed upload set, with both account manifests', () => {
   const entry = (name, extra = {}) => ({ name, size: 210, ...extra });
-  // A `full` artifact: both account legs and both cleanup diagnostics.
+  // A `full` artifact: both account legs and the three cleanup diagnostics.
   const full = classifyLifecycleArchive([
     entry('account-budget.json'), entry('account-budget-oldest-client.json'),
     entry('service-cleanup-operation.json'), entry('service-cleanup-run.json'),
+    entry('service-cleanup-selector.json'),
   ]);
-  assert.deepEqual(full, { manifests: ['account-budget-oldest-client.json', 'account-budget.json'], diagnostics: 2 });
-  // A `smoke` artifact carries the first, third and fourth.
+  assert.deepEqual(full, { manifests: ['account-budget-oldest-client.json', 'account-budget.json'], diagnostics: 3 });
+  // A `smoke` artifact carries the first, third, fourth and the selector record.
   assert.deepEqual(classifyLifecycleArchive([
     entry('account-budget.json'), entry('service-cleanup-operation.json'), entry('service-cleanup-run.json'),
-  ]), { manifests: ['account-budget.json'], diagnostics: 2 });
+    entry('service-cleanup-selector.json'),
+  ]), { manifests: ['account-budget.json'], diagnostics: 3 });
   // A historical artifact may name only the oldest-client leg: no specific manifest is required.
   assert.deepEqual(classifyLifecycleArchive([entry('account-budget-oldest-client.json')]),
     { manifests: ['account-budget-oldest-client.json'], diagnostics: 0 });
@@ -1643,6 +1645,7 @@ test('the reconcile artifact name, upload set and per-day bound are closed', () 
   const entry = (name, extra = {}) => ({ name, size: 210, ...extra });
   assert.deepEqual(classifyReconcileArchive([
     entry('account-reconcile.json'), entry('deployment-evidence.json'),
+    entry('service-cleanup-selector.json'),
     entry('service-cleanup-0-38851867995-1-0000000000000000.json'), entry('service-cleanup-3-123-1-0123456789abcdef.json'),
   ]), { records: ['service-cleanup-0-38851867995-1-0000000000000000.json', 'service-cleanup-3-123-1-0123456789abcdef.json'] });
   assert.deepEqual(classifyReconcileArchive([entry('account-reconcile.json')]), { records: [] });

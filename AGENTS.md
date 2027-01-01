@@ -172,7 +172,8 @@ Run install and build commands from this repository.
   live `AdminGetUser` identity read-back and a committed exact-reference cleanup; a newer
   creation displaces an older manifest record. `reconcile` accepts only lifecycle artifacts
   bound to the protected `main` `workflow_dispatch` run of the gate entry, reads the
-  closed upload set (both `account-budget*.json` manifests, the two cleanup diagnostics) and
+  closed upload set (both `account-budget*.json` manifests, the two cleanup diagnostics and
+  the exact-subject selector record) and
   every manifest must name that run and attempt. Both the current gate path and the retired
   pre-#358 path bind, so an artifact from either side of the workflow rename stays
   authoritative; the retired path is a named transitional exception and a follow-up change
@@ -196,3 +197,25 @@ Run install and build commands from this repository.
   plus the `task-attempts/vto/<vto_id>/` staging objects of that subject's captured
   generations and `vto` task resource ids. A creation by a principal other
   than the E2E qualification role is reported and never deleted.
+- Issue #566 retires the E2E cleanup acknowledgement protocol, `cleanup_operations` table,
+  machine-auth secret and product test-control HTTP routes. Per-test cleanup is ordinary
+  owner-authorized product DELETE/readback in `DirectTeardown`, including owner
+  `DELETE /chat/threads/{id}` for every Agent conversation the fixture captures. The
+  attempt-keyed `WeakMap` in `tests/support/attempt-cleanup-registry.ts` is local fixture
+  wiring only: it holds no retryable server state and provides no crash or cross-process
+  recovery. Do not recreate the protocol under another name.
+- The only provisioning action is the Beta-only test-support function
+  `beta-anywear-e2e-test-control`, invoked with `lambda:InvokeFunction` against the
+  immutable version ARN that `AnyWearPlatformStack-beta` publishes as
+  `E2eTestControlVersionArn`. The workflow resolves it once per test job as
+  `E2E_TEST_CONTROL_VERSION_ARN` and re-reads it before the suite; never invoke `$LATEST`
+  or fall back to it, never call an HTTP provisioning route, and accept only the strict
+  `{action:"provision",subject,email}` request and typed success/failure result.
+- The exact captured-subject Service-cleanup selector is the E2E-local
+  `service-cleanup-selector.json` record (version 1): entries are
+  `{runScope, sub, email, state}` with `pending`/`cleared` state, keyed by the exact
+  captured identity and independent of account status, slot release and login deletion.
+  Suite-end cleanup and `reconcile` send pending exact subjects to the existing
+  `beta-anywear-tester-cleanup` job and clear an entry only after a verified result with
+  object proof. The selector never deletes an identity or scans broadly, and the existing
+  `deleted`-account email reconcile filter stays unchanged.
