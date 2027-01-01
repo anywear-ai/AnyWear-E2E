@@ -27,6 +27,9 @@ import {
   parseThreadSummary,
   parseVtoGenerateResponse,
   parseVtoOutcomeRead,
+  readServiceDeployment,
+  resolveAgentClientVersionFloor,
+  resolveAndAdoptAgentClientVersionFloor,
   matchVtoResultRendition,
   vtoOutcomeResultRenditionCandidates,
   vtoOutcomeImageUrlOf,
@@ -36,7 +39,8 @@ import {
 // deployed candidate scenarios learn the published wire shapes; these cases pin the
 // exact #559 capability JSON, the new MessageView part union, the admission receipt,
 // the ephemeral reply stream and the API-level card receipts. They read no deployed
-// system and make no HTTP request.
+// system and make no HTTP request. The #575 reader cases add fake APIRequestContext
+// responses for the delivered Service schema 35 and Client compiled 29 refusal paths.
 
 const CONVERSATION = '33333333-3333-4333-8333-333333333333';
 const USER_MESSAGE = '11111111-1111-4111-8111-111111111111';
@@ -1189,4 +1193,155 @@ test('#563 garment preview validates closed shape, ids, name, bytes and tolerant
   assert.equal(dropped.type, 'action');
   assert.equal(dropped.action_id, ACTION_PART.action_id);
   assert.equal(Object.hasOwn(dropped, 'preview'), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// #575 delivered-tuple readers: fake APIRequestContext responses, no deployed request.
+// ---------------------------------------------------------------------------------------------
+
+const FAKE_SERVICE_URL = 'https://service.example.test';
+const FAKE_CLIENT_URL = 'https://client.example.test';
+const FAKE_SERVICE_COMMIT = '1111111111111111111111111111111111111111';
+const FAKE_IMAGE_DIGEST = `sha256:${'2'.repeat(64)}`;
+const FAKE_METADATA_URL = `${FAKE_CLIENT_URL}/build-metadata.json`;
+const FAKE_CAPABILITIES_URL = `${FAKE_SERVICE_URL}/chat/capabilities`;
+
+function fakeJsonResponse(body, status = 200) {
+  return {
+    status: () => status,
+    json: async () => body,
+  };
+}
+
+function fakeServiceHealth(overrides = {}) {
+  return {
+    status: 'ok',
+    service_commit: FAKE_SERVICE_COMMIT,
+    image_digest: FAKE_IMAGE_DIGEST,
+    minimum_schema_version: 35,
+    minimum_client_version: 27,
+    ...overrides,
+  };
+}
+
+function fakeServiceReadyz(overrides = {}) {
+  return {
+    status: 'ok',
+    service_commit: FAKE_SERVICE_COMMIT,
+    image_digest: FAKE_IMAGE_DIGEST,
+    minimum_schema_version: 35,
+    minimum_client_version: 27,
+    schema_version: 35,
+    dependencies: { database: 'ok' },
+    ...overrides,
+  };
+}
+
+function fakeRequest(routes) {
+  const calls = [];
+  return {
+    calls,
+    request: {
+      async get(url, options) {
+        calls.push({ url: String(url), options });
+        const route = routes[String(url)];
+        if (!route) throw new Error(`unexpected fake request: ${url}`);
+        return route(options);
+      },
+    },
+  };
+}
+
+test('#575 Service reader accepts the delivered schema 35 and returns the full Service identity', async () => {
+  const { request, calls } = fakeRequest({
+    [`${FAKE_SERVICE_URL}/health`]: () => fakeJsonResponse(fakeServiceHealth()),
+    [`${FAKE_SERVICE_URL}/readyz`]: () => fakeJsonResponse(fakeServiceReadyz()),
+  });
+  const deployment = await readServiceDeployment(request, FAKE_SERVICE_URL);
+  assert.deepEqual(deployment, {
+    serviceCommit: FAKE_SERVICE_COMMIT,
+    imageDigest: FAKE_IMAGE_DIGEST,
+    minimumClientVersion: 27,
+    schemaVersion: 35,
+  });
+  assert.deepEqual(calls.map((call) => call.url), [
+    `${FAKE_SERVICE_URL}/health`,
+    `${FAKE_SERVICE_URL}/readyz`,
+  ]);
+});
+
+test('#575 Service reader refuses schema 34 and 36 with the delivered-schema message', async () => {
+  for (const schemaVersion of [34, 36]) {
+    // Keep /readyz minimum_schema_version at 35 so the only differing field is
+    // schema_version: the reader must read schema_version, not the minimum.
+    const { request, calls } = fakeRequest({
+      [`${FAKE_SERVICE_URL}/health`]: () => fakeJsonResponse(fakeServiceHealth()),
+      [`${FAKE_SERVICE_URL}/readyz`]: () => fakeJsonResponse(fakeServiceReadyz({ schema_version: schemaVersion })),
+    });
+    await assert.rejects(
+      () => readServiceDeployment(request, FAKE_SERVICE_URL),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal(
+          error.message,
+          `The Service schema_version is ${schemaVersion}; the delivered Service schema is 35`,
+        );
+        return true;
+      },
+    );
+    assert.deepEqual(calls.map((call) => call.url), [
+      `${FAKE_SERVICE_URL}/health`,
+      `${FAKE_SERVICE_URL}/readyz`,
+    ]);
+  }
+});
+
+test('#575 Client resolver refuses compiled 28 and 30 before any capability request, then adopts chat floor 28 at 29', async () => {
+  for (const clientVersion of [28, 30]) {
+    const { request, calls } = fakeRequest({
+      [FAKE_METADATA_URL]: () => fakeJsonResponse({
+        schema_version: 3,
+        component: 'AnyWear-Client',
+        source_commit: '3333333333333333333333333333333333333333',
+        built_at: '2027-01-01T00:00:00.000Z',
+        client_version: clientVersion,
+      }),
+    });
+    await assert.rejects(
+      () => resolveAndAdoptAgentClientVersionFloor(request, FAKE_SERVICE_URL, 'Bearer synthetic', FAKE_CLIENT_URL),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal(
+          error.message,
+          `The deployed Client compiled version ${clientVersion} is not the delivered Client compiled version 29`,
+        );
+        return true;
+      },
+    );
+    // The refusal happens before the capability URL is requested.
+    assert.deepEqual(calls.map((call) => call.url), [FAKE_METADATA_URL]);
+  }
+
+  const { request, calls } = fakeRequest({
+    [FAKE_METADATA_URL]: () => fakeJsonResponse({
+      schema_version: 3,
+      component: 'AnyWear-Client',
+      source_commit: '3333333333333333333333333333333333333333',
+      built_at: '2027-01-01T00:00:00.000Z',
+      client_version: 29,
+    }),
+    [FAKE_CAPABILITIES_URL]: () => fakeJsonResponse(CAPABILITIES),
+  });
+  const floor = await resolveAndAdoptAgentClientVersionFloor(
+    request,
+    FAKE_SERVICE_URL,
+    'Bearer synthetic',
+    FAKE_CLIENT_URL,
+  );
+  assert.equal(floor, 28);
+  assert.equal(resolveAgentClientVersionFloor(), 28);
+  assert.deepEqual(calls.map((call) => call.url), [FAKE_METADATA_URL, FAKE_CAPABILITIES_URL]);
+  const capabilityCall = calls[1];
+  assert.equal(capabilityCall.options.headers['X-AnyWear-Client-Version'], '29');
+  assert.equal(capabilityCall.options.headers.Authorization, 'Bearer synthetic');
 });

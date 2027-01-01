@@ -1,4 +1,5 @@
-// #559 approved checkpoint-memory qualification contract (pure Node).
+// Checkpoint-memory qualification contract (pure Node): #559 contract facts with the
+// delivered tuple pins under qualification (#575). Hand-maintained; not generated.
 
 export const CHECKPOINT_MEMORY_PROTOCOL: 'durable-checkpoint-v1';
 export const CHECKPOINT_MEMORY_CAPABILITY: 'checkpoint_memory';
@@ -6,17 +7,16 @@ export const DURABLE_CHECKPOINT_CAPABILITY: 'durable_checkpoint';
 export const STRUCTURED_PROPOSALS_CAPABILITY: 'structured_proposals';
 export const TASK_ACTIVITY_CAPABILITY: 'task_activity';
 export const CHECKPOINT_MEMORY_CAPABILITY_VERSION: 1;
-export const CLIENT_COMPILED_VERSION: 28;
+export const CLIENT_COMPILED_VERSION: 29;
 export const AGENT_CHAT_FLOOR: 28;
 export const SERVICE_GLOBAL_FLOOR: 27;
 export const CHECKPOINT_MEMORY_MIN_CLIENT_VERSION: 28;
 export const AGENT_CHAT_SCHEMA_VERSION: 8;
 export const AGENT_CHAT_TABLES: readonly ['chat.conversations', 'chat.reply_attempts'];
 export const AGENT_RETIRED_CHAT_TABLES: readonly string[];
-export const SERVICE_SCHEMA_VERSION: 34;
-export const SERVICE_JOURNAL_VERSION: 41;
-export const SERVICE_LAST_MIGRATION: '0040_weather_snapshot_cache_leases';
-export const SERVICE_RETIRED_MIGRATION: '0041_service_actions';
+export const SERVICE_SCHEMA_VERSION: 35;
+export const SERVICE_JOURNAL_VERSION: 42;
+export const SERVICE_LAST_MIGRATION: '0041_e2e_cleanup_protocol_removal';
 export const SAVER_PACKAGE: '@langchain/langgraph-checkpoint-postgres';
 export const SAVER_PACKAGE_VERSION: '1.2.0';
 export const SAVER_SCHEMA: 'agent_checkpoints';
@@ -104,12 +104,9 @@ export function validateCheckpointerDeclaration(declaration: unknown, where?: st
 export function validateCheckpointerRoleWaiver(declaration: unknown, where?: string): Record<string, unknown>;
 export function validateSaverReadiness(observation: unknown, where?: string): SaverReadiness;
 export function validateSaverPackagePin(observation: unknown, where?: string): { packageName: string; version: string };
-export function validateServiceRecoveryPreconditions(
+export function validateDeliveredServiceSchema(
   observation: unknown, where?: string,
-): { schemaVersion: 35; journalVersion: 42; actionRowCount: 0; actionLinkCount: 0 };
-export function validateServiceRecoveryTarget(
-  observation: unknown, where?: string,
-): { schemaVersion: 34; journalVersion: 41; lastMigration: '0040_weather_snapshot_cache_leases' };
+): { schemaVersion: 35; journalVersion: 42; lastMigration: '0041_e2e_cleanup_protocol_removal' };
 export function validateAgentChatSchema(
   observation: unknown, where?: string,
 ): { schemaVersion: 8; chatTables: readonly string[] };

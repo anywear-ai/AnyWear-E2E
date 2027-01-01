@@ -1,10 +1,17 @@
-// #559: the approved checkpoint-memory qualification contract, in pure Node.
+// The checkpoint-memory qualification contract, in pure Node. The #559 contract facts
+// (protocol, capability, Agent chat floor 28 and Service global compiled floor 27) remain
+// the approved provenance; the tuple pins below follow the delivered release under
+// qualification (#575).
 //
 // ADR-0059 and its checkpoint-memory contract (AnyWear-Meta PR #423, merged unchanged at
 // 988a1ec4de23109a3bd2d6169653ebd8ca980aab) replace the clean-room Option S direction.
-// The approved qualification tuple is Client compiled 28 / Agent chat floor 28 / Service
+// The current qualification tuple is Client compiled 29 / Agent chat floor 28 / Service
 // global compiled floor 27, with the `durable-checkpoint-v1` protocol and
-// `checkpoint_memory` v1 advertised at `min_client_version` 28.
+// `checkpoint_memory` v1 advertised at `min_client_version` 28. The delivered Service
+// under qualification reports schema 35 / journal 42 ending at
+// `0041_e2e_cleanup_protocol_removal`; the journal and catalog are Service/Infra-owned
+// evidence and the delivered Service has no action surface (#559 removed it and #566 did
+// not restore it).
 //
 // This module owns only the approved constants and the pure decision rules that both the
 // offline tests and the deployed candidate scenarios read. It reads no environment, calls
@@ -15,10 +22,10 @@
 //
 // These helpers are E2E-owned OFFLINE CONTRACT PINS, not implementation evidence. Only
 // the capability and `/chat/health` validators are wired into the deployed candidate
-// scenarios (through the HTTP DTO parser). The saver declaration, readiness, Recovery-A,
-// schema and v7-import validators pin the reviewed cross-repository contract for
-// `pnpm test:core`; the deployed gate downloads no Agent artifact bytes and reads no
-// database row, so no deployed E2E scenario claims to have observed those states.
+// scenarios (through the HTTP DTO parser). The saver declaration, readiness, delivered
+// Service schema, Agent schema and v7-import validators pin the reviewed cross-repository
+// contract for `pnpm test:core`; the deployed gate downloads no Agent artifact bytes and
+// reads no database row, so no deployed E2E scenario claims to have observed those states.
 
 /** The protocol name the Agent advertises after the #559 cutover. */
 export const CHECKPOINT_MEMORY_PROTOCOL = 'durable-checkpoint-v1';
@@ -30,8 +37,8 @@ export const STRUCTURED_PROPOSALS_CAPABILITY = 'structured_proposals';
 export const TASK_ACTIVITY_CAPABILITY = 'task_activity';
 export const CHECKPOINT_MEMORY_CAPABILITY_VERSION = 1;
 
-/** The approved tuple: Client compiled 28, Agent chat floor 28, Service global floor 27. */
-export const CLIENT_COMPILED_VERSION = 28;
+/** The current qualification tuple: Client compiled 29, Agent chat floor 28, Service global floor 27. */
+export const CLIENT_COMPILED_VERSION = 29;
 export const AGENT_CHAT_FLOOR = 28;
 export const SERVICE_GLOBAL_FLOOR = 27;
 
@@ -45,11 +52,10 @@ export const AGENT_RETIRED_CHAT_TABLES = Object.freeze([
   'chat.messages', 'chat.branches', 'chat.action_states', 'thread_nodes',
 ]);
 
-/** Service Recovery-A target: schema 34 / journal 41 ending at 0040. */
-export const SERVICE_SCHEMA_VERSION = 34;
-export const SERVICE_JOURNAL_VERSION = 41;
-export const SERVICE_LAST_MIGRATION = '0040_weather_snapshot_cache_leases';
-export const SERVICE_RETIRED_MIGRATION = '0041_service_actions';
+/** The delivered Service schema under qualification: schema 35 / journal 42 ending at 0041_e2e_cleanup_protocol_removal. */
+export const SERVICE_SCHEMA_VERSION = 35;
+export const SERVICE_JOURNAL_VERSION = 42;
+export const SERVICE_LAST_MIGRATION = '0041_e2e_cleanup_protocol_removal';
 
 /** The official saver's exact pin, schema, four tables and six migration rows. */
 export const SAVER_PACKAGE = '@langchain/langgraph-checkpoint-postgres';
@@ -215,7 +221,7 @@ export function validateCheckpointCapabilities(body, where = 'GET /chat/capabili
   };
 }
 
-/** A Client below the Agent chat floor is refused; the floor is the approved 28. */
+/** A Client below the Agent chat floor is refused; the floor is 28. */
 export function clientMeetsAgentChatFloor(clientVersion) {
   return Number.isSafeInteger(clientVersion) && clientVersion >= AGENT_CHAT_FLOOR;
 }
@@ -517,51 +523,48 @@ export function validateSaverPackagePin(observation, where = 'saver pin') {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Service Recovery-A and schema-34 target.
+// Delivered Service schema and action-surface boundary.
 // ---------------------------------------------------------------------------------------------
 
-/**
- * Recovery-A preconditions: the partial #554 state is schema 35 / journal 42 and must hold
- * exactly zero `service_actions` rows of any status and zero non-null `service_action_id`
- * links. Any row, any status, blocks the reverse for separate disposition.
- */
-export function validateServiceRecoveryPreconditions(observation, where = 'Recovery-A preconditions') {
-  const value = assertObject(observation, where);
-  assertInteger(value.schemaVersion, where, 'schemaVersion', { min: 1 });
-  assertInteger(value.journalVersion, where, 'journalVersion', { min: 1 });
-  assertInteger(value.actionRowCount, where, 'actionRowCount');
-  assertInteger(value.actionLinkCount, where, 'actionLinkCount');
-  if (value.schemaVersion !== 35 || value.journalVersion !== 42) {
-    throw new Error(
-      `${where}: the state to reverse is schema 35 / journal 42, observed `
-      + `${value.schemaVersion} / ${value.journalVersion}; this is not the #554 partial state`,
-    );
+// The rejected #554 action migration, not the delivered index-41 cleanup migration
+// `0041_e2e_cleanup_protocol_removal`; it must never occur in the delivered journal.
+const SERVICE_FORBIDDEN_ACTION_MIGRATION = '0041_service_actions';
+
+/** Unique non-empty strings in their original order; uniqueness never sorts or reorders. */
+function uniqueStrings(values, where, field) {
+  if (!Array.isArray(values) || !values.every((value) => typeof value === 'string' && value.length > 0)) {
+    throw new Error(`${where}: ${field} is not an array of non-empty strings (${JSON.stringify(values)})`);
   }
-  if (value.actionRowCount !== 0) {
-    throw new Error(
-      `${where}: service_actions holds ${value.actionRowCount} row(s); every row of any status blocks the reverse `
-      + 'and requires separately reviewed disposition. Nothing may be deleted to satisfy this gate',
-    );
+  const seen = new Set();
+  for (const value of values) {
+    if (seen.has(value)) throw new Error(`${where}: ${field} repeats ${JSON.stringify(value)}`);
+    seen.add(value);
   }
-  if (value.actionLinkCount !== 0) {
-    throw new Error(
-      `${where}: ${value.actionLinkCount} non-null service_action_id link(s) remain; the reverse requires exactly zero`,
-    );
-  }
-  return { schemaVersion: 35, journalVersion: 42, actionRowCount: 0, actionLinkCount: 0 };
+  return values;
 }
 
 /**
- * The Service target after Recovery-A: schema 34, journal 41, ending at
- * `0040_weather_snapshot_cache_leases`, with no `service_actions` table and no
- * `service_action_id` column. Leaving schema 35 is not compliant.
+ * Validate the delivered Service schema tuple and its bounded no-service-action surface.
+ *
+ * Required evidence: `schemaVersion` 35 and `journalVersion` 42, `lastMigration`
+ * `0041_e2e_cleanup_protocol_removal`, a required `tables` array of unique non-empty
+ * strings without `service_actions`, a required `actionLinkColumns` array of unique
+ * non-empty strings that must be empty, and a required non-empty `migrations` array of
+ * unique non-empty strings whose original ordered last element is the delivered tag and
+ * which never contains the rejected #554 `0041_service_actions` tag. Uniqueness and the
+ * tail check never reorder the supplied arrays. The supplied migration list need not
+ * contain all 42 entries; journal 42 is the count pin.
+ *
+ * The guarantee is deliberately bounded: the delivered tuple plus the named
+ * no-service-action surface. Complete #566 cleanup DDL remains Service/Infra-owned
+ * evidence and is not checked here.
  */
-export function validateServiceRecoveryTarget(observation, where = 'Service recovery target') {
+export function validateDeliveredServiceSchema(observation, where = 'delivered Service schema') {
   const value = assertObject(observation, where);
   if (value.schemaVersion !== SERVICE_SCHEMA_VERSION || value.journalVersion !== SERVICE_JOURNAL_VERSION) {
     throw new Error(
-      `${where}: schema/journal is ${value.schemaVersion}/${value.journalVersion}, expected `
-      + `${SERVICE_SCHEMA_VERSION}/${SERVICE_JOURNAL_VERSION}`,
+      `${where}: schema/journal is ${JSON.stringify(value.schemaVersion)}/${JSON.stringify(value.journalVersion)}, `
+      + `expected ${SERVICE_SCHEMA_VERSION}/${SERVICE_JOURNAL_VERSION}`,
     );
   }
   if (value.lastMigration !== SERVICE_LAST_MIGRATION) {
@@ -569,16 +572,35 @@ export function validateServiceRecoveryTarget(observation, where = 'Service reco
       `${where}: lastMigration is ${JSON.stringify(value.lastMigration)}, expected ${JSON.stringify(SERVICE_LAST_MIGRATION)}`,
     );
   }
-  if (Array.isArray(value.tables) && value.tables.includes('service_actions')) {
-    throw new Error(`${where}: the service_actions table is still present after Recovery-A`);
-  }
-  if (Array.isArray(value.actionLinkColumns) && value.actionLinkColumns.length > 0) {
+  const tables = uniqueStrings(value.tables, where, 'tables');
+  if (tables.includes('service_actions')) {
     throw new Error(
-      `${where}: service_action_id columns remain: [${value.actionLinkColumns.join(', ')}]`,
+      `${where}: the service_actions table is present; the delivered Service has no action surface`,
     );
   }
-  if (Array.isArray(value.migrations) && value.migrations.includes(SERVICE_RETIRED_MIGRATION)) {
-    throw new Error(`${where}: the ${SERVICE_RETIRED_MIGRATION} journal row is still present`);
+  const actionLinkColumns = uniqueStrings(value.actionLinkColumns, where, 'actionLinkColumns');
+  if (actionLinkColumns.length > 0) {
+    throw new Error(
+      `${where}: service_action_id columns are present: [${actionLinkColumns.join(', ')}]; `
+      + 'the delivered Service has no action surface',
+    );
+  }
+  const migrations = uniqueStrings(value.migrations, where, 'migrations');
+  if (migrations.length === 0) {
+    throw new Error(`${where}: migrations is empty; the delivered journal is not empty`);
+  }
+  if (migrations.includes(SERVICE_FORBIDDEN_ACTION_MIGRATION)) {
+    throw new Error(
+      `${where}: the ${SERVICE_FORBIDDEN_ACTION_MIGRATION} migration is the rejected #554 action migration `
+      + 'and must never occur in the delivered journal',
+    );
+  }
+  const tail = migrations[migrations.length - 1];
+  if (tail !== SERVICE_LAST_MIGRATION) {
+    throw new Error(
+      `${where}: the ordered migrations tail is ${JSON.stringify(tail)}, `
+      + `expected ${JSON.stringify(SERVICE_LAST_MIGRATION)}`,
+    );
   }
   return {
     schemaVersion: SERVICE_SCHEMA_VERSION,
@@ -751,7 +773,7 @@ export function classifyGenerationDelete(status) {
   return NON_TERMINAL_VTO_STATUSES.includes(status) ? 'refused_in_progress' : 'allowed_terminal_only';
 }
 
-/** The Service action surface is removed by Recovery-A; every path under it is gone. */
+/** The retired Service action surface: #559 removed it and #566 did not restore it, so every path under it is gone. */
 export function isRetiredServiceActionPath(pathname) {
   if (typeof pathname !== 'string') return false;
   return pathname === RETIRED_SERVICE_ACTION_PREFIX || pathname.startsWith(`${RETIRED_SERVICE_ACTION_PREFIX}/`);

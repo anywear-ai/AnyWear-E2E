@@ -98,8 +98,9 @@ import {
  * `allow_intent` durable and returns
  * the frozen ordinary Service request; the Client calls that existing Service
  * endpoint directly with its current in-memory bearer and that ordinary
- * `Idempotency-Key`. There is no Service `service_actions` row, no `/chat/actions/**`
- * route, no approval id, no gate sequence and no card expiry after Recovery-A. After
+ * `Idempotency-Key`. There is no Service `service_actions` table, no `/chat/actions/**`
+ * route, no approval id, no gate sequence and no card expiry: the delivered Service has
+ * no action surface because #559 removed it and #566 did not restore it. After
  * Service's ordinary seven-day idempotency receipt expires or is cleaned up, a
  * retained or replayed Allow may be treated as new and charge again; there is no
  * permanent at-most-once promise for old cards. After Allow the accepted effect runs
@@ -115,9 +116,9 @@ import {
  * deployed suite. Every wait is a bounded convergence ceiling, never a latency claim.
  * The deterministic two-connection PostgreSQL races, forced summarization,
  * compaction, truncation, orphan newest-first ordering, crash/sweeper/token fences,
- * Recovery-A reverse-0041 transaction and the rich v7 -> v8 import fixture stay in
- * the Agent/Service integration suites; the deployed suite asserts the observable
- * tuple, acceptance, refusal and isolation behaviour those boundaries publish.
+ * the historical #559 Recovery-A reverse-0041 transaction and the rich v7 -> v8 import
+ * fixture stay in the Agent/Service integration suites; the deployed suite asserts the
+ * observable tuple, acceptance, refusal and isolation behaviour those boundaries publish.
  */
 
 test.describe.configure({ mode: 'serial', retries: 0 });
@@ -1336,8 +1337,8 @@ async function captureAllServiceEffectsBestEffort(
 /**
  * One attempt's setup and teardown. Setup binds the attempt's local cleanup
  * declaration, asserts the deployed checkpoint-memory tuple (Agent health, readiness,
- * Service floor 27 / schema 34), signs in, then resolves the direct-Agent chat floor
- * from the capability at the live Client's compiled 28.
+ * Service floor 27 / schema 35), signs in, then resolves the direct-Agent chat floor
+ * from the capability at the live Client's compiled 29.
  */
 function useCheckpointChatAttempt(): void {
   test.beforeEach(async ({ page, workerAccount }, testInfo) => {
@@ -1371,7 +1372,7 @@ function useCheckpointChatAttempt(): void {
     await assertAgentReady(page.request, serviceUrl);
     const deployment = await readServiceDeployment(page.request, serviceUrl);
     expect(deployment.minimumClientVersion, 'the Service global compiled floor is the approved 27').toBe(SERVICE_FLOOR);
-    expect(deployment.schemaVersion, 'the Service Recovery-A target is schema 34').toBe(SERVICE_SCHEMA);
+    expect(deployment.schemaVersion, 'the delivered Service schema is 35').toBe(SERVICE_SCHEMA);
     const authorized = page.waitForRequest((request) => new URL(request.url()).pathname === '/users/me'
       && request.headers().authorization !== undefined);
     await login(page, workerAccount);
@@ -1487,13 +1488,13 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
     expect(capabilities.imageInput, 'image_input advertises only its availability gate').toEqual({ available: expect.any(Boolean) });
     expect(typeof capabilities.imageInput.available, 'image availability is a boolean, never required true').toBe('boolean');
 
-    // The Service's own statement: global compiled floor 27 and Recovery-A schema 34.
+    // The Service's own statement: global compiled floor 27 and delivered schema 35.
     const deployment = await readServiceDeployment(page.request, serviceUrl);
     expect(deployment.minimumClientVersion).toBe(SERVICE_FLOOR);
     expect(deployment.schemaVersion).toBe(SERVICE_SCHEMA);
     expect(CLIENT_VERSION_HEADERS[CLIENT_VERSION_HEADER], 'direct Service requests present the committed floor 27')
       .toBe(String(SERVICE_FLOOR));
-    expect(CLIENT_VERSION, 'the deployed Client compiled version is the approved 28').toBe(28);
+    expect(CLIENT_VERSION, 'the deployed Client compiled version is 29').toBe(29);
 
     // `/chat/health` stays a public read without a Client-version floor and states the
     // protocol, Agent schema 8 and the existing health field `minimum_client_version`
@@ -1587,10 +1588,12 @@ test.describe('Checkpoint memory checkpoint-memory-tuple qualification @regressi
       await expectFlatNotFound(response, `${method} ${path} is retired after #559`);
     }
 
-    // Service-side Recovery-A surface removal is NOT probed from E2E: the shared
-    // edge sends `/chat/*` to the Agent, so a `/chat/actions/**` answer here cannot
-    // prove the Service route is gone. The Service `service_actions` table / route
-    // removal and the zero-row Recovery-A evidence stay Service-owned tests.
+    // The delivered Service has no action surface because #559 removed it and #566 did
+    // not restore it; that removal is NOT probed from E2E: the shared edge sends
+    // `/chat/*` to the Agent, so a `/chat/actions/**` answer here cannot prove the
+    // Service route is gone. The absent `service_actions` table, the absent
+    // `service_action_id` columns, the journal and the catalog stay Service/Infra-owned
+    // evidence.
     productResult = 'passed';
   });
 });
@@ -2395,7 +2398,7 @@ test.describe('Checkpoint memory action Allow and Service effect qualification @
 
     // While Pending/Processing the existing DELETE stays terminal-only (409). The
     // retired `/chat/actions/**` caller paths answer 404 at the deployed edge; the
-    // Service's own route removal is Service-owned evidence, not claimed here.
+    // Service's own route removal is Service/Infra-owned evidence, not claimed here.
     const refusedDelete = await page.request.delete(`${serviceUrl}/vto/generations/${generationId}`, { headers });
     expect(refusedDelete.status(), 'DELETE /vto/generations refuses a Pending/Processing generation').toBe(409);
     for (const retired of [

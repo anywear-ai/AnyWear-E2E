@@ -13,10 +13,11 @@ import { CLIENT_VERSION_HEADER, CLIENT_VERSION_HEADERS } from './support/client-
  * `/readyz`, `/chat/health`, `/chat/readyz`) and the owner-scoped, bearer-only
  * `GET /chat/deletions` cleanup receipt read, which has no version floor.
  *
- * `/chat/actions/**` no longer exists after Recovery-A; that removal is proved with a
- * valid owner bearer in `tests/agent-chat.spec.ts` (an anonymous probe could be refused
- * by the version gate or the bearer middleware before routing). The authenticated
- * Agent stateful-route floor refusal is proved there too, with a valid owner bearer.
+ * The delivered Service has no `/chat/actions/**` surface because #559 removed it and
+ * #566 did not restore it. That Service-side removal is Service/Infra-owned evidence and
+ * is not probed by this E2E suite (the shared edge sends `/chat/*` to the Agent). The
+ * authenticated Agent stateful-route floor refusal is proved in `tests/agent-chat.spec.ts`
+ * with a valid owner bearer.
  *
  * These probes create nothing: the bare Playwright `request` fixture issues
  * unauthenticated requests only, so no account, token, browser page or cleanup exists.
@@ -91,8 +92,9 @@ test.describe('Client version rejection contract @regression', () => {
       throw new Error(`The live Service minimum_client_version is ${JSON.stringify(observedFloor)}, but the rejection contract needs a floor of at least 1 to derive a below-floor request`);
     }
     const floor = observedFloor;
-    // The #559 tuple is Service global compiled floor 27. The rest of the deployed suite
-    // presents the committed floor, so the live Service must enforce exactly that version.
+    // The current qualification tuple's Service global compiled floor is 27, unchanged
+    // since #559. The rest of the deployed suite presents the committed floor, so the
+    // live Service must enforce exactly that version.
     expect(floor, 'the reviewed #559 Service global compiled floor is 27').toBe(SERVICE_GLOBAL_FLOOR);
     expect(CLIENT_VERSION_HEADERS[CLIENT_VERSION_HEADER]).toBe(String(floor));
 

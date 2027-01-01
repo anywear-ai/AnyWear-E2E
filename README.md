@@ -339,8 +339,12 @@ The live tuple is:
   enforced on stateful `/chat/**` requests. The chat surface is the #559
   checkpoint-memory one (ADR-0059: one conversation-scoped LangGraph thread owned by
   the official `agent_checkpoints` saver, the accepted manifest pointer and the slim
-  R-b reply-attempt table). Service is the Recovery-A target schema 34 / journal 41
-  with no `service_actions`; the global Service floor is 27. There is no AG-UI, run,
+  R-b reply-attempt table). The current qualification tuple is Client compiled 29 /
+  Agent chat floor 28 / Service global compiled floor 27. The delivered Service under
+  qualification reports schema 35 / journal 42 ending at
+  `0041_e2e_cleanup_protocol_removal`; E2E reads only `schema_version` from `/readyz`,
+  and the journal, the catalog and the absent `service_actions` table /
+  `service_action_id` columns are Service/Infra-owned evidence. There is no AG-UI, run,
   event-journal, thread-tree, graph-approval or Option S `durable-messages` fallback.
 
 **Approved Beta waiver (Option A, #559).** The single existing `anywear_agent`
@@ -360,13 +364,15 @@ pins that exact object offline.
 **What the deployed E2E qualification observes — and does not.** The deployed
 candidate scenarios read the live tuple through `/build-metadata.json`,
 `/chat/health`, `/chat/readyz`, `/chat/capabilities`, Service `/health` and
-`/readyz` (it exposes schema version 34 only), and exercise the HTTP
+`/readyz` (E2E reads only `schema_version` from `/readyz`), and exercise the HTTP
 admission/history/reply/card/deletion flows. They do not read the database, the
 sealed Agent artifact bytes or internal checkpoint state: saver setup/readiness
 (four tables, migration rows 0..5), forced summarization/compaction/truncation,
 the official empty-baseline checkpoint, two-connection token/deadline/sweeper/crash
-races, Recovery-A journal 41 / zero-action-row / removed-column evidence and the
-rich v7→v8 import are Agent, Service and Infra qualification, not E2E evidence.
+races, the delivered Service journal 42 ending at
+`0041_e2e_cleanup_protocol_removal`, its catalog and the removed action surface
+(absent `service_actions` table / `service_action_id` columns) and the rich v7→v8
+import are Agent, Service and Infra qualification, not E2E evidence.
 `scripts/checkpoint-memory-contract.mjs` and `scripts/checkpoint-chat-dto.test.mjs`
 are offline contract pins for `pnpm test:core`, not proof that a deployed
 implementation behaves that way.
@@ -600,23 +606,25 @@ ever recreated, the constants move with it in one reviewed change.
 The only committed input on the live path is
 [`minimum-supported-client.json`](minimum-supported-client.json): `{ "version": 27 }`. It
 states the reviewed Service global compiled floor — the Client commit it used to name was
-read by the deleted oldest-Client leg. The #559 tuple is Client compiled 28 / Agent chat
-floor 28 / Service global compiled floor 27, with `durable-checkpoint-v1`,
-`durable_checkpoint`, `checkpoint_memory`, `structured_proposals` and `task_activity`
-all v1 at `min_client_version` 28. The
+read by the deleted oldest-Client leg. The current qualification tuple is Client compiled
+29 / Agent chat floor 28 / Service global compiled floor 27, with the unchanged #559
+`durable-checkpoint-v1` protocol and `durable_checkpoint`, `checkpoint_memory`,
+`structured_proposals` and `task_activity` all v1 at `min_client_version` 28. The
 file's `version` must equal the live Service's `minimum_client_version`, and a
 disagreement is refused — never resolved by picking the oldest version — with a message
 that says to sync the file. Every direct Service request in the deployed suite presents
 that Service floor (27) in the `X-AnyWear-Client-Version` header; direct Agent requests
 present the chat floor 28 resolved from the capability. The
-`tests/rejection-contract.spec.ts` scenarios prove the Service floor 27 and the Agent
-`/chat/health` declaration (protocol, schema 8, existing `minimum_client_version` 27)
-while preserving the bearer-only `GET /chat/deletions` exemption; the first
-`tests/agent-chat.spec.ts` scenario reads the Agent chat floor 28 from
-`/chat/capabilities`, proves the Agent's stateful chat floor with a valid owner bearer,
-and checks the retired AG-UI/run/tree Agent route paths answer 404 at the deployed edge.
-Service `/chat/actions/**` route removal is Service-owned evidence: the shared edge sends
-`/chat/*` to the Agent, so E2E does not claim a Service-direct route-removal probe.
+`tests/rejection-contract.spec.ts` scenarios prove the Service global compiled floor 27,
+unchanged since #559, and the Agent `/chat/health` declaration (protocol, schema 8,
+existing `minimum_client_version` 27) while preserving the bearer-only
+`GET /chat/deletions` exemption; the first `tests/agent-chat.spec.ts` scenario reads the
+Agent chat floor 28 from `/chat/capabilities`, proves the Agent's stateful chat floor
+with a valid owner bearer, and checks the retired AG-UI/run/tree Agent route paths answer
+404 at the deployed edge. The delivered Service has no action surface because #559
+removed it and #566 did not restore it; its `/chat/actions/**` route removal is
+Service/Infra-owned evidence: the shared edge sends `/chat/*` to the Agent, so E2E does
+not claim a Service-direct route-removal probe.
 
 `AnyWear-Service`'s deploy chain verifies its own sealed artifact before deploying it; E2E
 independently verifies that the live Service commit resolves to an immutable
