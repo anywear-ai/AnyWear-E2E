@@ -51,7 +51,9 @@ tester allowlist, so an attempt may only use a listed address: each Playwright p
 leases one of the eight stable worker-pool addresses
 (`e2e-beta-worker-0-chromium@anywear.local` … `e2e-beta-worker-7-chromium@anywear.local`) and
 `E2E_WORKER_SLOT_OFFSET` selects the first slot when a slot allocation must avoid one in use.
-The identity is provisioned through the protected AWS admin path, deleted during worker
+The identity is created and confirmed through the protected Cognito admin path, its mirror
+row is provisioned by the provision-only Beta test-support function (`invokeProvision` sends
+the exact subject/email to the pinned immutable version ARN), it is deleted during worker
 teardown, and its lease is released only after the subject is read back deleted. Ordinary
 gate runs never mutate the allowlist and need no real tester mailbox. The retired
 synthetic address family and `custom:e2e_bootstrap` marker are no longer written; a historical
@@ -66,6 +68,14 @@ failed run `52238103056` had 1006 events across 21 pages, so the cap keeps 494
 events (~49.1%) of headroom and still fails closed at the event or page bound.
 Details and the full date-bin volume are in
 [docs/account-reconcile.md](docs/account-reconcile.md).
+
+Per-test cleanup is ordinary owner-authorized DELETE/readback in `DirectTeardown`, including
+owner DELETE of every captured Agent conversation. The acknowledgement protocol and its
+machine-auth surface are retired. A separate exact captured-subject Service-cleanup selector,
+newly implemented as E2E-local scope in #566,
+(`service-cleanup-selector.json`, version 1) records each captured `{runScope, sub, email}`
+as `pending` or `cleared`; suite-end cleanup and `reconcile` send its exact pending subjects to
+the existing bulk cleanup job and clear an entry only after a verified result.
 
 ## Commands
 
@@ -667,7 +677,10 @@ allowlist), the Cognito admin plane for account provisioning and deletion, the w
 bucket's `s3:GetObject`, the `api`/`worker` log groups, the auto-tagging DLQ receive/visibility
 pair, CloudTrail `LookupEvents` for account attribution, and `cloudformation
 describe-stacks` for `AnyWearRuntimeStack-beta`'s cleanup capability version output
-(`scripts/cleanup-capability.mjs`). #358 removed the full-resource platform hash snapshot, so
+(`scripts/cleanup-capability.mjs`) plus `AnyWearPlatformStack-beta`'s
+`E2eTestControlVersionArn` output (`scripts/test-control-capability.mjs`). It also receives
+the `lambda:InvokeFunction` grant on that one published function version. #358 removed the
+full-resource platform hash snapshot, so
 the seven discovery families that existed only for it — list/describe of stacks, templates,
 Lambdas, queues and CloudFront distributions — have no reader here any more. The matching IAM
 narrowing is `AnyWear-Infra`'s source change and takes effect at the next authorized
@@ -702,6 +715,12 @@ for the job and appends the value and the output it came from to the run's step 
 `full`, `smoke` and `reconcile` entries all take the value from that one read, and each re-checks
 it against the deployment before the first account or deletion and again before every new cleanup
 execution. The former `BETA_CLEANUP_STATE_MACHINE_VERSION_ARN` repository variable is retired.
+
+The provision-only function version is likewise not configured. `scripts/test-control-capability.mjs resolve`
+reads `AnyWearPlatformStack-beta`'s fixed `E2eTestControlVersionArn` output once per `full` or
+`smoke` job, pins it as `E2E_TEST_CONTROL_VERSION_ARN`, and refuses an absent, malformed or
+`$LATEST` value; the suite step re-reads the output and refuses drift before the first
+identity is provisioned. `reconcile` provisions no identity and reads no such pin.
 
 The cleanup Service source and image are not configuration. `preflight` reads the deployed
 Service `/health` (`service_commit` and `image_digest`) and proves that the commit names exactly

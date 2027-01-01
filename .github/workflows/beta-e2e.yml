@@ -647,6 +647,7 @@ jobs:
           path: |
             reconcile/account-reconcile.json
             reconcile/deployment-evidence.json
+            reconcile/service-cleanup-selector.json
             reconcile/service-cleanup-*.json
           retention-days: 90
           if-no-files-found: ignore
@@ -669,7 +670,6 @@ jobs:
       E2E_OPERATION: ${{ inputs.operation }}
       E2E_EXTERNAL_SERVERS: true
       ENABLE_BETA_MUTATION: ${{ vars.ENABLE_BETA_MUTATION }}
-      CLEANUP_MACHINE_AUTH_SECRET: ${{ secrets.CLEANUP_MACHINE_AUTH_SECRET }}
       E2E_WORKERS: 2
       E2E_WORKER_SLOT_OFFSET: ${{ inputs.worker_slot_offset }}
       E2E_MAX_ACTIVE_ACCOUNTS: 2
@@ -795,6 +795,7 @@ jobs:
         shell: bash
         run: |
           version_arn=$(node scripts/cleanup-capability.mjs resolve)
+          test_control_version_arn=$(node scripts/test-control-capability.mjs resolve)
           pool_id=$(aws ssm get-parameter --name /anywear/beta/cognito_user_pool_id --query Parameter.Value --output text)
           client_id=$(aws ssm get-parameter --name /anywear/beta/cognito_client_id --query Parameter.Value --output text)
           cleanup_source=$(jq -r '.service.service_commit' deployment-evidence-before.json)
@@ -812,6 +813,7 @@ jobs:
             echo "E2E_CLEANUP_SERVICE_IMAGE_DIGEST=$cleanup_image"
             echo "E2E_CLEANUP_SERVICE_SOURCE_SHA=$cleanup_source"
             echo "BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=$version_arn"
+            echo "E2E_TEST_CONTROL_VERSION_ARN=$test_control_version_arn"
           } >> "$GITHUB_ENV"
 
       - name: Set unique cleanup run scope
@@ -835,6 +837,7 @@ jobs:
         run: |
           node scripts/execution-guard.mjs
           node scripts/cleanup-capability.mjs gate
+          node scripts/test-control-capability.mjs gate
           pnpm test
 
       - name: Capture Beta worker identity after the suite
@@ -932,6 +935,7 @@ jobs:
           name: beta-account-lifecycle-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             test-results/account-budget.json
+            test-results/service-cleanup-selector.json
             test-results/service-cleanup-operation.json
             test-results/service-cleanup-run.json
           if-no-files-found: ignore
@@ -966,7 +970,6 @@ jobs:
       E2E_OPERATION: ${{ inputs.operation }}
       E2E_EXTERNAL_SERVERS: true
       ENABLE_BETA_MUTATION: ${{ vars.ENABLE_BETA_MUTATION }}
-      CLEANUP_MACHINE_AUTH_SECRET: ${{ secrets.CLEANUP_MACHINE_AUTH_SECRET }}
       E2E_WORKERS: 2
       E2E_WORKER_SLOT_OFFSET: ${{ inputs.worker_slot_offset }}
       E2E_MAX_ACTIVE_ACCOUNTS: 2
@@ -1072,6 +1075,7 @@ jobs:
         shell: bash
         run: |
           version_arn=$(node scripts/cleanup-capability.mjs resolve)
+          test_control_version_arn=$(node scripts/test-control-capability.mjs resolve)
           pool_id=$(aws ssm get-parameter --name /anywear/beta/cognito_user_pool_id --query Parameter.Value --output text)
           client_id=$(aws ssm get-parameter --name /anywear/beta/cognito_client_id --query Parameter.Value --output text)
           cleanup_source=$(jq -r '.service.service_commit' deployment-evidence-before.json)
@@ -1089,6 +1093,7 @@ jobs:
             echo "E2E_CLEANUP_SERVICE_IMAGE_DIGEST=$cleanup_image"
             echo "E2E_CLEANUP_SERVICE_SOURCE_SHA=$cleanup_source"
             echo "BETA_CLEANUP_STATE_MACHINE_VERSION_ARN=$version_arn"
+            echo "E2E_TEST_CONTROL_VERSION_ARN=$test_control_version_arn"
           } >> "$GITHUB_ENV"
 
       - name: Set unique cleanup run scope
@@ -1105,6 +1110,7 @@ jobs:
         run: |
           node scripts/execution-guard.mjs
           node scripts/cleanup-capability.mjs gate
+          node scripts/test-control-capability.mjs gate
           pnpm test:smoke
 
       - name: Clean up exact Beta worker identities
@@ -1138,6 +1144,7 @@ jobs:
           name: beta-smoke-account-lifecycle-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             test-results/account-budget.json
+            test-results/service-cleanup-selector.json
             test-results/service-cleanup-operation.json
             test-results/service-cleanup-run.json
           if-no-files-found: ignore

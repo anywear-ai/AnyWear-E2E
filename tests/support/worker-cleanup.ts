@@ -155,12 +155,8 @@ function businessCleanupBlock(
     };
   }
   if (declaration?.state === 'open') {
-    const acknowledgement = declaration.failureCode || declaration.operationId
-      ? '; acknowledgement ' + (declaration.failureCode ?? 'unresolved')
-        + (declaration.operationId ? '; operation ' + declaration.operationId : '')
-      : '';
     return {
-      reason: 'teardown: the attempt\'s business cleanup did not commit' + acknowledgement,
+      reason: 'teardown: the attempt\'s business cleanup did not commit',
       teardownResult: 'partial',
     };
   }

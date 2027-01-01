@@ -1,9 +1,9 @@
 /**
  * Issue 86 follow-on: per-attempt business-cleanup declaration.
  *
- * One test attempt owns one lease, one identity and one Service cleanup
- * operation. The operation's owner (`DirectTeardown`) knows whether the
- * attempt's business cleanup committed; the attempt's `workerAccount` fixture
+ * One test attempt owns one lease and one identity. The ordinary teardown
+ * (`DirectTeardown`) knows whether the attempt's business cleanup reached a
+ * terminal outcome; the attempt's `workerAccount` fixture
  * teardown, which runs after the attempt's `afterEach` hooks, is what decides
  * whether that identity may be deleted and the address released. This module is
  * the explicit handoff between the two, and nothing else.
@@ -21,21 +21,19 @@
  * closed. `declareNoBusinessCleanup` is the deliberate, auditable opt-out for an
  * attempt that provably owns no business resources.
  *
- * This is local test-process state: it routes the lease and never participates
- * in a deletion, release or Service decision by itself.
+ * This is normal fixture wiring: the in-process `WeakMap` carries no retryable
+ * server state and provides no crash or cross-process recovery. It is not an
+ * acknowledgement protocol and not a replacement journal; it routes the local
+ * lease decision and never participates in a deletion or Service decision by
+ * itself.
  */
-
-import {
-  CLEANUP_ACKNOWLEDGEMENT_FAILURE_CODES,
-  type CleanupAcknowledgementFailureCode,
-} from './cleanup-acknowledgement-report.ts';
 
 /** The outcome vocabulary of one attempt's business cleanup. */
 export type AttemptTeardownResult = 'passed' | 'failed' | 'partial';
 
 /**
  * `open` means the attempt bound a business cleanup that never reached a
- * terminal acknowledgement; `none` means the attempt declared that it owns no
+ * terminal outcome; `none` means the attempt declared that it owns no
  * business resources; `undeclared` means it declared nothing at all.
  */
 export type AttemptBusinessCleanupState = 'open' | 'closed' | 'none' | 'undeclared';
@@ -47,9 +45,6 @@ export interface AttemptBusinessCleanupDeclaration {
   teardownResult?: AttemptTeardownResult;
   /** Sanitized, single-line, bounded; safe to carry into a retention record. */
   reason?: string;
-  /** Open-only acknowledgement observation; never present on a closed record. */
-  failureCode?: CleanupAcknowledgementFailureCode;
-  operationId?: string;
 }
 
 /** The lease decision only needs the declaration; the address is already known. */
@@ -64,15 +59,12 @@ export type AttemptKey = object;
 
 /** Bounded so a Service or Cognito message can never enlarge a retention record. */
 const MAX_REASON_LENGTH = 300;
-const MAX_OPERATION_ID_LENGTH = 128;
 
 interface AttemptCleanupRecord {
   email: string;
   state: 'open' | 'closed' | 'none';
   teardownResult?: AttemptTeardownResult;
   reason?: string;
-  failureCode?: CleanupAcknowledgementFailureCode;
-  operationId?: string;
 }
 
 // No mutable module-level Map and no generation key: entries live exactly as
@@ -92,9 +84,8 @@ export function bindAttemptBusinessCleanup(testInfo: AttemptKey, email: string):
 
 /**
  * Terminal business-cleanup outcome for the attempt. Last writer wins, so
- * `acknowledge()` (which `finalize()` calls) may close a record that `finalize()`
- * left open; a throw before this call leaves the record `open` and the lease
- * fails closed.
+ * `finalize()` may close a record that an earlier step left open; a throw
+ * before this call leaves the record `open` and the lease fails closed.
  */
 export function closeAttemptBusinessCleanup(
   testInfo: AttemptKey,
@@ -104,35 +95,8 @@ export function closeAttemptBusinessCleanup(
   if (!existing) return;
   existing.state = 'closed';
   existing.teardownResult = outcome.teardownResult;
-  delete existing.failureCode;
-  delete existing.operationId;
   if (outcome.reason) existing.reason = sanitizedReason(outcome.reason);
   else delete existing.reason;
-}
-
-/**
- * Rule P: observe an unresolved acknowledgement without creating or changing the
- * lifecycle of the declaration.
- *
- * The failure code and cleanup operation id are appended only to a record that is
- * already `open`. An absent, `none`, closed or already-resolved record is left
- * untouched, and the declaration's email, state, teardown result and reason are
- * never rewritten here.
- */
-export function annotateOpenAttemptBusinessCleanup(
-  testInfo: AttemptKey,
-  annotation: { failureCode: CleanupAcknowledgementFailureCode; operationId: string },
-): void {
-  const existing = records.get(testInfo);
-  if (!existing || existing.state !== 'open') return;
-  if (!CLEANUP_ACKNOWLEDGEMENT_FAILURE_CODES.includes(annotation.failureCode)) return;
-  if (typeof annotation.operationId !== 'string'
-    || annotation.operationId.length < 1
-    || annotation.operationId.length > MAX_OPERATION_ID_LENGTH) {
-    return;
-  }
-  existing.failureCode = annotation.failureCode;
-  existing.operationId = annotation.operationId;
 }
 
 /**
@@ -164,7 +128,5 @@ export function readAttemptBusinessCleanup(testInfo: AttemptKey): AttemptBusines
     state: record.state,
     ...(record.teardownResult ? { teardownResult: record.teardownResult } : {}),
     ...(record.reason ? { reason: record.reason } : {}),
-    ...(record.state === 'open' && record.failureCode ? { failureCode: record.failureCode } : {}),
-    ...(record.state === 'open' && record.operationId ? { operationId: record.operationId } : {}),
   };
 }

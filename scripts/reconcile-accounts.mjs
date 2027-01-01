@@ -16,6 +16,17 @@ import { cleanupStartGuard } from './cleanup-capability.mjs';
 import { byteHash, parseStrictJson, repositories } from './evidence-contract.mjs';
 import { runCleanupOperation } from '../tests/support/service-cleanup-operation.ts';
 import { isCapturedBetaWorkerEmail, STABLE_WORKER_EMAIL_PATTERN } from '../tests/support/beta-address.ts';
+import {
+  clearSelectorEntries,
+  mergeServiceCleanupSelector,
+  parseServiceCleanupSelector,
+  RECONCILE_SELECTOR_MAX_ENTRIES,
+  selectorCleanupBatches,
+  selectorCleanupInputs,
+  SERVICE_CLEANUP_SELECTOR_FILE,
+  SERVICE_CLEANUP_SELECTOR_VERSION,
+  writeServiceCleanupSelector,
+} from '../tests/support/service-cleanup-selector.ts';
 
 // #217: the reconciler that replaced the manual `recover` exit.
 //
@@ -95,10 +106,16 @@ export const RECONCILE_MAX_USERS_PER_REQUEST = 8;
 export const DEFAULT_RECONCILE_DEADLINE_SECONDS = 720;
 /** The closed upload set a lifecycle artifact may contain (#217). */
 export const LIFECYCLE_MANIFESTS = Object.freeze(['account-budget.json', 'account-budget-oldest-client.json']);
-export const LIFECYCLE_DIAGNOSTICS = Object.freeze(['service-cleanup-operation.json', 'service-cleanup-run.json']);
+export const LIFECYCLE_DIAGNOSTICS = Object.freeze([
+  'service-cleanup-operation.json', 'service-cleanup-run.json', SERVICE_CLEANUP_SELECTOR_FILE,
+]);
 export const LIFECYCLE_UPLOAD_SET = Object.freeze([...LIFECYCLE_MANIFESTS, ...LIFECYCLE_DIAGNOSTICS]);
-/** The two fixed diagnostics one reconcile artifact carries (#224); its other files are records. */
-export const RECONCILE_DIAGNOSTICS = Object.freeze(['account-reconcile.json', 'deployment-evidence.json']);
+/** The fixed diagnostics one reconcile artifact carries (#224, #566); its other files are records. */
+export const RECONCILE_DIAGNOSTICS = Object.freeze([
+  'account-reconcile.json', 'deployment-evidence.json', SERVICE_CLEANUP_SELECTOR_FILE,
+]);
+/** The cumulative selector state is read from at most this many newest reconcile artifacts. */
+export const RECONCILE_SELECTOR_STATE_READS = 7;
 /** One per-scope Service cleanup operation record a reconcile artifact carries (#224). */
 const RECONCILE_RECORD_FILE = /^service-cleanup-(0|[1-9][0-9]*)-[1-9][0-9]*-[1-9][0-9]*-[a-f0-9]{16}\.json$/;
 export const LIFECYCLE_ARCHIVE_MAX_BYTES = 8 * 1024 * 1024;
@@ -546,6 +563,34 @@ export function manifestIdentities(manifests) {
     // when this run's leftover became late, not when a later attempt noticed it.
     .map((record) => ({ ...record, boundAt: Date.parse(record.reconcileBy ?? reconcileBound(record.createdAt)) }))
     .sort((left, right) => left.boundAt - right.boundAt || left.email.localeCompare(right.email));
+}
+
+/**
+ * The exact captured-subject facts every account manifest contributes to the
+ * Service-cleanup selector, independent of account status, slot release and login
+ * deletion. A record without a captured subject contributes nothing: the selector
+ * never builds a request from an address alone. Worker-family addresses only, so a
+ * reported outside-family record never enters an exact cleanup request.
+ */
+export function manifestSelectorCaptures(manifests) {
+  const captures = new Map();
+  for (const { manifest } of manifests) {
+    if (!RECONCILE_RUN_SCOPE.test(manifest.runScope ?? '')) throw new Error('Account manifest run scope is invalid');
+    for (const account of manifest.accounts) {
+      if (!account || typeof account !== 'object' || Array.isArray(account)) continue;
+      if (account.mode !== 'worker') continue;
+      if (typeof account.email !== 'string' || !isCapturedBetaWorkerEmail(account.email)) continue;
+      if (typeof account.subject !== 'string' || !CAPTURED_SUBJECT.test(account.subject)) continue;
+      const sub = account.subject.toLowerCase();
+      const capture = { runScope: manifest.runScope, sub, email: account.email };
+      const existing = captures.get(sub);
+      if (existing && (existing.runScope !== capture.runScope || existing.email !== capture.email)) {
+        throw new Error('Account manifests name one captured subject with a different run scope or address');
+      }
+      captures.set(sub, capture);
+    }
+  }
+  return [...captures.values()];
 }
 
 function callerOf(event) {
@@ -1488,12 +1533,19 @@ export async function reconcileAccounts({
     log: (line) => log(`Reconcile ${reconcileId}: ${line}`),
   });
   const manifests = [];
+  const selectorRecords = [];
   for (const { artifact, parsed } of artifacts) {
     const entries = await io.readArtifact(artifact);
     const { manifests: names } = classifyLifecycleArchive(entries);
     for (const name of names) {
       const entry = entries.find((candidate) => candidate.name === name);
       manifests.push(readManifest(entry.bytes, parsed));
+    }
+    const selectorEntry = entries.find((candidate) => candidate.name === SERVICE_CLEANUP_SELECTOR_FILE);
+    if (selectorEntry?.bytes !== undefined) {
+      selectorRecords.push(parseServiceCleanupSelector(parseStrictJson(selectorEntry.bytes), {
+        maxEntries: RECONCILE_SELECTOR_MAX_ENTRIES,
+      }));
     }
     const diagnostic = entries.find((candidate) => candidate.name === 'service-cleanup-operation.json');
     if (diagnostic?.bytes !== undefined) {
@@ -1565,6 +1617,105 @@ export async function reconcileAccounts({
       recovery: witnessLookup });
   }
 
+  // #566: the exact captured-subject Service-cleanup selector. It is independent of
+  // account status, slot release and Cognito deletion: the entries come from the
+  // separate selector record and, for an artifact that carries a selector record,
+  // from every manifest's captured `{runScope, sub, email}` facts (including
+  // `deleted` accounts). Historical artifacts without a selector record keep their
+  // existing identity path only. Only a verified bulk-job result clears an
+  // obligation; every other outcome leaves it pending for the next cycle.
+  let selector = mergeServiceCleanupSelector({
+    captures: selectorRecords.length > 0 ? manifestSelectorCaptures(manifests) : [],
+    selectors: selectorRecords,
+  });
+  if (selector.entries.some((entry) => entry.state === 'pending')) {
+    const candidates = listedReconcile
+      .filter((artifact) => artifact?.expired === false && ARTIFACT_DIGEST.test(artifact?.digest ?? '')
+        && Number.isFinite(Date.parse(artifact?.created_at ?? '')))
+      .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at) || right.id - left.id);
+    let stateReads = 0;
+    for (const artifact of candidates) {
+      if (stateReads >= RECONCILE_SELECTOR_STATE_READS) break;
+      const binding = lifecycleArtifactBinding(artifact);
+      if (!binding.bound) continue;
+      let entries;
+      try {
+        if (!runs.has(binding.parsed.runId)) {
+          const run = await io.getWorkflowRun(binding.parsed.runId);
+          if (run === undefined) continue;
+          runs.set(binding.parsed.runId, run);
+        }
+        if (!lifecycleWorkflowRunBinding(runs.get(binding.parsed.runId), binding.headSha).bound) continue;
+        stateReads += 1;
+        entries = await io.readArtifact(artifact);
+      } catch {
+        // A prior selector state that cannot be read never clears an obligation.
+        continue;
+      }
+      const entry = entries.find((candidate) => candidate.name === SERVICE_CLEANUP_SELECTOR_FILE);
+      if (entry?.bytes === undefined) continue;
+      try {
+        const prior = parseServiceCleanupSelector(parseStrictJson(entry.bytes), {
+          maxEntries: RECONCILE_SELECTOR_MAX_ENTRIES,
+        });
+        // Prune cleared state outside the current lookback's captured set, and let a
+        // prior cleared state win over a current pending source. A corrupt prior
+        // record is ignored: its obligations simply stay pending.
+        const current = new Map(selector.entries.map((item) => [item.sub, item]));
+        const relevant = {
+          version: SERVICE_CLEANUP_SELECTOR_VERSION,
+          entries: prior.entries.filter((item) => current.has(item.sub)),
+        };
+        selector = mergeServiceCleanupSelector({
+          captures: selector.entries.map(({ runScope, sub, email }) => ({ runScope, sub, email })),
+          selectors: [selector, relevant],
+        });
+      } catch {
+        log(`Reconcile ${reconcileId}: ignored an unreadable selector state in ${artifact.name}`);
+      }
+    }
+  }
+  let selectorCleared = 0;
+  if (selector.entries.some((entry) => entry.state === 'pending')) {
+    const selectorBatches = selectorCleanupBatches(selector);
+    for (const [selectorIndex, batch] of selectorBatches.entries()) {
+      if (deadline - Date.now() <= 0) {
+        log(`Reconcile ${reconcileId}: deadline reached before Service cleanup selector batch ${selectorIndex}`);
+        break;
+      }
+      const evidencePath = cleanupEvidencePath(
+        environment.E2E_ACCOUNT_RECONCILE_DIRECTORY ?? 'reconcile',
+        groups.length + selectorIndex,
+        batch.runScope,
+      );
+      let evidence;
+      try {
+        evidence = await io.runServiceCleanup(selectorCleanupInputs(batch), {
+          ...environment,
+          E2E_SERVICE_CLEANUP_EVIDENCE_PATH: evidencePath,
+        }, { deadline, ...(migrationGeneration ? { migrationGeneration: true } : {}), recovery: witnessLookup });
+      } catch {
+        log(`Reconcile ${reconcileId}: Service cleanup selector batch ${selectorIndex} failed; its obligations stay pending`);
+        continue;
+      }
+      if (!evidence || evidence.proof_status !== 'verified') {
+        log(`Reconcile ${reconcileId}: Service cleanup selector batch ${selectorIndex} was not verified; its obligations stay pending`);
+        continue;
+      }
+      if (objectAction(evidence.committed_result) === 'unavailable') {
+        log(`Reconcile ${reconcileId}: Service cleanup selector batch ${selectorIndex} lacks object proof; its obligations stay pending`);
+        continue;
+      }
+      const cleared = clearSelectorEntries(selector, batch.runScope, batch.users);
+      selector = cleared.selector;
+      selectorCleared += cleared.cleared;
+    }
+  }
+  if (selector.entries.length > 0) {
+    const pending = selector.entries.filter((entry) => entry.state === 'pending').length;
+    log(`Reconcile ${reconcileId}: Service cleanup selector cleared ${selectorCleared} obligation(s), ${pending} remain pending.`);
+  }
+
   const result = judgeResult(unresolved, now, bounds);
   // The values here were all validated before the first mutation; this call re-proves the same
   // closed set and cannot introduce a new failure mode.
@@ -1576,7 +1727,7 @@ export async function reconcileAccounts({
     unresolved: unresolved.sort((left, right) => left.email.localeCompare(right.email)),
     result,
   });
-  return { record, result, identitySet, warnings: creationWarnings };
+  return { record, result, identitySet, warnings: creationWarnings, selector };
 }
 
 async function reconcileGroup({ group, index, io, environment, recordIdentities, unresolved, deadline, migrationGeneration, recovery }) {
@@ -1897,9 +2048,14 @@ async function main() {
     assertE2EExecution();
     io = createReconcileIo(process.env);
     const runIdentity = { runId: Number(process.env.GITHUB_RUN_ID), attempt: Number(process.env.GITHUB_RUN_ATTEMPT) };
-    const { record, warnings } = await reconcileAccounts({ io, environment: process.env, runIdentity });
+    const { record, warnings, selector } = await reconcileAccounts({ io, environment: process.env, runIdentity });
     await mkdir(dirname(resolve(recordPath)), { recursive: true });
     await writeFile(resolve(recordPath), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+    await writeServiceCleanupSelector(
+      selector,
+      join(dirname(resolve(recordPath)), SERVICE_CLEANUP_SELECTOR_FILE),
+      { maxEntries: RECONCILE_SELECTOR_MAX_ENTRIES },
+    );
     process.stdout.write(`Reconcile record: ${record.reconcile_id} result=${record.result} identities=${record.identities.length} unresolved=${record.unresolved.length} warnings=${warnings.length}\n`);
     const annotations = recordAnnotations(record);
     // An unattributed creation is a warning, never a failure: the record cannot state an address

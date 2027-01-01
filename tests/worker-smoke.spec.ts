@@ -23,7 +23,7 @@ test.describe('Worker account smoke @smoke @regression @full-stack', () => {
     // The listener is registered before sign-in so that first `GET /users/me` is
     // never missed. It is a pure read of a row that already exists:
     // `provisionConfirmedTestAccount` created it through
-    // `POST /identity-operations/provision` before sign-in (issue #230), so the
+    // the provision-only Beta test-support function before sign-in (#566), so the
     // response is not the request that syncs the subject to a profile row, and
     // a non-200 here is a real binding failure rather than this attempt's own
     // write-on-read.

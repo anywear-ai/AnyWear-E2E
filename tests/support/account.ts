@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { assertE2EExecution } from '../../scripts/execution-guard.mjs';
 import { workerSlotOffset } from '../../scripts/worker-slots.mjs';
 import {
+  accountRunScope,
   markAccountInUse,
   retainAccount,
   recordAccountSubject,
@@ -17,7 +18,8 @@ import {
   type AccountMode,
 } from './account-budget.ts';
 import { workerPoolAddress } from './beta-address.ts';
-import { machineAuthHeaders } from './cleanup-operation.ts';
+import { recordServiceCleanupPending } from './service-cleanup-selector.ts';
+import { invokeProvision } from './test-control.ts';
 
 export interface TestAccount {
   email: string;
@@ -27,34 +29,6 @@ export interface TestAccount {
 }
 
 const DEFAULT_TEST_PASSWORD = 'TestPassword123!';
-
-/**
- * The two outcomes `POST /identity-operations/provision` reports as success
- * (issue #230). `already_provisioned` means the PostConfirmation trigger
- * happened to fire first, so the harness does not depend on whether it fired:
- * either outcome leaves the row present before the browser opens.
- */
-const PROVISIONED_OUTCOMES: readonly string[] = ['provisioned', 'already_provisioned'];
-
-/** The response contract of the audited provisioning entry point (issue #230). */
-interface ProvisionResponse {
-  outcome?: string;
-  subject?: string;
-  row_id?: string;
-  error?: string;
-}
-
-/**
- * A Service error code and a provisioning outcome are fixed vocabulary
- * identifiers. Only a value of that shape may be copied into a failure message;
- * everything else reports as `unknown`, so no response body, message, token or
- * secret is ever echoed into a test result.
- */
-const MACHINE_VOCABULARY = /^[A-Za-z][A-Za-z0-9_:-]{0,63}$/;
-
-function machineVocabulary(value: unknown): string | undefined {
-  return typeof value === 'string' && MACHINE_VOCABULARY.test(value) ? value : undefined;
-}
 
 export function requireEnvironment(name: string): string {
   const value = process.env[name];
@@ -161,6 +135,14 @@ async function getAccountSubject(
   }
   account.subject = subject;
   await recordAccountSubject(account.email, subject);
+  // The exact captured subject owes Service cleanup even after this identity is
+  // deleted. The selector entry starts pending at capture and is cleared only after
+  // the existing bulk cleanup job records a verified result for it.
+  await recordServiceCleanupPending({
+    runScope: accountRunScope(),
+    sub: subject.toLowerCase(),
+    email: account.email,
+  });
   return subject;
 }
 
@@ -219,57 +201,23 @@ async function confirmAccount(account: TestAccount): Promise<void> {
  * The provisioning leg: create the confirmed identity's mirror row out of band.
  *
  * Cognito does not invoke the PostConfirmation trigger for an identity created with
- * `AdminCreateUser`, so this row is created through issue #230's audited entry point. One signed
- * call names exactly this subject and the Service runs the same `syncUserToDb` the trigger would.
- * The Service never retries a provisioning call, so this is exactly one attempt, and a failure is
- * retained with its reason by the caller instead of surfacing later as a 409 on the worker's
- * first profile read.
+ * `AdminCreateUser`, so the row is created by the one provision-only Beta test-support
+ * function (#566). The adapter invokes only the published immutable version ARN named by
+ * `E2E_TEST_CONTROL_VERSION_ARN`, sends exactly `{action,subject,email}`, and accepts only
+ * the typed success result. The action is ordinarily idempotent, so the adapter's bounded
+ * retry covers transport failure only; a typed conflict/validation failure is terminal and
+ * is retained with its reason by the caller instead of surfacing later as a 409 on the
+ * worker's first profile read. No identity is created, confirmed or deleted here.
  */
 async function provisionAccountRow(account: TestAccount): Promise<void> {
   const subject = account.subject;
   if (!subject) throw new Error(`The confirmed E2E account has no recorded Cognito subject: ${account.email}`);
-  const provisioningBody = JSON.stringify({ sub: subject, email: account.email, email_verified: true });
-  let provisioningResponse: Response;
   try {
-    provisioningResponse = await fetch(requireEnvironment('E2E_SERVICE_URL') + '/identity-operations/provision', {
-      method: 'POST',
-      // The `/identity-operations` prefix is client-version exempt, so this
-      // machine call carries no `X-AnyWear-Client-Version`, like the cleanup
-      // operation calls.
-      headers: machineAuthHeaders('identity:provision', provisioningBody),
-      body: provisioningBody,
-      // The 30-second budget one audited provisioning call shares with the
-      // PostConfirmation Lambda.
-      signal: AbortSignal.timeout(30_000),
-    });
+    await invokeProvision({ subject, email: account.email });
   } catch (error) {
     throw new Error(
-      `E2E account provisioning request failed for ${account.email}: ${error instanceof Error ? error.message : 'unknown error'}`,
+      `E2E account provisioning failed for ${account.email}: ${error instanceof Error ? error.message : 'unknown error'}`,
       { cause: error },
-    );
-  }
-  const provisioningStatus = provisioningResponse.status;
-  let provisioningResult: unknown;
-  try { provisioningResult = await provisioningResponse.json(); } catch { provisioningResult = undefined; }
-  const result = typeof provisioningResult === 'object' && provisioningResult !== null
-    ? provisioningResult as ProvisionResponse
-    : undefined;
-  const outcome = machineVocabulary(result?.outcome);
-  const errorCode = machineVocabulary(result?.error);
-  if (provisioningStatus !== 200) {
-    throw new Error(
-      `E2E account provisioning refused for ${account.email}: HTTP ${provisioningStatus} (error ${errorCode ?? 'unknown'})`,
-    );
-  }
-  if (outcome === undefined || !PROVISIONED_OUTCOMES.includes(outcome)) {
-    throw new Error(
-      `E2E account provisioning returned an unusable outcome for ${account.email}: HTTP ${provisioningStatus} (outcome ${outcome ?? 'unknown'})`,
-    );
-  }
-  const rowId = result?.row_id;
-  if (result?.subject !== subject || typeof rowId !== 'string' || rowId.length === 0) {
-    throw new Error(
-      `E2E account provisioning returned a malformed body for ${account.email}: HTTP ${provisioningStatus} (outcome ${outcome})`,
     );
   }
 }

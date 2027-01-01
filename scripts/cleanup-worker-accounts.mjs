@@ -7,6 +7,13 @@ import {
 } from '@aws-sdk/client-cognito-identity-provider';
 import { markAccountDeleted, retainAttemptedAccount } from '../tests/support/account-budget.ts';
 import { runCleanupOperation } from '../tests/support/service-cleanup-operation.ts';
+import {
+  cleanupSelectorObligations,
+  markServiceCleanupCleared,
+  readServiceCleanupSelector,
+  RUN_SELECTOR_MAX_ENTRIES,
+  runSelectorPath,
+} from '../tests/support/service-cleanup-selector.ts';
 import { cleanupWorkerAccounts, isAdmittedCleanupWorker, SUBJECT_PATTERN } from '../tests/support/worker-cleanup.ts';
 import { cleanupStartGuard } from './cleanup-capability.mjs';
 import { assertE2EExecution } from './execution-guard.mjs';
@@ -177,6 +184,57 @@ async function main() {
         operation: async (...args) => { assertE2EExecution(); const result = await runCleanupOperation(...args); assertE2EExecution(); return result; },
       });
       const admitted = await markRepairedWorkerAccounts(manifest);
+
+      // The exact captured-subject selector records outstanding Service cleanup
+      // independently of account status. The identity-bearing request above was
+      // already verified for its admitted subjects; clear exactly those obligations
+      // first, then send every remaining pending subject to the same verified job.
+      const selectorPath = runSelectorPath(process.env);
+      let selector = await readServiceCleanupSelector(selectorPath);
+      if (selector.entries.length > 0) {
+        const clearedByIdentityRequest = admitted
+          .filter((account) => typeof account.subject === 'string')
+          .map((account) => ({ sub: account.subject.toLowerCase(), email: account.email }));
+        if (clearedByIdentityRequest.length > 0) {
+          await markServiceCleanupCleared(manifest.runScope, clearedByIdentityRequest, {
+            filePath: selectorPath, maxEntries: RUN_SELECTOR_MAX_ENTRIES,
+          });
+          selector = await readServiceCleanupSelector(selectorPath);
+        }
+        if (selector.entries.some((entry) => entry.state === 'pending')) {
+          try {
+            const beforeStart = cleanupStartGuard({ environment: process.env });
+            const selectorResult = await cleanupSelectorObligations(selector, {
+              runServiceCleanup: async (inputs) => {
+                assertE2EExecution();
+                const result = await runCleanupOperation(inputs, process.env, undefined, { beforeStart });
+                assertE2EExecution();
+                if (result?.operation?.proof_status !== 'verified') {
+                  throw new Error('Service cleanup did not prove the committed result; selector obligation retained');
+                }
+                const committed = result.operation.committed_result;
+                if (!committed || !Number.isSafeInteger(committed.objects) || committed.objects < 0
+                  || !Number.isSafeInteger(committed.objectsMissing) || committed.objectsMissing < 0) {
+                  throw new Error('Service cleanup did not prove the object phase; selector obligation retained');
+                }
+                return true;
+              },
+              markCleared: (runScope, users) => markServiceCleanupCleared(runScope, users, {
+                filePath: selectorPath, maxEntries: RUN_SELECTOR_MAX_ENTRIES,
+              }),
+            });
+            process.stdout.write(`Cleared ${selectorResult.cleared} Service cleanup selector obligation(s).\n`);
+            if (selectorResult.remaining > 0) {
+              process.stderr.write(`Service cleanup selector left ${selectorResult.remaining} pending obligation(s) for reconcile.\n`);
+              process.exitCode = 1;
+            }
+          } catch (error) {
+            process.stderr.write(`Service cleanup selector obligations retained: ${error instanceof Error ? error.message : 'unknown error'}\n`);
+            process.exitCode = 1;
+          }
+        }
+      }
+
       // A record that is neither cleaned nor already `deleted` was skipped. Report it and
       // fail the step: the identity and its reason stay in the manifest for reconcile.
       const skipped = skippedWorkerAccounts(manifest, admitted);

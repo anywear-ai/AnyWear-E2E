@@ -5,10 +5,9 @@ import type { Page, Request } from '@playwright/test';
 import { assertE2EExecution } from '../scripts/execution-guard.mjs';
 import { requireEnvironment } from './support/account.js';
 import { CLIENT_VERSION_HEADERS } from './support/client-version.js';
-import { createAcknowledgementReporter } from './support/cleanup-acknowledgement-report.js';
 import {
   DirectTeardown,
-  quarantinesScope,
+  retainsScope,
   type ProductResult,
   type ResourceRef,
 } from './support/cleanup-operation.js';
@@ -292,8 +291,8 @@ test.describe('Virtual try-on @regression @full-stack', () => {
   let captured: ResourceRef[] = [];
   let productResult: ProductResult = 'skipped';
 
-  // One cleanup operation per scenario: each test registers its own attempt scope, so the
-  // three scenarios in this file never share a scope or a lease generation. A renamed test
+  // One teardown per scenario: each test declares its own attempt scope, so the three
+  // scenarios in this file never share a scope or a lease generation. A renamed test
   // fails here instead of silently reusing another scenario's scope.
   const attemptScopes = new Map([
     ['generates one single-garment try-on end to end',
@@ -319,8 +318,9 @@ test.describe('Virtual try-on @regression @full-stack', () => {
     if (!testScope) {
       throw new Error(`No cleanup test scope is declared for the try-on scenario ${JSON.stringify(testInfo.title)}`);
     }
-    // Register before the first business side effect, on a scope unique to this
-    // attempt so a retry always allocates a fresh operation and lease generation.
+    // Bind the attempt's local cleanup declaration before the first business side
+    // effect, on a scope unique to this attempt so a retry always allocates a
+    // fresh lease generation.
     teardown = new DirectTeardown({
       runScope: requireEnvironment('E2E_CLEANUP_RUN_SCOPE'),
       testScope,
@@ -334,18 +334,13 @@ test.describe('Virtual try-on @regression @full-stack', () => {
       // This attempt's own key: the worker-lease teardown that runs after
       // `afterEach` reads this attempt's business-cleanup outcome from it.
       testInfo,
-      reportAcknowledgement: createAcknowledgementReporter(testInfo),
     });
-    await teardown.register();
     // Obtain the real Client's bearer header without persisting a token or browser
     // state. Fixture leasing and protected account cleanup remain the identity owners.
     const authorized = page.waitForRequest(request => new URL(request.url()).pathname === '/users/me'
       && request.headers().authorization !== undefined);
     await login(page, workerAccount);
     authorization = (await authorized).headers().authorization;
-    // The owner binds only after Cognito confirmation, and only to this subject.
-    if (!workerAccount.subject) throw new Error('Login did not capture the confirmed Cognito subject');
-    await teardown.bindOwner(workerAccount.subject);
   });
 
   // Playwright requires the first hook argument to destructure fixtures. This
@@ -359,16 +354,18 @@ test.describe('Virtual try-on @regression @full-stack', () => {
     }
     for (const { kind, id } of captured) teardown.capture(kind, id);
     // `finalize` is the only terminal entry point: it deletes the captured refs in
-    // schema order, reads every one of them back, and only then writes the single
-    // acknowledgement. It also closes the declaration when nothing was captured or
-    // when this attempt holds no bearer token, so there is no second call site.
+    // schema order through their ordinary owner routes, reads every one of them
+    // back, and closes the attempt's local declaration with the honest outcome.
+    // It also closes the declaration when nothing was captured or when this attempt
+    // holds no bearer token, so there is no second call site.
     const result = await teardown.finalize(productResult, authorization);
 
     // A teardown failure fails the separate teardown gate without rewriting the product
-    // outcome, and quarantines the scope so the next attempt is fresh.
-    if (quarantinesScope(result.teardown_result)) {
-      expect(result.scope_state, result.quarantine_reason ?? 'teardown quarantined its scope').toBe('quarantined');
-      throw new Error(`Teardown gate failed (${result.teardown_result}): ${result.quarantine_reason ?? 'unknown'}`);
+    // outcome, and retains the account so reconcile resolves it and the next attempt
+    // gets a fresh lease.
+    if (retainsScope(result.teardown_result)) {
+      expect(result.scope_state, result.retention_reason ?? 'teardown retained its scope').toBe('retained');
+      throw new Error(`Teardown gate failed (${result.teardown_result}): ${result.retention_reason ?? 'unknown'}`);
     }
   });
 
